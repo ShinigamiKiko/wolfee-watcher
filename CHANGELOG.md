@@ -1,0 +1,74 @@
+# Changelog
+
+## 1.0.0 - 2026-10-17
+
+First public release of Wolfee-Watcher: runtime security, Kubernetes audit, supply chain and
+compliance for Kubernetes clusters, managed from one console.
+
+### Components
+
+| Component | Role |
+|---|---|
+| `kvisior` | UI, API, rule engine and the only writer to PostgreSQL. Runs in a cluster or as a hub for many clusters |
+| `tracee-bridge` | Receives Tracee eBPF events (syscalls, tracepoints, LSM hooks) and streams them through Kafka |
+| `anomaly-detector` | Per-deployment baselines for binaries, network peers and processes |
+| `sentry-audit` | Validating admission webhook and kube-apiserver audit log tail |
+| `scanner-agent` | Trivy image scanning with EPSS, CISA KEV, public PoCs and FSTEC BDU enrichment |
+| `sensor` | Live snapshot of workloads, RBAC, network policies and webhooks for posture checks |
+| `forensic-watcher` | Per-pod file system diffs, binary exec history and container log collection |
+| `honey-operator` | Decoy services inside the cluster that record connections and login attempts |
+| `audit-runner` | kube-bench and kube-hunter runs on demand |
+| `cert-server` | Issues and rotates the mTLS certificates for every component |
+| `central-migrate` | Owns the database schema, roles and grants |
+
+### Detection
+
+- Runtime policies for syscalls, binaries, tracepoints and LSM hooks, evaluated on the live event stream.
+- Anomaly detection: unexpected binaries, fileless execution, raw sockets, process injection,
+  namespace escapes and binary tampering.
+- Kubernetes API audit: admission events plus the API server audit log, rules grouped by risk,
+  silences, per-user rollups and configurable retention.
+- Build and Deploy policies evaluated server-side against image scans and workload specs.
+
+### Investigation
+
+- Forensics per pod: syscall, LSM and tracepoint watches, file change history, container logs
+  with 24h export and upper-dir TAR download, kept after the pod is gone.
+- Network policy graph, policy viewer and network anomaly events.
+- Vulnerability management by CVE, image, workload, node and library, with SBOM, risk score from
+  CVSS and EPSS, KEV and PoC flags, CSV and PDF export.
+- Compliance views for CIS, FSTEC Order No. 118, NIST, PCI DSS and HIPAA.
+- kube-bench and kube-hunter results kept per run, with PDF reports.
+
+### Alerting
+
+- Discord, Mattermost and Jira integrations; Harbor as an image source.
+- Durable delivery: alerts are queued in PostgreSQL and retried with backoff; agents spool to disk
+  when kvisior is unreachable.
+
+### Deployment
+
+- Standalone: everything in one cluster, PostgreSQL in the cluster or outside.
+- Hub with edges: one hub UI for many clusters, data in the hub's PostgreSQL or in a dedicated
+  database per cluster.
+- Helm chart `kvisior` 1.0.0; images are built from the repository root with
+  `deploy/build-images.sh --tag <version>`.
+- Pods wait for the exact schema version applied by `central-migrate` before they start.
+
+### Security
+
+- mTLS (TLS 1.3) between every component, certificates rotated by `cert-server`.
+- One PostgreSQL role per service with the minimum grants it needs.
+- Network policies for every component, admin and read-only UI accounts, API tokens.
+
+### Operations
+
+- Structured JSON logs (`log/slog`, ECS field names) with `LOG_LEVEL` and `LOG_FORMAT`.
+- Kafka with replication and min ISR for the event stream, retention by partitions in PostgreSQL.
+- `/health` endpoints report database, Kafka consumer and dead-letter queue state.
+
+### Requirements
+
+- Kubernetes on containerd (k3s works best) with a kernel that supports eBPF (5.10 or newer).
+- PostgreSQL 16 and Kafka (the chart can run both in the cluster).
+- Helm 3. Do not use `helm --wait`: pods hold in an init container until the schema is ready.

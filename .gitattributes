@@ -1,0 +1,6 @@
+* text=auto eol=lf
+*.sh text eol=lf
+honeypot/docker-healthcheck text eol=lf
+*.png binary
+*.ico binary
+*.pdf binary
