@@ -165,8 +165,11 @@ func deliverBatch(ctx context.Context, client *http.Client, endpoint string, bat
 	if err != nil {
 		return false
 	}
-	io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+	_, readErr := io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 	resp.Body.Close()
+	if readErr != nil {
+		return false
+	}
 	if resp.StatusCode == http.StatusOK {
 		return true
 	}

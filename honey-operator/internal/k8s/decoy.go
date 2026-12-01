@@ -12,7 +12,6 @@ import (
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
-	networkingv1 "k8s.io/api/networking/v1"
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -334,22 +333,6 @@ func decoyHeadless(ns, name string, p decoy.Profile) *corev1.Service {
 	svc.Spec.ClusterIP = corev1.ClusterIPNone
 	svc.Spec.PublishNotReadyAddresses = true
 	return svc
-}
-
-func decoyPolicy(ns, name string, p decoy.Profile) *networkingv1.NetworkPolicy {
-	port := intstr.FromInt32(p.TargetPort)
-	proto := p.Protocol
-	return &networkingv1.NetworkPolicy{
-		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: ns, Labels: p.Labels(name)},
-		Spec: networkingv1.NetworkPolicySpec{
-			PodSelector: metav1.LabelSelector{MatchLabels: p.Selector(name)},
-			PolicyTypes: []networkingv1.PolicyType{networkingv1.PolicyTypeIngress, networkingv1.PolicyTypeEgress},
-			Ingress: []networkingv1.NetworkPolicyIngressRule{{
-				Ports: []networkingv1.NetworkPolicyPort{{Port: &port, Protocol: &proto}},
-			}},
-			Egress: []networkingv1.NetworkPolicyEgressRule{},
-		},
-	}
 }
 
 func decoyPodSpec(name string, p decoy.Profile) corev1.PodTemplateSpec {

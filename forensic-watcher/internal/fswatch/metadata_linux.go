@@ -20,7 +20,16 @@ func readMetadata(path string, info os.FileInfo) (*FileMetadata, error) {
 	if !ok {
 		return nil, fmt.Errorf("missing stat metadata for %s", path)
 	}
-	m := &FileMetadata{Mode: st.Mode, UID: st.Uid, GID: st.Gid, Ctime: time.Unix(st.Ctim.Sec, st.Ctim.Nsec).UTC().Format(time.RFC3339Nano), Inode: st.Ino, Device: uint64(st.Dev), Links: uint64(st.Nlink), Type: info.Mode().Type().String()}
+	m := &FileMetadata{
+		Mode:   st.Mode,
+		UID:    st.Uid,
+		GID:    st.Gid,
+		Ctime:  time.Unix(st.Ctim.Sec, st.Ctim.Nsec).UTC().Format(time.RFC3339Nano),
+		Inode:  st.Ino,
+		Device: st.Dev,
+		Links:  uint64(st.Nlink), //nolint:unconvert // Linux arm64 uses a 32-bit link count.
+		Type:   info.Mode().Type().String(),
+	}
 	if info.Mode()&os.ModeSymlink != 0 {
 		target, err := os.Readlink(path)
 		if err != nil {

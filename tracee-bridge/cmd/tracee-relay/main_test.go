@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/wolfee-watcher/pkg/alerts"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -15,7 +14,21 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/wolfee-watcher/pkg/alerts"
 )
+
+func TestTruncatedBridgeResponseKeepsBatchForRetry(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Length", "8")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("ok"))
+	}))
+	defer srv.Close()
+	if deliverBatch(context.Background(), srv.Client(), srv.URL, []json.RawMessage{json.RawMessage(`{}`)}, nil) {
+		t.Fatal("incomplete bridge response acknowledged the source batch")
+	}
+}
 
 func TestCaptureBatchBoundaries(t *testing.T) {
 	var input strings.Builder
