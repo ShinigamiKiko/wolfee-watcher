@@ -1,6 +1,9 @@
 package server
 
 import (
+	"encoding/json"
+	"errors"
+	"github.com/twmb/franz-go/pkg/kerr"
 	"log/slog"
 	"net/http"
 	"time"
@@ -26,7 +29,16 @@ func (s *Server) handleTracee(w http.ResponseWriter, r *http.Request) {
 	nodeName := r.URL.Query().Get("node")
 	defer r.Body.Close()
 
-	events, err := payload.ParseTraceePayloadStream(r.Body, 1<<20)
+	select {
+	case s.ingestSlots <- struct{}{}:
+		defer func() { <-s.ingestSlots }()
+	default:
+		s.eventsBusy.Add(1)
+		w.Header().Set("Retry-After", "1")
+		http.Error(w, "bridge is busy", http.StatusServiceUnavailable)
+		return
+	}
+	events, err := payload.ParseTraceePayloadStream(r.Body, 16<<20)
 	if err != nil {
 		slog.Warn("tracee_payload_parse_failed",
 			"component", "tracee-bridge/ingest",
@@ -38,9 +50,11 @@ func (s *Server) handleTracee(w http.ResponseWriter, r *http.Request) {
 
 	s.eventsTotal.Add(int64(len(events)))
 
-	enqueued := 0
-	dropped := 0
+	batch := make([]*mapper.UIEvent, 0, len(events))
 	for _, te := range events {
+		if te.HostName == "" {
+			te.HostName = nodeName
+		}
 		ui := mapper.Map(te)
 		if ui == nil {
 			continue
@@ -53,36 +67,26 @@ func (s *Server) handleTracee(w http.ResponseWriter, r *http.Request) {
 			hostPPID: te.HostParentProcessID,
 			hostTID:  te.HostThreadID,
 		}
-		select {
-		case s.eventQueue <- item:
-			enqueued++
-		default:
-			dropped++
+		s.enrich(item)
+		raw, err := json.Marshal(ui)
+		if err != nil || len(raw) > 9_000_000 {
+			http.Error(w, "event too large", http.StatusRequestEntityTooLarge)
+			return
 		}
+		batch = append(batch, ui)
 	}
-
-	if dropped > 0 {
-		total := s.eventsDropped.Add(int64(dropped))
-		if total < 10 || (total-int64(dropped))/1000 != total/1000 {
-			slog.Warn("ingest_queue_full",
-				"component", "tracee-bridge/ingest",
-				"node", nodeName,
-				"dropped", dropped,
-				"dropped_total", total,
-				"queue_depth", len(s.eventQueue),
-				"queue_capacity", cap(s.eventQueue),
-				"action", "dropped")
+	if len(batch) > 0 {
+		if err := s.publish(r.Context(), batch); err != nil {
+			if errors.Is(err, kerr.MessageTooLarge) {
+				http.Error(w, "record too large", http.StatusRequestEntityTooLarge)
+				return
+			}
+			slog.Warn("kafka_batch_unacknowledged", "count", len(batch), "error", err)
+			w.Header().Set("Retry-After", "2")
+			http.Error(w, "Kafka has not acknowledged this batch", http.StatusServiceUnavailable)
+			return
 		}
-	}
-
-	if s.debugLogs {
-		slog.Info("tracee_events_received",
-			"component", "tracee-bridge/ingest",
-			"node", nodeName,
-			"events", len(events),
-			"enqueued", enqueued,
-			"dropped", dropped,
-			"queue_depth", len(s.eventQueue))
+		s.eventsAccepted.Add(int64(len(batch)))
 	}
 	w.WriteHeader(http.StatusOK)
 }

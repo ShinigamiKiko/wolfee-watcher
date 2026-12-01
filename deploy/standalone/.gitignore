@@ -1,0 +1,8 @@
+node_modules/
+dist/
+__pycache__/
+*.pyc
+release-values.json
+credentials.json
+federation-build/
+/deploy/certs/

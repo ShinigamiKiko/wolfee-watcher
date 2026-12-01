@@ -19,82 +19,15 @@ import (
 const (
 	streamMaxMem           = int64(50_000)
 	historyReplayCap       = int64(10_000)
-	defaultDedupTTL        = 5 * time.Minute
-	defaultDedupMaxEntries = 100_000
 	defaultHistoryBackfill = 5_000
 
 	defaultKafkaDeliveryTimeout = 2 * time.Minute
 	defaultKafkaMaxBuffered     = 20_000
 )
 
-var alwaysPass = map[string]bool{
-	"connect": true, "bind": true,
-	"accept": true, "accept4": true,
-	"sendto": true,
-	"dup2":   true, "dup3": true,
-	"execve": true, "execveat": true, "sched_process_exec": true,
-	"ptrace": true, "process_vm_writev": true,
-	"memfd_create": true, "bpf": true,
-	"socket": true,
-	"mmap":   true, "mprotect": true,
-	"init_module": true, "finit_module": true, "module_load": true,
-	"pivot_root": true, "unshare": true, "setns": true,
-	"chroot": true, "mount": true, "umount2": true,
-	"security_sb_mount": true,
-	"setuid":            true, "setgid": true,
-	"setreuid": true, "setresuid": true, "setresgid": true,
-	"capset": true,
-	"open":   true, "openat": true,
-	"io_uring_setup": true, "io_uring_enter": true, "io_uring_register": true,
-
-	"sched_process_fork": true, "sched_process_exit": true,
-	"task_rename": true, "sched_switch": true, "module_free": true,
-	"cgroup_mkdir": true, "cgroup_rmdir": true, "cgroup_attach_task": true,
-
-	"clone": true, "kill": true, "chdir": true, "openat2": true,
-
-	"security_file_open": true, "security_inode_unlink": true,
-	"security_inode_rename": true, "security_inode_symlink": true,
-	"security_inode_mknod": true,
-	"security_bprm_check":  true, "security_mmap_file": true,
-	"security_file_mprotect":     true,
-	"security_socket_create":     true,
-	"security_socket_connect":    true,
-	"security_socket_bind":       true,
-	"security_socket_accept":     true,
-	"security_socket_listen":     true,
-	"security_socket_setsockopt": true,
-	"security_bpf":               true,
-	"security_bpf_map":           true,
-	"security_kernel_read_file":  true,
-}
-
-var neverDedup = map[string]bool{
-	"ptrace": true, "process_vm_writev": true,
-	"init_module": true, "finit_module": true, "module_load": true,
-	"bpf": true, "security_bpf": true, "security_bpf_map": true,
-	"memfd_create": true,
-	"pivot_root":   true, "unshare": true, "setns": true, "chroot": true,
-	"mount": true, "umount2": true, "security_sb_mount": true,
-	"setuid": true, "setgid": true, "setreuid": true, "setresuid": true, "setresgid": true,
-	"capset":         true,
-	"io_uring_setup": true, "io_uring_register": true,
-	"security_inode_rename": true, "security_inode_unlink": true,
-	"security_inode_mknod": true, "security_inode_symlink": true,
-	"security_kernel_read_file": true,
-}
-
-func isLSMHook(sc string) bool {
-	return strings.HasPrefix(sc, "security_")
-}
-
 type Hub struct {
 	mu              sync.RWMutex
 	memHistory      [][]byte
-	dedupMu         sync.Mutex
-	dedup           map[string]time.Time
-	dedupTTL        time.Duration
-	dedupMaxEntries int
 	ctx             context.Context
 	producer        *kgo.Client
 	historyConsumer *kgo.Client
@@ -111,6 +44,7 @@ type Hub struct {
 	debugLogs     bool
 	startedAt     time.Time
 
+	alertWG sync.WaitGroup
 	alerter *alerter.Alerter
 }
 
@@ -125,7 +59,7 @@ func (h *Hub) Close(timeout time.Duration) {
 				"component", "tracee-bridge/hub",
 				"timeout", timeout.String(),
 				"error", err,
-				"impact", "buffered_events_lost")
+				"impact", "unacknowledged_batches_remain_at_source")
 		} else {
 			slog.Info("kafka_producer_flushed",
 				"component", "tracee-bridge/hub",
@@ -137,9 +71,7 @@ func (h *Hub) Close(timeout time.Duration) {
 	if h.historyConsumer != nil {
 		h.historyConsumer.Close()
 	}
-	if h.alerter != nil {
-		h.alerter.Close()
-	}
+	h.alertWG.Wait()
 	if h.pool != nil {
 		h.pool.Close()
 	}
@@ -153,7 +85,7 @@ func newProducer(brokers []string, topic string, deliveryTimeout time.Duration, 
 	return kgo.NewClient(
 		kgo.SeedBrokers(brokers...),
 		kgo.DefaultProduceTopic(topic),
-		kgo.ProducerBatchMaxBytes(1_000_000),
+		kgo.ProducerBatchMaxBytes(10_000_000),
 		kgo.RecordDeliveryTimeout(deliveryTimeout),
 		kgo.MaxBufferedRecords(maxBuffered),
 		kgo.RequiredAcks(kgo.AllISRAcks()),
@@ -164,25 +96,12 @@ func New(ctx context.Context, brokers []string, topic string, pgDSN string) *Hub
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	dedupTTL := time.Duration(env.NonNegInt("HUB_DEDUP_TTL_SEC", int(defaultDedupTTL.Seconds()))) * time.Second
 	h := &Hub{
-		dedup:           make(map[string]time.Time),
-		dedupTTL:        dedupTTL,
-		dedupMaxEntries: env.Int("HUB_DEDUP_MAX_ENTRIES", defaultDedupMaxEntries),
-		debugLogs:       env.Bool("TRACEE_BRIDGE_DEBUG_LOGS", false),
-		ctx:             ctx,
-		kafkaTopic:      topic,
-		startedAt:       time.Now(),
+		debugLogs:  env.Bool("TRACEE_BRIDGE_DEBUG_LOGS", false),
+		ctx:        ctx,
+		kafkaTopic: topic,
+		startedAt:  time.Now(),
 	}
-	if dedupTTL > 0 {
-		go h.dedupSweepLoop()
-	}
-	slog.Info("dedup_configured",
-		"component", "tracee-bridge/hub",
-		"ttl", dedupTTL.String(),
-		"max_entries", h.dedupMaxEntries,
-		"exempt_syscalls", len(neverDedup))
-
 	deliveryTimeout := kafkaDeliveryTimeout()
 	maxBuffered := env.Int("HUB_KAFKA_MAX_BUFFERED_RECORDS", defaultKafkaMaxBuffered)
 	producer, err := newProducer(brokers, topic, deliveryTimeout, maxBuffered)
@@ -236,7 +155,7 @@ func New(ctx context.Context, brokers []string, topic string, pgDSN string) *Hub
 		"component", "tracee-bridge/hub",
 		"backfill_per_partition", backfill,
 		"history_cap", streamMaxMem)
-	go h.historyLoop()
+	defer func() { go h.historyLoop() }()
 	go h.logFunnelLoop()
 
 	if pgDSN == "" {
@@ -262,12 +181,18 @@ func New(ctx context.Context, brokers []string, topic string, pgDSN string) *Hub
 			"component", "tracee-bridge/hub",
 			"error", err,
 			"history_available", false)
-		pool.Close()
-		h.alerter = alerter.New(ctx, nil)
-		return h
+		// Keep the pool so initial rules and alert consumption recover after PostgreSQL returns.
 	}
 	h.pool = pool
 	h.alerter = alerter.New(ctx, pool)
+	alertClient, err := kgo.NewClient(kgo.SeedBrokers(brokers...), kgo.ConsumerGroup("tracee-bridge-alerts"), kgo.AllowAutoTopicCreation(), kgo.ConsumeTopics(topic), kgo.ConsumeResetOffset(kgo.NewOffset().AtStart()), kgo.DisableAutoCommit(), kgo.BlockRebalanceOnPoll())
+	if err != nil {
+		slog.Error("alert_consumer_init_failed", "error", err)
+		os.Exit(1)
+	}
+	h.alertWG.Add(1)
+	go func() { defer h.alertWG.Done(); defer alertClient.Close(); h.runAlerts(ctx, alertClient) }()
+
 	slog.Info("postgres_connected",
 		"component", "tracee-bridge/hub",
 		"history_available", true)

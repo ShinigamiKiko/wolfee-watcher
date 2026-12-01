@@ -28,7 +28,16 @@ function Stat({ tone, label, value, sub }) {
   );
 }
 
-export function RuntimeEventsTab({ table, windowH, setWindowH, coverage, activeContainer, podIP, getSev }) {
+export function RuntimeEventsTab({
+  table,
+  windowH,
+  setWindowH,
+  coverage,
+  onLoadOlder,
+  activeContainer,
+  podIP,
+  getSev,
+}) {
   const { visible, paged } = table;
   const count = sev => visible.filter(e => getSev(e.syscall, e.execpath, e.process) === sev).length;
   const procs = new Set(visible.map(e => e.process).filter(Boolean)).size;
@@ -90,10 +99,13 @@ export function RuntimeEventsTab({ table, windowH, setWindowH, coverage, activeC
           <span className="fns-section-count">
             {visible.length} events{containerNote}
             {coverage.loading && <> · loading older events…</>}
-            {!coverage.loading && coverage.has && coverage.oldest > Date.now() - windowH * 3600 * 1000 && (
+            {!coverage.loading && coverage.has && (
               <span className="t-warning">
                 {' '}
-                · only events since {new Date(coverage.oldest).toLocaleString()} are loaded
+                · only events since {new Date(coverage.oldest).toLocaleString()} are loaded{' '}
+                <button className="fns-btn" onClick={onLoadOlder}>
+                  Load older events
+                </button>
               </span>
             )}
           </span>

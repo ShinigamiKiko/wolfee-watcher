@@ -2,8 +2,10 @@
 {{- $ns := include "kvisior.namespace" . }}
 {{- $replicas := int (.Values.kafka.replicaCount | default 3) }}
 {{- $voters := list }}
+{{- $bootstrap := list }}
 {{- range $i := until $replicas }}
 {{- $voters = append $voters (printf "%d@kafka-%d.kafka-headless.%s.svc.cluster.local:9093" $i $i $ns) }}
+{{- $bootstrap = append $bootstrap (printf "kafka-%d.kafka-headless.%s.svc.cluster.local:9093" $i $ns) }}
 {{- end }}
 {{- $votersStr := join "," $voters }}
 
@@ -89,7 +91,11 @@ data:
     listeners=PLAINTEXT://:9092,CONTROLLER://:9093
     listener.security.protocol.map=PLAINTEXT:PLAINTEXT,CONTROLLER:PLAINTEXT
     inter.broker.listener.name=PLAINTEXT
+    {{ if .Values.kafka.dynamicQuorum }}
+    controller.quorum.bootstrap.servers={{ join "," $bootstrap }}
+    {{ else }}
     controller.quorum.voters={{ $votersStr }}
+    {{ end }}
     log.dirs=/var/lib/kafka/data
     auto.create.topics.enable=true
     num.partitions={{ .Values.kafka.partitions | default 6 }}
@@ -144,7 +150,16 @@ spec:
                 echo "node.id=${NODE_ID}"
                 echo "advertised.listeners=PLAINTEXT://${POD_NAME}.kafka-headless.${POD_NAMESPACE}.svc.cluster.local:9092"
               } >> "$CONF"
-              /opt/kafka/bin/kafka-storage.sh format -t "$CLUSTER_ID" -c "$CONF" --ignore-formatted
+              if [ ! -f /var/lib/kafka/data/meta.properties ]; then
+                {{ if and .Values.kafka.dynamicQuorum (eq $replicas 1) }}
+                /opt/kafka/bin/kafka-storage.sh format -t "$CLUSTER_ID" -c "$CONF" --standalone
+                {{ else if .Values.kafka.dynamicQuorum }}
+                echo "Refusing to format an unconfigured multi-controller dynamic quorum" >&2
+                exit 1
+                {{ else }}
+                /opt/kafka/bin/kafka-storage.sh format -t "$CLUSTER_ID" -c "$CONF" --ignore-formatted
+                {{ end }}
+              fi
               exec /opt/kafka/bin/kafka-server-start.sh "$CONF"
           env:
             - name: POD_NAME
@@ -177,6 +192,11 @@ spec:
             periodSeconds: 10
             timeoutSeconds: 5
             failureThreshold: 90
+          startupProbe:
+            tcpSocket:
+              port: 9092
+            periodSeconds: 15
+            failureThreshold: 100
           livenessProbe:
             tcpSocket:
               port: 9092

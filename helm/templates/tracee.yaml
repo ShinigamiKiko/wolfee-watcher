@@ -211,14 +211,29 @@ spec:
       dnsPolicy: ClusterFirstWithHostNet
       tolerations:
         - operator: Exists
+      initContainers:
+        - name: install-relay
+          {{- $relayImage := default .Values.traceeBridge.image .Values.tracee.relayImage }}
+          image: "{{ include "kvisior.image" $relayImage }}"
+          imagePullPolicy: {{ $relayImage.pullPolicy }}
+          command: ["cp", "/tracee-relay", "/relay/tracee-relay"]
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: relay
+              mountPath: /relay
       containers:
         - name: tracee
           image: "{{ include "kvisior.image" .Values.tracee.image }}"
           imagePullPolicy: {{ .Values.tracee.image.pullPolicy }}
           securityContext:
             privileged: true
+          command: ["/relay/tracee-relay"]
           args:
-            - --output=webhook:http://tracee-bridge.{{ include "kvisior.namespace" . }}.svc.cluster.local:8080/tracee/event?node=$(NODE_NAME)
+            - --output=json
             - --perf-buffer-size={{ .Values.tracee.perfBufferSize }}
             - --containers=enrich=true
             - --containers=sockets.containerd={{ .Values.tracee.containerdSocketDir }}/containerd.sock
@@ -228,6 +243,10 @@ spec:
             - --server=metrics
             - --policy=/policies/wolfee-watcher.yaml
           env:
+            - name: DELIVERY_SPOOL_DIR
+              value: /var/lib/wolfee-source
+            - name: TRACEE_BRIDGE_URL
+              value: "http://tracee-bridge.{{ include "kvisior.namespace" . }}.svc.cluster.local:8080/tracee/event"
             - name: NODE_NAME
               valueFrom:
                 fieldRef:
@@ -239,6 +258,11 @@ spec:
               containerPort: 3366
               protocol: TCP
           volumeMounts:
+            - name: relay
+              mountPath: /relay
+              readOnly: true
+            - name: source-queue
+              mountPath: /var/lib/wolfee-source
             - name: policies
               mountPath: /policies
               readOnly: true
@@ -264,6 +288,12 @@ spec:
           resources:
             {{- toYaml .Values.tracee.resources | nindent 12 }}
       volumes:
+        - name: relay
+          emptyDir: {}
+        - name: source-queue
+          hostPath:
+            path: {{ .Values.tracee.spoolHostPath | quote }}
+            type: DirectoryOrCreate
         - name: policies
           configMap:
             name: tracee-policy

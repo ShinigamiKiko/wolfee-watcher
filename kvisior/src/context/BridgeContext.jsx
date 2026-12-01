@@ -27,7 +27,21 @@ async function fetchPaged(url, pick) {
   return out;
 }
 
-const eventKey = e => String(e.id ?? e.ts ?? '');
+const eventKey = e => String(e.forensicGroup ?? e.event_id ?? e.id ?? e.ts ?? '');
+function normalizeTraceeEvent(data) {
+  const parsed = data.ts ? new Date(data.ts) : null;
+  return {
+    ...data,
+    time: parsed ? parsed.toLocaleString() : '—',
+    _tsMs: parsed ? parsed.getTime() : 0,
+    pod: data.pod || data.container || '—',
+    namespace: data.namespace || '—',
+    node: data.node || '—',
+    process: data.process || '—',
+    execpath: data.execpath || '—',
+    cmdline: data.cmdline || '',
+  };
+}
 const TS_WINDOW = 60;
 
 function pushCapped(arr, item) {
@@ -71,8 +85,12 @@ export function BridgeProvider({ children }) {
     if (pending.length === 0) return;
     pendingEventsRef.current = [];
     setEvents(prev => {
-      const byId = new Map(prev.map(e => [e.id ?? e.ts, e]));
-      for (const e of pending) byId.set(e.id ?? e.ts, e);
+      const key = e => e.forensicGroup ?? e.event_id ?? e.id ?? e.ts;
+      const byId = new Map(prev.map(e => [key(e), e]));
+      for (const e of pending) {
+        const id = key(e);
+        if (!e.forensicGroup || (e.repeatCount ?? 1) >= (byId.get(id)?.repeatCount ?? 1)) byId.set(id, e);
+      }
       return [...byId.values()].sort((a, b) => b._tsMs - a._tsMs).slice(0, MAX_EVENTS);
     });
   }, []);
@@ -102,6 +120,12 @@ export function BridgeProvider({ children }) {
         setConnected(true);
         delay = 2_000;
         errorCount = 0;
+        apiFetch(`/v1/selected-runtime-events?limit=${MAX_EVENTS}`, { credentials: 'same-origin' })
+          .then(r => (r.ok ? r.json() : Promise.reject(new Error('runtime history unavailable'))))
+          .then(data => {
+            if (alive) (data.events || []).forEach(e => queueTraceeEvent(normalizeTraceeEvent(e)));
+          })
+          .catch(() => {});
       };
 
       es.onerror = () => {
@@ -136,18 +160,7 @@ export function BridgeProvider({ children }) {
 
         switch (type) {
           case 'tracee_event': {
-            const parsed = data.ts ? new Date(data.ts) : null;
-            queueTraceeEvent({
-              ...data,
-              time: parsed ? parsed.toLocaleString() : '—',
-              _tsMs: parsed ? parsed.getTime() : 0,
-              pod: data.pod || data.container || '—',
-              namespace: data.namespace || '—',
-              node: data.node || '—',
-              process: data.process || '—',
-              execpath: data.execpath || '—',
-              cmdline: data.cmdline || '',
-            });
+            queueTraceeEvent(normalizeTraceeEvent(data));
             break;
           }
 

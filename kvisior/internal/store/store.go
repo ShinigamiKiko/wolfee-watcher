@@ -75,11 +75,15 @@ func NewFromPool(ctx context.Context, pool *pgxpool.Pool) (*Store, error) {
 
 func (s *Store) Close() { s.pool.Close() }
 
-func Fingerprint(cluster, ruleID, ns, pod string) string {
+func Fingerprint(cluster, ruleID, ns, pod string, nodes ...string) string {
 	if cluster == "" {
 		cluster = DefaultCluster
 	}
-	h := sha256.Sum256([]byte(cluster + "\x00" + ruleID + "\x00" + ns + "\x00" + pod))
+	key := cluster + "\x00" + ruleID + "\x00" + ns + "\x00" + pod
+	if len(nodes) > 0 && nodes[0] != "" {
+		key += "\x00" + nodes[0]
+	}
+	h := sha256.Sum256([]byte(key))
 	return fmt.Sprintf("%x", h[:12])
 }
 
@@ -624,25 +628,20 @@ func (c *Scoped) ListPodWatches(ctx context.Context) (map[string]PodWatchEntry, 
 	for rows.Next() {
 		var key, raw string
 		var updatedAt time.Time
-		if err := rows.Scan(&key, &raw, &updatedAt); err == nil {
-			var selection PodWatchSelection
-			if len(raw) > 0 && raw[0] == '{' {
-				if err := json.Unmarshal([]byte(raw), &selection); err != nil {
-					slog.Error("watch_unmarshal_failed", "component", "kvisior/store", "key", key, "error", err)
-					continue
-				}
-			} else {
-				var legacy []string
-				if err := json.Unmarshal([]byte(raw), &legacy); err != nil {
-					slog.Error("watch_unmarshal_failed", "component", "kvisior/store", "key", key, "error", err)
-					continue
-				}
-				selection.Syscalls = legacy
-			}
-			m[key] = PodWatchEntry{PodWatchSelection: selection, UpdatedAt: updatedAt}
+		if err := rows.Scan(&key, &raw, &updatedAt); err != nil {
+			return nil, err
 		}
+		var selection PodWatchSelection
+		if len(raw) > 0 && raw[0] == '[' {
+			if err := json.Unmarshal([]byte(raw), &selection.Syscalls); err != nil {
+				return nil, fmt.Errorf("read watch %s: %w", key, err)
+			}
+		} else if err := json.Unmarshal([]byte(raw), &selection); err != nil {
+			return nil, fmt.Errorf("read watch %s: %w", key, err)
+		}
+		m[key] = PodWatchEntry{PodWatchSelection: selection, UpdatedAt: updatedAt}
 	}
-	return m, nil
+	return m, rows.Err()
 }
 
 func (c *Scoped) HideHoneypotEvent(ctx context.Context, ns, honeypot, eventID string) error {

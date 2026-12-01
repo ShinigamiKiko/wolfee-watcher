@@ -5,7 +5,6 @@ import (
 	"errors"
 	"log/slog"
 	"net/http"
-	"sync"
 	"sync/atomic"
 	"time"
 
@@ -70,12 +69,9 @@ type Server struct {
 	queryReqs          atomic.Int64
 	queryLatencyNanos  atomic.Int64
 
-	eventQueue    chan queueItem
-	ingestWorkers int
-	workerWG      sync.WaitGroup
-	workerQuit    chan struct{}
-	quitOnce      sync.Once
-	traceeSrv     atomic.Pointer[http.Server]
+	ingestSlots chan struct{}
+	publish     func(context.Context, []*mapper.UIEvent) error
+	traceeSrv   atomic.Pointer[http.Server]
 
 	querySem     chan struct{}
 	queryLimiter *ratelimit.Limiter
@@ -90,32 +86,23 @@ func New(ctx context.Context, h *hub.Hub, addr string) *Server {
 	queryPerMin := env.Int("TRACEE_QUERY_RATE_PER_MIN", 240)
 	queryTimeoutMS := env.Int("TRACEE_QUERY_TIMEOUT_MS", 4000)
 
-	queueSize := env.Int("TRACEE_INGEST_QUEUE_SIZE", 50000)
 	workers := env.Int("TRACEE_INGEST_WORKERS", 8)
 
 	s := &Server{
-		ctx:           ctx,
-		hub:           h,
-		addr:          addr,
-		podCache:      k8s.New(ctx),
-		startTime:     time.Now(),
-		eventQueue:    make(chan queueItem, queueSize),
-		ingestWorkers: workers,
-		workerQuit:    make(chan struct{}),
-		querySem:      make(chan struct{}, queryConc),
-		queryLimiter:  ratelimit.New(max(10, queryPerMin/6), queryPerMin),
-		queryTimeout:  time.Duration(queryTimeoutMS) * time.Millisecond,
-		debugLogs:     env.Bool("TRACEE_BRIDGE_DEBUG_LOGS", false),
-	}
-
-	for i := 0; i < workers; i++ {
-		s.workerWG.Add(1)
-		go s.ingestWorker()
+		ctx:         ctx,
+		hub:         h,
+		addr:        addr,
+		podCache:    k8s.New(ctx),
+		startTime:   time.Now(),
+		ingestSlots: make(chan struct{}, workers), publish: h.PublishBatch,
+		querySem:     make(chan struct{}, queryConc),
+		queryLimiter: ratelimit.New(max(10, queryPerMin/6), queryPerMin),
+		queryTimeout: time.Duration(queryTimeoutMS) * time.Millisecond,
+		debugLogs:    env.Bool("TRACEE_BRIDGE_DEBUG_LOGS", false),
 	}
 
 	slog.Info("ingest_pipeline_started",
 		"component", "tracee-bridge/server",
-		"queue_capacity", queueSize,
 		"workers", workers,
 		"query_max_concurrency", queryConc,
 		"query_rate_per_min", queryPerMin,
@@ -124,33 +111,7 @@ func New(ctx context.Context, h *hub.Hub, addr string) *Server {
 	return s
 }
 
-func (s *Server) ingestWorker() {
-	defer s.workerWG.Done()
-	for {
-		select {
-		case item, ok := <-s.eventQueue:
-			if !ok {
-				return
-			}
-			s.process(item)
-		case <-s.workerQuit:
-			return
-		}
-	}
-}
-
-func (s *Server) process(item queueItem) {
-	s.enrich(item)
-	ui := item.ev
-	if ui.Namespace != "" && s.podCache.IsSystemNS(ui.Namespace) {
-		return
-	}
-	s.hub.Broadcast(ui)
-	s.eventsAccepted.Add(1)
-}
-
 func (s *Server) Shutdown(timeout time.Duration) {
-	deadline := time.Now().Add(timeout)
 
 	if srv := s.traceeSrv.Load(); srv != nil {
 		shutCtx, cancel := context.WithTimeout(context.Background(), timeout)
@@ -162,38 +123,6 @@ func (s *Server) Shutdown(timeout time.Duration) {
 		cancel()
 	}
 
-	for len(s.eventQueue) > 0 && time.Now().Before(deadline) {
-		time.Sleep(25 * time.Millisecond)
-	}
-	remaining := len(s.eventQueue)
-	s.quitOnce.Do(func() { close(s.workerQuit) })
-	workersDone := make(chan struct{})
-	go func() {
-		s.workerWG.Wait()
-		close(workersDone)
-	}()
-	select {
-	case <-workersDone:
-	case <-time.After(time.Until(deadline)):
-		slog.Error("ingest_workers_drain_incomplete",
-			"component", "tracee-bridge/server",
-			"remaining", remaining,
-			"timeout", timeout.String(),
-			"impact", "in-flight events may not have reached kafka")
-		return
-	}
-
-	if remaining > 0 {
-		slog.Error("ingest_queue_drain_incomplete",
-			"component", "tracee-bridge/server",
-			"remaining", remaining,
-			"timeout", timeout.String(),
-			"impact", "events_lost_before_kafka")
-		return
-	}
-	slog.Info("ingest_queue_drained",
-		"component", "tracee-bridge/server",
-		"accepted_total", s.eventsAccepted.Load())
 }
 
 func (s *Server) enrich(item queueItem) {

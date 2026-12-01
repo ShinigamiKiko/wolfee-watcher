@@ -19,6 +19,19 @@ export function CreateModal({
   if (!showModal) return null;
   const svc = svcByName(formSvc, catalog);
   const name = formName.trim() || svc.defaultName;
+  const policyExample = `apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: ${JSON.stringify(`${name}-isolation`)}
+  namespace: ${JSON.stringify(formNs.trim() || 'namespace')}
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/instance: ${JSON.stringify(name)}
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - {}
+  egress: []`;
   return (
     <div className="hp-modal-overlay" onClick={e => e.target === e.currentTarget && setShowModal(false)}>
       <div className="hp-modal" role="dialog" aria-modal="true" aria-labelledby="hp-create-title">
@@ -110,6 +123,16 @@ export function CreateModal({
               Looks like a regular Helm release: standard app.kubernetes.io labels, no trap markers. Tracked by workload
               UID; connections are correlated with the client pod and service account.
             </div>
+          </div>
+
+          <div className="hp-plan-note" role="alert">
+            Network isolation requires manual setup. Review and apply a suitable NetworkPolicy yourself; the operator
+            does not create or delete it. This example allows ingress and blocks egress. Adapt the selector and rules
+            for your cluster; NetworkPolicies are additive.
+            <details>
+              <summary>Example NetworkPolicy</summary>
+              <pre>{policyExample}</pre>
+            </details>
           </div>
 
           {createErr && (

@@ -87,24 +87,23 @@ export function isTracepoint(syscall) {
   return TRACEPOINT_SET.has(syscall);
 }
 
-const DEDUP_BUCKET_MS = 5 * 60 * 1000;
-
 export function dedupRuntimeEvents(evts) {
-  const seen = new Set();
+  const seen = new Map();
   const out = [];
   for (const e of evts) {
     if (e._anomaly) {
       out.push(e);
       continue;
     }
-    const bucket = Math.floor(new Date(e.ts).getTime() / DEDUP_BUCKET_MS);
-    const bin = e.execpath || e.process || e.syscall;
-    const podUID = e.podUID || e.pod_uid || '';
-    const key = `${bucket}|${e.namespace}|${e.pod}|${podUID}|${bin}|${e.cmdline || ''}`;
-    if (!seen.has(key)) {
-      seen.add(key);
-      out.push(e);
+    const key =
+      e.forensicGroup || e.event_id || (typeof e.id === 'string' && e.id) || (e._rid != null && `row:${e._rid}`);
+    if (key && seen.has(key)) {
+      const i = seen.get(key);
+      if ((e.repeatCount || 1) > (out[i].repeatCount || 1)) out[i] = e;
+      continue;
     }
+    if (key) seen.set(key, out.length);
+    out.push(e);
   }
   return out;
 }

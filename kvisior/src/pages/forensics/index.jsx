@@ -1,5 +1,5 @@
 import { apiFetch } from '../../data/cluster';
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useMemo } from 'react';
 import '../../styles/forensics/forensics.scss';
 import { useSensor } from '../../context/SensorContext';
 import { podName } from '../../utils/format';
@@ -8,6 +8,7 @@ import { SeverityModal } from './SeverityModal';
 import { PodDetail } from './PodDetail';
 import { PodList } from './PodList';
 import { NsList } from './NsList';
+import { useForensicOverview } from './OverviewProvider';
 import { NETWORK_KINDS } from '../alerts/alertsConstants';
 
 function anomalyToForensic(a) {
@@ -34,36 +35,11 @@ export function Forensics() {
   const { config, save, getSev } = useSeverityConfig();
 
   const [anomalies, setAnomalies] = useState([]);
-  const [eventSummary, setEventSummary] = useState([]);
+  const overview = useForensicOverview();
+  const eventSummary = overview.data?.events || [];
+  const anomalyCounts = overview.data?.anomalies || [];
   const [activeWatches, setActiveWatches] = useState([]);
-
-  useEffect(() => {
-    const load = () =>
-      apiFetch('/v1/forensic-summary', { credentials: 'same-origin' })
-        .then(r => (r.ok ? r.json() : null))
-        .then(d => {
-          if (d?.events) setEventSummary(d.events);
-        })
-        .catch(() => {});
-    load();
-    const t = setInterval(load, 30_000);
-    return () => clearInterval(t);
-  }, []);
-
-  useEffect(() => {
-    const load = () =>
-      apiFetch('/anomaly/api/anomalies?limit=99999', { credentials: 'same-origin' })
-        .then(r => (r.ok ? r.json() : null))
-        .then(d => {
-          if (d?.events) setAnomalies(d.events);
-        })
-        .catch(() => {});
-    load();
-    const t = setInterval(load, 10_000);
-    return () => clearInterval(t);
-  }, []);
-
-  const anomalyEvents = anomalies.filter(a => NETWORK_KINDS.has(a.kind) || a.syscall).map(anomalyToForensic);
+  const anomalyEvents = useMemo(() => anomalies.map(anomalyToForensic), [anomalies]);
 
   useEffect(() => {
     let alive = true;
@@ -87,6 +63,56 @@ export function Forensics() {
   const [activeNS, setActiveNS] = useState(null);
   const [activePod, setActivePod] = useState(null);
   const [sevModalOpen, setSevModalOpen] = useState(false);
+
+  useEffect(() => {
+    if (!activePod || view !== 'detail') return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    const params = new URLSearchParams({
+      ns: activeNS,
+      pod: podName(activePod),
+      pod_uid: activePod.metadata?.uid || activePod.uid || '',
+      pod_ip: activePod.status?.podIP || '',
+    });
+    let head;
+    let timer;
+    setAnomalies([]);
+    // Move the watermark only after all pages up to the previous head have arrived.
+    async function refresh() {
+      let before;
+      let nextHead;
+      try {
+        for (;;) {
+          if (before) params.set('before', before);
+          else params.delete('before');
+          const res = await apiFetch('/v1/forensic-anomalies?' + params, { signal });
+          if (!res.ok) throw new Error('Forensic anomalies unavailable');
+          const { events } = await res.json();
+          if (signal.aborted) return;
+          nextHead ??= events[0]?.id;
+          const stop = head ? events.findIndex(e => e.id === head) : -1;
+          const page = stop < 0 ? events : events.slice(0, stop);
+          if (page.length)
+            setAnomalies(prev => {
+              const ids = new Set(prev.map(e => e.id));
+              return prev.concat(page.filter(e => !ids.has(e.id)));
+            });
+          if (stop >= 0 || events.length < 200) break;
+          before = events[events.length - 1].id;
+        }
+        head = nextHead || head;
+      } catch {
+        // Retry from the last completed watermark.
+      } finally {
+        if (!signal.aborted) timer = setTimeout(refresh, 15_000);
+      }
+    }
+    refresh();
+    return () => {
+      controller.abort();
+      clearTimeout(timer);
+    };
+  }, [activePod, activeNS, view]);
 
   function openNS(ns) {
     setActiveNS(ns);
@@ -131,12 +157,17 @@ export function Forensics() {
         )}
       </div>
 
+      {!overview.data && (
+        <div role="status">{overview.error ? 'Forensic history unavailable. Retrying…' : 'Loading event counts…'}</div>
+      )}
+      {overview.data && overview.error && <div role="status">Showing the last available event counts.</div>}
       {view === 'ns' && (
         <NsList
           namespaces={namespaces}
           pods={pods}
           eventSummary={eventSummary}
-          anomalyEvents={anomalyEvents}
+          countsReady={Boolean(overview.data)}
+          anomalyEvents={anomalyCounts}
           activeWatches={activeWatches}
           getSev={getSev}
           onSelect={openNS}
@@ -148,7 +179,8 @@ export function Forensics() {
           ns={activeNS}
           pods={pods}
           eventSummary={eventSummary}
-          anomalyEvents={anomalyEvents}
+          countsReady={Boolean(overview.data)}
+          anomalyEvents={anomalyCounts}
           activeWatches={activeWatches}
           getSev={getSev}
           onSelect={openPod}
@@ -162,7 +194,7 @@ export function Forensics() {
           getSev={getSev}
           onEventsCleared={(name, namespace) => {
             setAnomalies(prev => prev.filter(a => !(a.src_pod === name && a.src_namespace === namespace)));
-            setEventSummary(prev => prev.filter(e => !(e.pod === name && e.namespace === namespace)));
+            overview.reload();
           }}
           onBack={() => goBack('pods')}
         />

@@ -1,5 +1,8 @@
 # Deploying Wolfee-Watcher from scratch
 
+Installations using the standalone runtime schema have their matching images, chart and migrator under [deploy/standalone](deploy/standalone/README.md). Use that build context to upgrade an existing standalone deployment. This guide covers the multi-cluster schema at the repository root.
+
+
 This guide describes how to stand up the full platform on a fresh cluster.
 
 The deployment is built for a **single-node cluster running containerd**: the

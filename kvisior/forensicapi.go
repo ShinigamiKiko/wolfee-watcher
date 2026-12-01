@@ -9,70 +9,84 @@ import (
 	"time"
 
 	"github.com/wolfee-watcher/kvisior/internal/clusterctx"
-	"github.com/wolfee-watcher/kvisior/internal/podwatch"
 	"github.com/wolfee-watcher/kvisior/internal/store"
-	"golang.org/x/sync/singleflight"
 )
 
+type forensicSummary struct {
+	Events    []store.BinaryEventSummary `json:"events"`
+	Anomalies []store.AnomalyCount       `json:"anomalies"`
+}
 type forensicSummaryEntry struct {
-	events  []store.BinaryEventSummary
+	value   *forensicSummary
 	expires time.Time
+	pending chan struct{}
+	err     error
 }
-
 type forensicSummaryCache struct {
-	mu      sync.RWMutex
-	entries map[string]forensicSummaryEntry
-	sf      singleflight.Group
+	mu      sync.Mutex
+	entries map[string]*forensicSummaryEntry
 }
 
-func (c *forensicSummaryCache) lookup(cluster string) ([]store.BinaryEventSummary, bool) {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-	e, ok := c.entries[cluster]
-	if !ok || !time.Now().Before(e.expires) {
-		return nil, false
-	}
-	return e.events, true
-}
-
-func (c *forensicSummaryCache) invalidate(cluster string) {
+func (c *forensicSummaryCache) invalidate(id string) {
 	c.mu.Lock()
-	delete(c.entries, cluster)
-	c.mu.Unlock()
+	defer c.mu.Unlock()
+	delete(c.entries, id)
 }
-
-func (c *forensicSummaryCache) get(ctx context.Context, sc *store.Scoped) ([]store.BinaryEventSummary, error) {
-	if events, ok := c.lookup(sc.ID()); ok {
-		return events, nil
+func (c *forensicSummaryCache) get(ctx context.Context, id string, load func(context.Context) (*forensicSummary, error)) (*forensicSummary, error) {
+	c.mu.Lock()
+	if c.entries == nil {
+		c.entries = make(map[string]*forensicSummaryEntry)
 	}
-	result, err, _ := c.sf.Do("forensic-summary/"+sc.ID(), func() (any, error) {
-		if events, ok := c.lookup(sc.ID()); ok {
-			return events, nil
-		}
-		qctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 20*time.Second)
-		defer cancel()
-		events, err := sc.QueryBinaryEventSummary(qctx)
-		if err != nil {
-			return nil, err
-		}
-		c.mu.Lock()
-		if c.entries == nil {
-			c.entries = make(map[string]forensicSummaryEntry)
-		}
-		c.entries[sc.ID()] = forensicSummaryEntry{
-			events:  events,
-			expires: time.Now().Add(30 * time.Second),
-		}
-		c.mu.Unlock()
-		return events, nil
-	})
-	if err != nil {
+	e := c.entries[id]
+	if e == nil {
+		e = &forensicSummaryEntry{}
+		c.entries[id] = e
+	}
+	if e.pending == nil && !time.Now().Before(e.expires) {
+		e.pending = make(chan struct{})
+		go func() {
+			qctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 20*time.Second)
+			defer cancel()
+			value, err := load(qctx)
+			c.mu.Lock()
+			defer c.mu.Unlock()
+			e.err = err
+			if err == nil {
+				e.value = value
+				e.expires = time.Now().Add(30 * time.Second)
+			} else {
+				e.expires = time.Now().Add(3 * time.Second)
+			}
+			close(e.pending)
+			e.pending = nil
+		}()
+	}
+	value, err, pending := e.value, e.err, e.pending
+	c.mu.Unlock()
+	if value != nil {
+		return value, nil
+	}
+	if pending == nil {
 		return nil, err
 	}
-	return result.([]store.BinaryEventSummary), nil
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-pending:
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return e.value, e.err
 }
 
-func registerForensicRoutes(mux *http.ServeMux, st *store.Store, watches *podwatch.Manager, authed func(http.Handler) http.Handler, fed *federation) {
+type forensicWatch interface {
+	GetWatch(context.Context, string, string) (store.PodWatchSelection, error)
+	SetWatch(context.Context, string, string, store.PodWatchSelection) error
+	DeleteWatch(context.Context, string, string) error
+	GetEvents(string, string, string, string) []json.RawMessage
+}
+
+func registerForensicRoutes(mux *http.ServeMux, st *store.Store, watches forensicWatch, authed func(http.Handler) http.Handler, fed *federation) {
 	if st != nil {
 		registerForensicHistoryRoutes(mux, st, authed)
 	}
@@ -89,7 +103,8 @@ func registerForensicRoutes(mux *http.ServeMux, st *store.Store, watches *podwat
 		case http.MethodGet:
 			sc, err := watches.GetWatch(r.Context(), ns, pod)
 			if err != nil {
-				sc = store.PodWatchSelection{}
+				http.Error(w, "watch database unavailable", http.StatusServiceUnavailable)
+				return
 			}
 			json.NewEncoder(w).Encode(map[string]any{
 				"syscalls": sc.Syscalls, "lsm_hooks": sc.LSMHooks, "tracepoints": sc.Tracepoints,
@@ -141,6 +156,23 @@ func registerForensicRoutes(mux *http.ServeMux, st *store.Store, watches *podwat
 
 func registerForensicHistoryRoutes(mux *http.ServeMux, st *store.Store, authed func(http.Handler) http.Handler) {
 	var summaryCache forensicSummaryCache
+	mux.Handle("/v1/selected-runtime-events", authed(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+		events, err := st.Cluster(clusterctx.ForRead(r)).QuerySelectedRuntimeEvents(r.Context(), limit)
+		if err != nil {
+			http.Error(w, `{"error":"database error"}`, http.StatusInternalServerError)
+			return
+		}
+		if events == nil {
+			events = []json.RawMessage{}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"events": events})
+	})))
 
 	mux.Handle("/v1/binary-events", authed(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet {
@@ -170,15 +202,48 @@ func registerForensicHistoryRoutes(mux *http.ServeMux, st *store.Store, authed f
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 			return
 		}
-		summary, err := summaryCache.get(r.Context(), st.Cluster(clusterctx.ForRead(r)))
+		scope := st.Cluster(clusterctx.ForRead(r))
+		summary, err := summaryCache.get(r.Context(), scope.ID(), func(ctx context.Context) (*forensicSummary, error) {
+			events, err := scope.QueryBinaryEventSummary(ctx)
+			if err != nil {
+				return nil, err
+			}
+			counts, err := scope.QueryForensicAnomalyCounts(ctx)
+			if err != nil {
+				return nil, err
+			}
+			return &forensicSummary{Events: events, Anomalies: counts}, nil
+		})
 		if err != nil {
 			http.Error(w, `{"error":"database error"}`, http.StatusInternalServerError)
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]any{"events": summary})
+		_ = json.NewEncoder(w).Encode(summary)
 	})))
 
+	mux.Handle("GET /v1/forensic-anomalies", authed(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		if q.Get("ns") == "" || q.Get("pod") == "" {
+			http.Error(w, "ns and pod required", 400)
+			return
+		}
+		before, err := strconv.ParseInt(q.Get("before"), 10, 64)
+		if q.Has("before") && (err != nil || before < 0) {
+			http.Error(w, "invalid cursor", 400)
+			return
+		}
+		rows, err := st.Cluster(clusterctx.ForRead(r)).QueryPodAnomalies(r.Context(), q.Get("ns"), q.Get("pod"), q.Get("pod_uid"), q.Get("pod_ip"), before)
+		if err != nil {
+			http.Error(w, "history unavailable", 500)
+			return
+		}
+		if rows == nil {
+			rows = []json.RawMessage{}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(map[string]any{"events": rows})
+	})))
 	mux.Handle("/v1/forensic-events/clear", authed(mutationsRequireAdmin(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -194,7 +259,7 @@ func registerForensicHistoryRoutes(mux *http.ServeMux, st *store.Store, authed f
 			http.Error(w, `{"error":"database error"}`, http.StatusInternalServerError)
 			return
 		}
-		summaryCache.invalidate(clusterctx.ForRead(r))
+		summaryCache.invalidate(st.Cluster(clusterctx.ForRead(r)).ID())
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"runtime_deleted": deleted.Runtime,
@@ -215,16 +280,12 @@ func registerForensicHistoryRoutes(mux *http.ServeMux, st *store.Store, authed f
 			return
 		}
 		scope := st.Cluster(clusterctx.ForRead(r))
-		selected, err := scope.GetPodWatch(r.Context(), ns, pod)
-		if err != nil {
-			http.Error(w, `{"error":"database error"}`, http.StatusInternalServerError)
-			return
-		}
+		// Rows were selected at capture time. Disabling a watch preserves its history.
 		sinceID, _ := strconv.ParseInt(r.URL.Query().Get("since_id"), 10, 64)
 		beforeID, _ := strconv.ParseInt(r.URL.Query().Get("before_id"), 10, 64)
 		page, err := scope.QueryFilteredBinaryEvents(r.Context(), store.ForensicEventQuery{
 			Namespace: ns, Pod: pod, PodUID: podUID, ContainerID: containerID,
-			Syscalls: store.WatchedSyscalls(selected), SinceID: sinceID, BeforeID: beforeID,
+			SinceID: sinceID, BeforeID: beforeID,
 		})
 		if err != nil {
 			http.Error(w, `{"error":"database error"}`, http.StatusInternalServerError)

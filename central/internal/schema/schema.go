@@ -1,6 +1,6 @@
 package schema
 
-const Version = "0022-forensic-layers"
+const Version = "0024-runtime-delivery"
 
 var DDL = []string{
 	`CREATE TABLE IF NOT EXISTS schema_migrations (

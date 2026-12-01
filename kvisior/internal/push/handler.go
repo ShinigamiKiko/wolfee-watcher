@@ -11,6 +11,7 @@ import (
 	"github.com/wolfee-watcher/kvisior/internal/clusterctx"
 	"github.com/wolfee-watcher/kvisior/internal/hub"
 	"github.com/wolfee-watcher/kvisior/internal/podindex"
+	"github.com/wolfee-watcher/kvisior/internal/podwatch"
 	"github.com/wolfee-watcher/kvisior/internal/rules"
 	"github.com/wolfee-watcher/kvisior/internal/store"
 )
@@ -133,14 +134,38 @@ func (h *Handler) HandleEvents(w http.ResponseWriter, r *http.Request) {
 	}
 	for _, raw := range body.Events {
 		var ev map[string]any
-		if json.Unmarshal(raw, &ev) == nil {
-			if sc, _ := ev["syscall"].(string); h.matcher.AllowsLiveStream(sc) {
+		if err := json.Unmarshal(raw, &ev); err != nil || ev == nil {
+			http.Error(w, "invalid runtime event", http.StatusBadRequest)
+			return
+		}
+		{
+			sc, _ := ev["syscall"].(string)
+			matches := h.matcher.Match(ev)
+			selected := rules.IsBinaryExec(sc) || len(matches) > 0
+			if !h.syncWrite(w, r, "selected runtime event", func(ctx context.Context) error {
+				scope := h.cluster(r)
+				if !selected {
+					var err error
+					selected, err = podwatch.Selected(ctx, scope, ev)
+					if err != nil {
+						return err
+					}
+				}
+				if selected {
+					return scope.InsertBinaryExecEvent(ctx, raw)
+				}
+				return nil
+			}) {
+				return
+			}
+			if selected {
 				h.hub.Publish(hub.Event{Cluster: clusterctx.ForPush(r), Type: "tracee_event", Data: raw})
 			}
-			for _, v := range h.matcher.Match(ev) {
+			for _, v := range matches {
 				ns, _ := ev["namespace"].(string)
 				pod, _ := ev["pod"].(string)
-				fp := store.Fingerprint(clusterctx.ForPush(r), v.RuleID, ns, pod)
+				node, _ := ev["node"].(string)
+				fp := store.Fingerprint(clusterctx.ForPush(r), v.RuleID, ns, pod, node)
 				ruleID, ruleName, sev := v.RuleID, v.Rule, v.Sev
 				rawCopy := append(json.RawMessage(nil), raw...)
 				if !h.syncWrite(w, r, "syscall violation", func(ctx context.Context) error {

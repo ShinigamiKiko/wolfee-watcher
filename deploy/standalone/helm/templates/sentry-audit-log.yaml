@@ -1,0 +1,69 @@
+{{- if and .Values.sentryAudit.enabled .Values.sentryAudit.auditLog.enabled }}
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: sentry-audit-log
+  namespace: {{ include "kvisior.namespace" . }}
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: sentry-audit-log
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: sentry-audit-log
+    spec:
+      nodeSelector:
+        {{- toYaml .Values.sentryAudit.auditLog.nodeSelector | nindent 8 }}
+      tolerations:
+        - effect: NoSchedule
+          operator: Exists
+      containers:
+        - name: audit-log-reader
+          image: "{{ include "kvisior.image" .Values.sentryAudit.auditLog.image }}"
+          imagePullPolicy: {{ .Values.sentryAudit.auditLog.image.pullPolicy }}
+          env:
+            - name: AUDIT_LOG_READER
+              value: "true"
+            - name: AUDIT_LOG_PATH
+              value: {{ printf "/host-audit/%s" .Values.sentryAudit.auditLog.fileName | quote }}
+            - name: AUDIT_LOG_STATE_DIR
+              value: /var/lib/sentry-audit-log
+            - name: AUDIT_LOG_START_AT_END
+              value: {{ .Values.sentryAudit.auditLog.startAtEnd | quote }}
+            - name: DELIVERY_SPOOL_DIR
+              value: /var/lib/sentry-audit-log
+            - name: KVISIOR_PUSH_URL
+              value: "http://kvisior-ui.{{ include "kvisior.namespace" . }}.svc.cluster.local:80"
+            - name: INTERNAL_PUSH_SECRET
+              value: {{ .Values.global.internalPushSecret | quote }}
+          securityContext:
+            runAsNonRoot: false
+            runAsUser: 0
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: audit-log
+              mountPath: /host-audit
+              readOnly: true
+            - name: state
+              mountPath: /var/lib/sentry-audit-log
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              cpu: 500m
+              memory: 256Mi
+      volumes:
+        - name: audit-log
+          hostPath:
+            path: {{ .Values.sentryAudit.auditLog.hostDirectory | quote }}
+            type: Directory
+        - name: state
+          hostPath:
+            path: {{ .Values.sentryAudit.auditLog.stateDirectory | quote }}
+            type: DirectoryOrCreate
+{{- end }}

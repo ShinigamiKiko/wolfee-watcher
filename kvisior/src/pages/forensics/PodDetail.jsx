@@ -1,4 +1,5 @@
 import { apiFetch } from '../../data/cluster';
+import { useBridge } from '../../context/BridgeContext';
 import { useState, useMemo, useEffect } from 'react';
 import { podName, podNS, podContainers } from '../../utils/format';
 import { usePerms } from '../../context/PermissionsContext';
@@ -34,6 +35,7 @@ const WATCH_TABS = [
 ];
 
 export function PodDetail({ pod, allEvents = [], activeWatches = [], getSev, onEventsCleared }) {
+  const { events: liveEvents } = useBridge();
   const [windowH, setWindowH] = useState(24);
   const [activeContainer, setActiveContainer] = useState(null);
   const [watching, setWatching] = useState(false);
@@ -45,6 +47,8 @@ export function PodDetail({ pod, allEvents = [], activeWatches = [], getSev, onE
   const [watchedSyscalls, setWatchedSyscalls] = useState([]);
   const [watchEvents, setWatchEvents] = useState([]);
   const [watchNoStore, setWatchNoStore] = useState(false);
+  const [watchSaving, setWatchSaving] = useState(false);
+  const [watchError, setWatchError] = useState(null);
   const [watchLoaded, setWatchLoaded] = useState(false);
   const [clearLoading, setClearLoading] = useState(false);
   const [clearError, setClearError] = useState(null);
@@ -53,7 +57,8 @@ export function PodDetail({ pod, allEvents = [], activeWatches = [], getSev, onE
   const pName = podName(pod);
   const pNS = podNS(pod);
   const pUID = pod?.metadata?.uid || pod?.uid || '';
-  const pContainerID = pod?.status?.containerStatuses?.[0]?.containerID?.replace(/^\w+:\/\//, '') || '';
+  const pContainerID =
+    pod?._containerID || pod?.status?.containerStatuses?.[0]?.containerID?.replace(/^\w+:\/\//, '') || '';
   const gone = pod?._gone === true;
   const watchKey = watchedSyscalls.join(',');
 
@@ -63,9 +68,7 @@ export function PodDetail({ pod, allEvents = [], activeWatches = [], getSev, onE
     podUID: pUID,
     containerID: pContainerID,
     gone,
-    ready: watchLoaded,
-    watchKey,
-    windowH,
+    ready: Boolean(pName && pNS),
   });
 
   useEffect(() => {
@@ -107,6 +110,9 @@ export function PodDetail({ pod, allEvents = [], activeWatches = [], getSev, onE
 
   useEffect(() => {
     setWatchLoaded(false);
+    setWatchNoStore(false);
+    setWatchError(null);
+    setWatchedSyscalls([]);
     let cancelled = false;
     apiFetch(`/v1/pod-watch?ns=${encodeURIComponent(pNS)}&pod=${encodeURIComponent(pName)}`, {
       credentials: 'same-origin',
@@ -116,7 +122,8 @@ export function PodDetail({ pod, allEvents = [], activeWatches = [], getSev, onE
           if (!cancelled) setWatchNoStore(true);
           return null;
         }
-        return r.ok ? r.json() : null;
+        if (!r.ok) throw new Error('Cannot load watch settings');
+        return r.json();
       })
       .then(d => {
         if (!cancelled && d) {
@@ -126,20 +133,28 @@ export function PodDetail({ pod, allEvents = [], activeWatches = [], getSev, onE
       .finally(() => {
         if (!cancelled) setWatchLoaded(true);
       })
-      .catch(() => {});
+      .catch(() => {
+        if (!cancelled) {
+          setWatchNoStore(true);
+          setWatchError('Cannot load watch settings');
+        }
+      });
     return () => {
       cancelled = true;
     };
   }, [pNS, pName]);
 
   const saveWatch = async next => {
-    setWatchedSyscalls(next);
+    if (!watchLoaded || watchNoStore || watchSaving) return;
+    setWatchSaving(true);
+    setWatchError(null);
     const url = `/v1/pod-watch?ns=${encodeURIComponent(pNS)}&pod=${encodeURIComponent(pName)}`;
     try {
+      let response;
       if (next.length === 0) {
-        await apiFetch(url, { method: 'DELETE', credentials: 'same-origin' });
+        response = await apiFetch(url, { method: 'DELETE', credentials: 'same-origin' });
       } else {
-        await apiFetch(url, {
+        response = await apiFetch(url, {
           method: 'PUT',
           credentials: 'same-origin',
           headers: { 'Content-Type': 'application/json' },
@@ -150,7 +165,13 @@ export function PodDetail({ pod, allEvents = [], activeWatches = [], getSev, onE
           }),
         });
       }
-    } catch {}
+      if (!response.ok) throw new Error();
+      setWatchedSyscalls(next);
+    } catch {
+      setWatchError('Could not save watch settings');
+    } finally {
+      setWatchSaving(false);
+    }
   };
 
   const toggleWatch = (name, famSet, max) => {
@@ -245,7 +266,7 @@ export function PodDetail({ pod, allEvents = [], activeWatches = [], getSev, onE
   const podEvents = useMemo(() => {
     const windowMs = windowH * 60 * 60 * 1000;
     const now = Date.now();
-    const binary = [...allEvents, ...pulled.events].filter(e => {
+    const binary = [...allEvents, ...pulled.events, ...liveEvents.filter(e => e.forensicGroup)].filter(e => {
       if (e.pod !== pName || e.namespace !== pNS) return false;
       if (e.podUID && pUID && e.podUID !== pUID) return false;
       if (!e.podUID && e.containerId && pContainerID && e.containerId !== pContainerID) return false;
@@ -260,7 +281,7 @@ export function PodDetail({ pod, allEvents = [], activeWatches = [], getSev, onE
       return isWithinWindow(e.ts, now, windowMs);
     });
     return dedupRuntimeEvents([...binary, ...watch]);
-  }, [allEvents, pulled.events, pName, pNS, pUID, pContainerID, windowH, watchEvents]);
+  }, [allEvents, pulled.events, liveEvents, pName, pNS, pUID, pContainerID, windowH, watchEvents]);
 
   const containers = useMemo(() => {
     const fromSpec = podContainers(pod);
@@ -355,6 +376,11 @@ export function PodDetail({ pod, allEvents = [], activeWatches = [], getSev, onE
             </button>
           )}
           <LogsExport ns={pNS} pod={pName} container={activeContainer} gone={gone} />
+          {watchError && (
+            <div role="alert" className="fns-snap-error">
+              {watchError}
+            </div>
+          )}
           {clearError && <div className="fns-snap-error">{clearError}</div>}
           {!gone && (
             <button className="fns-btn fns-btn--upper" disabled={upperLoading} onClick={doUpperDir}>
@@ -424,6 +450,7 @@ export function PodDetail({ pod, allEvents = [], activeWatches = [], getSev, onE
             windowH={windowH}
             setWindowH={setWindowH}
             coverage={pulled.coverage}
+            onLoadOlder={pulled.loadMore}
             activeContainer={activeContainer}
             podIP={pod?.status?.podIP}
             getSev={getSev}

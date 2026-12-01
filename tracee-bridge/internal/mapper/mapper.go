@@ -1,6 +1,8 @@
 package mapper
 
 import (
+	"crypto/sha256"
+	"encoding/json"
 	"fmt"
 	"strings"
 	"sync/atomic"
@@ -10,11 +12,12 @@ import (
 )
 
 type TraceeEvent struct {
-	Timestamp           int64 `json:"timestamp"`
-	ProcessID           int   `json:"processId"`
-	HostProcessID       int   `json:"hostProcessId"`
-	HostParentProcessID int   `json:"hostParentProcessId"`
-	HostThreadID        int   `json:"hostThreadId"`
+	Original            json.RawMessage `json:"-"`
+	Timestamp           int64           `json:"timestamp"`
+	ProcessID           int             `json:"processId"`
+	HostProcessID       int             `json:"hostProcessId"`
+	HostParentProcessID int             `json:"hostParentProcessId"`
+	HostThreadID        int             `json:"hostThreadId"`
 
 	UserID         int    `json:"userId"`
 	ProcessName    string `json:"processName"`
@@ -55,6 +58,7 @@ type TraceeArg struct {
 }
 
 type UIEvent struct {
+	EventID     string         `json:"event_id,omitempty"`
 	ID          int64          `json:"id"`
 	Ts          time.Time      `json:"ts"`
 	Syscall     string         `json:"syscall"`
@@ -78,26 +82,19 @@ type UIEvent struct {
 	Category string `json:"category,omitempty"`
 }
 
-var DroppedSysNs atomic.Int64
-
-var systemNamespaces = map[string]bool{
-	"kube-system":      true,
-	"kube-public":      true,
-	"kube-node-lease":  true,
-	"calico-system":    true,
-	"calico-apiserver": true,
-	"cilium":           true,
-	"cert-manager":     true,
-	"monitoring":       true,
-	"ingress-nginx":    true,
-}
-
 var globalID = func() *atomic.Int64 {
 	var id atomic.Int64
 	id.Store(time.Now().UnixNano())
 	return &id
 }()
 
+func sourceID(t *TraceeEvent) string {
+	raw := t.Original
+	if len(raw) == 0 {
+		raw, _ = json.Marshal(t)
+	}
+	return fmt.Sprintf("%x", sha256.Sum256(append([]byte(t.HostName+"\x00"), raw...)))
+}
 func Map(t *TraceeEvent) *UIEvent {
 	if len(t.Args) == 0 && len(t.Data) > 0 {
 		t.Args = t.Data
@@ -133,11 +130,6 @@ func Map(t *TraceeEvent) *UIEvent {
 		}
 	}
 	_ = containerID
-
-	if podNS != "" && systemNamespaces[podNS] {
-		DroppedSysNs.Add(1)
-		return nil
-	}
 
 	args := argsMap(t.Args)
 	process := t.ProcessName
@@ -196,7 +188,7 @@ func Map(t *TraceeEvent) *UIEvent {
 			}
 			sa, _ := addr["sa_family"].(string)
 			if sa != "AF_INET" && sa != "AF_INET6" {
-				return nil
+				break
 			}
 
 			ip, _ := addr["sin_addr"].(string)
@@ -244,7 +236,7 @@ func Map(t *TraceeEvent) *UIEvent {
 	}
 
 	return &UIEvent{
-		ID:          globalID.Add(1),
+		ID: globalID.Add(1), EventID: sourceID(t),
 		Ts:          time.Unix(0, t.Timestamp),
 		Syscall:     t.EventName,
 		EventKind:   events.KindFor(t.EventName),

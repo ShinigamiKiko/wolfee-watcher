@@ -43,7 +43,6 @@ func (w *Watcher) snapDir(dir string, prev map[string]FileEntry) (map[string]Fil
 			if isOpaqueDir(path) {
 				out[rel+"/"] = FileEntry{Path: rel + "/", kind: kindOpaqueDir}
 			}
-			return nil
 		}
 		base := filepath.Base(rel)
 		if base == aufsOpaque {
@@ -69,6 +68,11 @@ func (w *Watcher) snapDir(dir string, prev map[string]FileEntry) (map[string]Fil
 			Size:  info.Size(),
 			Mtime: info.ModTime().UTC().Format(time.RFC3339Nano),
 		}
+		metadata, err := readMetadata(path, info)
+		if err != nil {
+			return fmt.Errorf("read metadata for %s: %w", path, err)
+		}
+		e.Metadata = metadata
 		if info.Mode().IsRegular() && info.Size() > 0 && info.Size() <= maxHashBytes {
 			if p, ok := prev[rel]; ok && p.kind == kindFile && p.Size == e.Size && p.Mtime == e.Mtime && p.SHA256 != "" {
 				e.SHA256 = p.SHA256

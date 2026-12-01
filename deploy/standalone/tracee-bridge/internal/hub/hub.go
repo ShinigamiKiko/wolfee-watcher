@@ -1,0 +1,161 @@
+package hub
+
+import (
+	"context"
+	"log"
+	"log/slog"
+	"os"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/twmb/franz-go/pkg/kadm"
+	"github.com/twmb/franz-go/pkg/kgo"
+	"github.com/wolfee-watcher/tracee-bridge/internal/alerter"
+)
+
+const (
+	streamMaxMem     = int64(50_000)
+	historyReplayCap = int64(10_000)
+	chanBuf          = 64
+	defaultMaxDrops  = int32(256)
+	pgOpTimeout      = 3 * time.Second
+)
+
+type Hub struct {
+	mu             sync.RWMutex
+	clients        map[*client]struct{}
+	memHistory     [][]byte
+	ctx            context.Context
+	producer       *kgo.Client
+	produceRecords func(context.Context, ...*kgo.Record) error
+	sseConsumer    *kgo.Client
+	kafkaTopic     string
+	pool           *pgxpool.Pool
+
+	cntReceived    atomic.Int64
+	cntPassed      atomic.Int64
+	cntDropped     atomic.Int64
+	cntDedup       atomic.Int64
+	cntSSEDrops    atomic.Int64
+	cntSSEEvict    atomic.Int64
+	maxClientDrops int32
+	debugLogs      bool
+
+	alerter *alerter.Alerter
+}
+
+type client struct {
+	ch     chan []byte
+	done   chan struct{}
+	drops  atomic.Int32
+	closed atomic.Bool
+}
+
+func newClient(buf int) *client {
+	return &client{ch: make(chan []byte, buf), done: make(chan struct{})}
+}
+
+func (c *client) close() {
+	if c.closed.CompareAndSwap(false, true) {
+		close(c.done)
+	}
+}
+
+type StreamEvent struct {
+	ID   string
+	Data []byte
+}
+
+func New(ctx context.Context, brokers []string, topic string, pgDSN string) *Hub {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	h := &Hub{
+		clients:        make(map[*client]struct{}),
+		maxClientDrops: int32(envInt("SSE_CLIENT_MAX_DROPS", int(defaultMaxDrops))),
+		debugLogs:      envBool("TRACEE_BRIDGE_DEBUG_LOGS", false),
+		ctx:            ctx,
+		kafkaTopic:     topic,
+	}
+
+	producer, err := kgo.NewClient(
+		kgo.SeedBrokers(brokers...),
+		kgo.DefaultProduceTopic(topic),
+		kgo.ProducerBatchMaxBytes(10_000_000),
+		kgo.RecordDeliveryTimeout(5*time.Second),
+		kgo.RequiredAcks(kgo.AllISRAcks()),
+	)
+	if err != nil {
+		log.Fatalf("[hub] kafka producer init: %v", err)
+	}
+	h.producer = producer
+	slog.Info("kafka_producer_connected",
+		"component", "tracee-bridge/hub",
+		"brokers", brokers,
+		"topic", topic,
+		"required_acks", "all_isr")
+
+	go func() {
+		ctxC, cancel := context.WithTimeout(ctx, 10*time.Second)
+		defer cancel()
+		adm := kadm.NewClient(producer)
+		partitions := int32(envInt("KAFKA_TOPIC_PARTITIONS", 6))
+		replicas := int16(envInt("KAFKA_TOPIC_REPLICATION", -1))
+		if _, err := adm.CreateTopic(ctxC, partitions, replicas, nil, topic); err != nil {
+			if !strings.Contains(err.Error(), "TOPIC_ALREADY_EXISTS") {
+				slog.Warn("kafka_topic_ensure_failed",
+					"component", "tracee-bridge/hub",
+					"topic", topic,
+					"partitions", partitions,
+					"replication_factor", replicas,
+					"error", err)
+			}
+		}
+	}()
+
+	sseConsumer, err := kgo.NewClient(
+		kgo.SeedBrokers(brokers...),
+		kgo.ConsumeTopics(topic),
+		kgo.ConsumeResetOffset(kgo.NewOffset().AtEnd()),
+	)
+	if err != nil {
+		log.Fatalf("[hub] kafka sse consumer init: %v", err)
+	}
+	h.sseConsumer = sseConsumer
+	defer func() {
+		go h.sseFanOutLoop()
+		go h.logFunnelLoop()
+		if h.pool != nil && os.Getenv("DELIVERY_SPOOL_DIR") != "" {
+			go h.runAlerts(brokers, topic)
+		} else {
+			slog.Error("alert_consumer_disabled", "reason", "persistent storage and postgres are required")
+		}
+	}()
+
+	if pgDSN == "" {
+		slog.Warn("postgres_dsn_missing",
+			"component", "tracee-bridge/hub",
+			"mode", "in_memory_history")
+		h.alerter = alerter.New(ctx, nil)
+		return h
+	}
+	pool, err := pgxpool.New(ctx, pgDSN)
+	if err != nil {
+		slog.Warn("postgres_pool_init_failed",
+			"component", "tracee-bridge/hub",
+			"error", err,
+			"history_available", false)
+		h.alerter = alerter.New(ctx, nil)
+		return h
+	}
+	// Keep a reconnecting pool even when PostgreSQL/schema is not ready yet.
+	// Capture must not depend on a database being available at bridge startup.
+	h.pool = pool
+	h.alerter = alerter.New(ctx, pool)
+	slog.Info("postgres_pool_configured", "component", "tracee-bridge/hub")
+
+	return h
+}

@@ -2,7 +2,9 @@ package alerter
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
+	"fmt"
 	"github.com/wolfee-watcher/pkg/mtls"
 	"log/slog"
 	"strings"
@@ -28,16 +30,11 @@ const sourceTag = "tracee-bridge"
 
 type Alerter struct {
 	pool *pgxpool.Pool
-	fwd  *alertspkg.Forwarder
 
 	clusterNames alertspkg.ClusterNameCache
 
 	mu    sync.RWMutex
 	rules []matcher.Rule
-
-	syscallMu      sync.RWMutex
-	policySyscalls map[string]bool
-	policyPassAll  bool
 
 	lastRefreshOK atomic.Int64
 
@@ -47,14 +44,11 @@ type Alerter struct {
 
 func New(ctx context.Context, pool *pgxpool.Pool) *Alerter {
 	a := &Alerter{
-		pool:           pool,
-		fwd:            alertspkg.NewForwarder(),
-		dedup:          make(map[string]time.Time),
-		policySyscalls: make(map[string]bool),
+		pool: pool,
+
+		dedup: make(map[string]time.Time),
 	}
 
-	a.fwd.OnDeliveryFailed(a.persistBatch)
-	a.fwd.SpillWhenFull()
 	if pool == nil {
 		return a
 	}
@@ -68,12 +62,7 @@ func New(ctx context.Context, pool *pgxpool.Pool) *Alerter {
 	return a
 }
 
-func (a *Alerter) Close() {
-	if a == nil {
-		return
-	}
-	a.fwd.Close()
-}
+func (a *Alerter) Ready() bool { return a.lastRefreshOK.Load() != 0 }
 
 func (a *Alerter) RuleCount() int {
 	a.mu.RLock()
@@ -81,12 +70,12 @@ func (a *Alerter) RuleCount() int {
 	return len(a.rules)
 }
 
-func (a *Alerter) Evaluate(ev *mapper.UIEvent) {
+func (a *Alerter) Evaluate(ctx context.Context, ev *mapper.UIEvent, sourceID string) error {
 	a.mu.RLock()
 	rules := a.rules
 	a.mu.RUnlock()
 	if len(rules) == 0 || ev == nil {
-		return
+		return nil
 	}
 	me := matcher.Event{
 		Syscall:   ev.Syscall,
@@ -102,8 +91,8 @@ func (a *Alerter) Evaluate(ev *mapper.UIEvent) {
 		if !matcher.Matches(me, r) {
 			continue
 		}
-		fp := strings.Join([]string{"rt", r.ID, ev.Namespace, ev.Pod, ev.Syscall}, "|")
-		if !a.markFresh(fp) {
+		fp := eventFingerprint(r.ID, ev)
+		if a.seen(fp, ev.Ts) {
 			continue
 		}
 		name := alertName(r)
@@ -136,8 +125,29 @@ func (a *Alerter) Evaluate(ev *mapper.UIEvent) {
 			Fingerprint: fp,
 			Data:        payload,
 		}
-		a.fwd.Send(al)
+		deliveryID := fmt.Sprintf("%x", sha256.Sum256([]byte(sourceID+"\x00"+r.ID)))
+		tag, err := a.pool.Exec(ctx, `INSERT INTO alerts
+ (cluster_id,ts,source,det_type,rule_id,rule_name,severity,namespace,target,syscall,detail,fingerprint,data,source_delivery_id)
+ VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)
+ ON CONFLICT(cluster_id,source_delivery_id) WHERE source_delivery_id IS NOT NULL DO NOTHING`,
+			mtls.ClusterID(), al.Timestamp, al.Source, al.DetType, al.RuleID, al.RuleName, al.Severity, al.Namespace, al.Target, al.Syscall, al.Detail, al.Fingerprint, al.Data, deliveryID)
+		if err != nil {
+			return err
+		}
+		a.dedupMu.Lock()
+		a.dedup[fp] = ev.Ts
+		a.dedupMu.Unlock()
+		if tag.RowsAffected() > 0 {
+			al.ClusterID = mtls.ClusterID()
+			al.ClusterName = a.clusterNames.Resolve(ctx, a.pool, al.ClusterID)
+			alertspkg.LogSecurityAlert(ctx, "tracee-bridge/alert", al)
+		}
 	}
+	return nil
+}
+
+func eventFingerprint(ruleID string, ev *mapper.UIEvent) string {
+	return strings.Join([]string{"rt", ruleID, ev.Node, ev.Namespace, ev.Pod, ev.Syscall}, "|")
 }
 
 func alertName(r matcher.Rule) string {
@@ -168,35 +178,11 @@ func alertSeverity(r matcher.Rule, ev *mapper.UIEvent) string {
 	return strings.ToUpper(strings.TrimSpace(ev.Severity))
 }
 
-func (a *Alerter) persistBatch(batch []alertspkg.AlertLog) {
-	if a.pool == nil {
-		return
-	}
-	clusterID := mtls.ClusterID()
-	errs := alertspkg.InsertFallbackAlerts(a.pool, clusterID, batch)
-	clusterName := ""
-	for i, al := range batch {
-		if errs[i] != nil {
-			slog.Warn("alert_fallback_failed", "component", "tracee-bridge/alerter", "errors", errs[i])
-			continue
-		}
-		if clusterName == "" {
-			clusterName = a.clusterNames.Resolve(context.Background(), a.pool, clusterID)
-		}
-		al.ClusterID, al.ClusterName = clusterID, clusterName
-		alertspkg.LogSecurityAlert(context.Background(), "tracee-bridge/alert-fallback", al)
-	}
-}
-
-func (a *Alerter) markFresh(fp string) bool {
+func (a *Alerter) seen(fp string, ts time.Time) bool {
 	a.dedupMu.Lock()
 	defer a.dedupMu.Unlock()
-	now := time.Now()
-	if last, ok := a.dedup[fp]; ok && now.Sub(last) < dedupTTL {
-		return false
-	}
-	a.dedup[fp] = now
-	return true
+	previous, ok := a.dedup[fp]
+	return ok && !ts.Before(previous) && ts.Sub(previous) < dedupTTL
 }
 
 func (a *Alerter) refreshLoop(ctx context.Context) {
@@ -256,80 +242,16 @@ func (a *Alerter) refresh(ctx context.Context) error {
 		return err
 	}
 
-	syscalls, passAll, err := a.loadPolicySyscalls(ctx)
-	if err != nil {
-		return err
-	}
-
 	a.mu.Lock()
 	prevCount := len(a.rules)
 	a.rules = fresh
 	a.mu.Unlock()
 
-	a.syscallMu.Lock()
-	prevSyscalls := len(a.policySyscalls)
-	a.policySyscalls = syscalls
-	a.policyPassAll = passAll
-	a.syscallMu.Unlock()
-
 	a.lastRefreshOK.Store(time.Now().UnixNano())
 	if prevCount != len(fresh) {
 		slog.Info("rules_changed", "component", "tracee-bridge/alerter", "before", prevCount, "after", len(fresh))
 	}
-	if prevSyscalls != len(syscalls) {
-		slog.Info("syscalls_changed", "component", "tracee-bridge/alerter", "before", prevSyscalls, "after", len(syscalls), "pass_all", passAll)
-	}
 	return nil
-}
-
-func (a *Alerter) loadPolicySyscalls(ctx context.Context) (map[string]bool, bool, error) {
-	loadCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
-	rows, err := a.pool.Query(loadCtx, `
-		SELECT DISTINCT COALESCE(data->>'syscall', '') FROM runtime_policies
-		WHERE enabled = TRUE
-		  AND (det_type IS NULL OR det_type IN ('', 'Runtime', 'Syscall', 'Binary', 'LSM', 'Tracepoint'))`)
-	if err != nil {
-		return nil, false, err
-	}
-	defer rows.Close()
-	syscalls := make(map[string]bool)
-	passAll := false
-	for rows.Next() {
-		var sc string
-		if err := rows.Scan(&sc); err != nil {
-			continue
-		}
-		sc = strings.TrimSpace(sc)
-		switch sc {
-		case "":
-			continue
-		case "*":
-			passAll = true
-		default:
-			syscalls[sc] = true
-		}
-	}
-	if err := rows.Err(); err != nil {
-		return nil, false, err
-	}
-	return syscalls, passAll, nil
-}
-
-func (a *Alerter) WantsSyscall(syscall string) bool {
-	if a == nil {
-		return false
-	}
-	a.syscallMu.RLock()
-	defer a.syscallMu.RUnlock()
-	return a.policyPassAll || a.policySyscalls[syscall]
-}
-
-func (a *Alerter) QueueStats() (buffered, capacity int, dropped, lost int64) {
-	if a == nil {
-		return 0, 0, 0, 0
-	}
-	return a.fwd.QueueStats()
 }
 
 func (a *Alerter) StaleFor() time.Duration {

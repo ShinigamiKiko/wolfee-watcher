@@ -13,6 +13,7 @@ import (
 	"github.com/wolfee-watcher/kvisior/internal/auditengine"
 	"github.com/wolfee-watcher/kvisior/internal/clusterctx"
 	"github.com/wolfee-watcher/kvisior/internal/hub"
+	"github.com/wolfee-watcher/kvisior/internal/podwatch"
 	"github.com/wolfee-watcher/kvisior/internal/rules"
 	"github.com/wolfee-watcher/kvisior/internal/store"
 	"github.com/wolfee-watcher/pkg/mtls"
@@ -53,7 +54,7 @@ func newPushServer(pub, local hub.Publisher, m *rules.Matcher, audit *auditengin
 
 func (s *PushServer) syncWrite(ctx context.Context, what string, fn func(context.Context) error) error {
 	if s.store == nil {
-		return nil
+		return status.Error(codes.Unavailable, "persistent storage unavailable")
 	}
 	select {
 	case s.writeSem <- struct{}{}:
@@ -97,16 +98,40 @@ func (s *PushServer) PushEvents(stream pb.PushService_PushEventsServer) error {
 		}
 		for _, raw := range req.Events {
 			var ev map[string]any
-			if json.Unmarshal(raw, &ev) == nil {
-				if sc, _ := ev["syscall"].(string); s.matcher.AllowsLiveStream(sc) {
-					s.hub.Publish(hub.Event{Cluster: clusterctx.ForGRPC(stream.Context()), Type: "tracee_event", Data: raw})
+			if err := json.Unmarshal(raw, &ev); err != nil || ev == nil {
+				return status.Error(codes.InvalidArgument, "invalid runtime event")
+			}
+			{
+				sc, _ := ev["syscall"].(string)
+				matches := s.matcher.Match(ev)
+				selected := rules.IsBinaryExec(sc) || len(matches) > 0
+				cl := clusterctx.ForGRPC(stream.Context())
+				if err := s.syncWrite(stream.Context(), "selected runtime event", func(ctx context.Context) error {
+					scope := s.store.Cluster(cl)
+					if !selected {
+						var err error
+						selected, err = podwatch.Selected(ctx, scope, ev)
+						if err != nil {
+							return err
+						}
+					}
+					if selected {
+						return scope.InsertBinaryExecEvent(ctx, raw)
+					}
+					return nil
+				}); err != nil {
+					return err
 				}
-				for _, v := range s.matcher.Match(ev) {
+				if selected {
+					s.hub.Publish(hub.Event{Cluster: cl, Type: "tracee_event", Data: raw})
+				}
+				for _, v := range matches {
 					ns, _ := ev["namespace"].(string)
 					pod, _ := ev["pod"].(string)
 					cl := clusterctx.ForGRPC(stream.Context())
 					s.store.EnsureClusterCached(cl)
-					fp := store.Fingerprint(cl, v.RuleID, ns, pod)
+					node, _ := ev["node"].(string)
+					fp := store.Fingerprint(cl, v.RuleID, ns, pod, node)
 					ruleID, ruleName, sev := v.RuleID, v.Rule, v.Sev
 					rawCopy := append(json.RawMessage(nil), raw...)
 					if err := s.syncWrite(stream.Context(), "syscall violation", func(ctx context.Context) error {

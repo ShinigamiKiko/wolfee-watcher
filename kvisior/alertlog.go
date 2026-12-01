@@ -73,7 +73,8 @@ func handleAlertLog(st *store.Store, w http.ResponseWriter, r *http.Request) {
 	}
 	if len(persist) > 0 {
 		if st == nil {
-			slog.Warn("alerts_not_persisted", "component", "kvisior/alert-log", "count", len(persist))
+			http.Error(w, "alert storage unavailable", http.StatusServiceUnavailable)
+			return
 		} else {
 			ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
 			defer cancel()

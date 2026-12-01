@@ -2,6 +2,7 @@ import './styles/main.scss';
 
 import { lazy, Suspense } from 'react';
 import { BrowserRouter, Routes, Route, Navigate } from 'react-router-dom';
+import { ForensicOverviewProvider } from './pages/forensics/OverviewProvider';
 import { Topbar } from './components/Topbar';
 import { Sidebar } from './components/Sidebar';
 import { ToastStack } from './components/Toast';
@@ -74,50 +75,52 @@ function ClusteredShell() {
   const { current } = useClusters();
   return (
     <BridgeProvider key={current}>
-      <ScannerProvider>
-        <SensorProvider>
-          <div className="layout">
-            <Sidebar />
-            <div className="shell-main">
-              <Topbar />
-              <ClusterBanner />
-              <main className="main">
-                <RouteErrorBoundary>
-                  <Suspense fallback={<div className="page-loading">Loading…</div>}>
-                    <Routes>
-                      <Route path="/" element={<Dashboard />} />
-                      <Route path="/violations" element={<Violations />} />
-                      <Route path="/compliance" element={<Compliance />} />
-                      <Route path="/vulnmgmt" element={<VulnMgmt />} />
-                      <Route path="/configmgmt" element={<ConfigMgmt />} />
-                      <Route path="/risk" element={<Risk />} />
-                      <Route path="/policymgmt" element={<PolicyMgmt />} />
-                      <Route path="/syshealth" element={<SystemHealth />} />
-                      <Route path="/net-runtime" element={<NetworkRuntime />} />
-                      <Route path="/alerts" element={<Alerts />} />
-                      <Route path="/audit" element={<Audit />} />
-                      <Route path="/auditlogs" element={<AuditLogs />} />
-                      <Route path="/alertlog" element={<AlertLog />} />
-                      <Route path="/honeypot" element={<Honeypot />} />
-                      <Route path="/forensics" element={<Forensics />} />
-                      <Route path="/syscalls" element={<Syscalls />} />
-                      <Route path="/tracepoints" element={<Tracepoints />} />
-                      <Route path="/lsm" element={<Lsm />} />
-                      <Route path="/rbac" element={<RBAC />} />
-                      <Route path="/sbom" element={<SBOM />} />
-                      <Route path="/settings" element={<Settings />} />
-                      <Route path="/profile" element={<MyProfile />} />
-                      <Route path="*" element={<Navigate to="/" replace />} />
-                    </Routes>
-                  </Suspense>
-                </RouteErrorBoundary>
-              </main>
+      <ForensicOverviewProvider>
+        <ScannerProvider>
+          <SensorProvider>
+            <div className="layout">
+              <Sidebar />
+              <div className="shell-main">
+                <Topbar />
+                <ClusterBanner />
+                <main className="main">
+                  <RouteErrorBoundary>
+                    <Suspense fallback={<div className="page-loading">Loading…</div>}>
+                      <Routes>
+                        <Route path="/" element={<Dashboard />} />
+                        <Route path="/violations" element={<Violations />} />
+                        <Route path="/compliance" element={<Compliance />} />
+                        <Route path="/vulnmgmt" element={<VulnMgmt />} />
+                        <Route path="/configmgmt" element={<ConfigMgmt />} />
+                        <Route path="/risk" element={<Risk />} />
+                        <Route path="/policymgmt" element={<PolicyMgmt />} />
+                        <Route path="/syshealth" element={<SystemHealth />} />
+                        <Route path="/net-runtime" element={<NetworkRuntime />} />
+                        <Route path="/alerts" element={<Alerts />} />
+                        <Route path="/audit" element={<Audit />} />
+                        <Route path="/auditlogs" element={<AuditLogs />} />
+                        <Route path="/alertlog" element={<AlertLog />} />
+                        <Route path="/honeypot" element={<Honeypot />} />
+                        <Route path="/forensics" element={<Forensics />} />
+                        <Route path="/syscalls" element={<Syscalls />} />
+                        <Route path="/tracepoints" element={<Tracepoints />} />
+                        <Route path="/lsm" element={<Lsm />} />
+                        <Route path="/rbac" element={<RBAC />} />
+                        <Route path="/sbom" element={<SBOM />} />
+                        <Route path="/settings" element={<Settings />} />
+                        <Route path="/profile" element={<MyProfile />} />
+                        <Route path="*" element={<Navigate to="/" replace />} />
+                      </Routes>
+                    </Suspense>
+                  </RouteErrorBoundary>
+                </main>
+              </div>
             </div>
-          </div>
-          <ToastStack />
-          <Modal />
-        </SensorProvider>
-      </ScannerProvider>
+            <ToastStack />
+            <Modal />
+          </SensorProvider>
+        </ScannerProvider>
+      </ForensicOverviewProvider>
     </BridgeProvider>
   );
 }

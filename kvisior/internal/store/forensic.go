@@ -2,17 +2,19 @@ package store
 
 import (
 	"context"
+	"encoding/json"
 )
 
 type ForensicEntry struct {
-	Path        string `json:"path"`
-	Op          string `json:"op"`
-	Size        int64  `json:"size"`
-	Mtime       string `json:"mtime"`
-	SHA256      string `json:"sha256,omitempty"`
-	SnappedAt   string `json:"snapped_at"`
-	ContainerID string `json:"container_id,omitempty"`
-	Baseline    bool   `json:"baseline,omitempty"`
+	Path        string          `json:"path"`
+	Op          string          `json:"op"`
+	Size        int64           `json:"size"`
+	Mtime       string          `json:"mtime"`
+	SHA256      string          `json:"sha256,omitempty"`
+	SnappedAt   string          `json:"snapped_at"`
+	ContainerID string          `json:"container_id,omitempty"`
+	Baseline    bool            `json:"baseline,omitempty"`
+	Metadata    json.RawMessage `json:"metadata,omitempty"`
 }
 
 func (c *Scoped) InsertForensicEvents(ctx context.Context, ns, pod string, entries []ForensicEntry) error {
@@ -27,16 +29,21 @@ func (c *Scoped) InsertForensicEvents(ctx context.Context, ns, pod string, entri
 	snaps := make([]string, len(entries))
 	containers := make([]string, len(entries))
 	baselines := make([]bool, len(entries))
+	metadata := make([]string, len(entries))
 	for i, e := range entries {
 		paths[i], ops[i], sizes[i] = e.Path, e.Op, e.Size
 		mtimes[i], shas[i], snaps[i] = e.Mtime, e.SHA256, e.SnappedAt
 		containers[i], baselines[i] = e.ContainerID, e.Baseline
+		metadata[i] = string(e.Metadata)
+		if metadata[i] == "" {
+			metadata[i] = "null"
+		}
 	}
 	_, err := c.s.pool.Exec(ctx,
-		`INSERT INTO forensic_events (cluster_id, ns, pod, path, op, size, mtime, sha256, snapped_at, container_id, baseline)
-		 SELECT $1, $2, $3, * FROM unnest($4::text[], $5::text[], $6::bigint[], $7::text[], $8::text[], $9::text[], $10::text[], $11::bool[])
+		`INSERT INTO forensic_events (cluster_id, ns, pod, path, op, size, mtime, sha256, snapped_at, container_id, baseline, metadata)
+		 SELECT $1, $2, $3, u.path, u.op, u.size, u.mtime, u.sha, u.snap, u.container, u.baseline, u.metadata::jsonb FROM unnest($4::text[], $5::text[], $6::bigint[], $7::text[], $8::text[], $9::text[], $10::text[], $11::bool[], $12::text[]) AS u(path, op, size, mtime, sha, snap, container, baseline, metadata)
 		 ON CONFLICT (cluster_id, ns, pod, path, op, snapped_at) DO NOTHING`,
-		c.id, ns, pod, paths, ops, sizes, mtimes, shas, snaps, containers, baselines)
+		c.id, ns, pod, paths, ops, sizes, mtimes, shas, snaps, containers, baselines, metadata)
 	return err
 }
 
@@ -44,8 +51,8 @@ const maxForensicEntries = 5000
 
 func (c *Scoped) QueryForensicEvents(ctx context.Context, ns, pod string) ([]ForensicEntry, error) {
 	rows, err := c.s.pool.Query(ctx,
-		`SELECT path, op, size, mtime, sha256, snapped_at, container_id, baseline FROM (
-			SELECT path, op, size, mtime, sha256, snapped_at, container_id, baseline, ts, id
+		`SELECT path, op, size, mtime, sha256, snapped_at, container_id, baseline, metadata FROM (
+			SELECT path, op, size, mtime, sha256, snapped_at, container_id, baseline, metadata, ts, id
 			FROM forensic_events
 			WHERE cluster_id=$1 AND ns=$2 AND pod=$3 AND ts > NOW() - INTERVAL '24 hours'
 			ORDER BY ts DESC, id DESC
@@ -61,7 +68,7 @@ func (c *Scoped) QueryForensicEvents(ctx context.Context, ns, pod string) ([]For
 	for rows.Next() {
 		var e ForensicEntry
 		var sha *string
-		if err := rows.Scan(&e.Path, &e.Op, &e.Size, &e.Mtime, &sha, &e.SnappedAt, &e.ContainerID, &e.Baseline); err != nil {
+		if err := rows.Scan(&e.Path, &e.Op, &e.Size, &e.Mtime, &sha, &e.SnappedAt, &e.ContainerID, &e.Baseline, &e.Metadata); err != nil {
 			continue
 		}
 		if sha != nil {

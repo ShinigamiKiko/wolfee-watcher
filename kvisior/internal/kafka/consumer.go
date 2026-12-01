@@ -49,15 +49,25 @@ type Consumer struct {
 }
 
 func New(brokers []string, topic string, pub hub.Publisher, m *rules.Matcher, st *store.Store, watch *podwatch.Manager) (*Consumer, error) {
+	if st == nil {
+		return nil, fmt.Errorf("kafka processing requires persistent storage")
+	}
 	cl, err := kgo.NewClient(append(FetchLimits(),
 		kgo.SeedBrokers(brokers...),
 		kgo.ConsumerGroup(consumerGroup),
 		kgo.ConsumeTopics(topic),
 		kgo.ConsumeResetOffset(kgo.NewOffset().AtStart()),
+		kgo.ProducerBatchMaxBytes(10_000_000),
+		kgo.AllowAutoTopicCreation(),
 		kgo.DisableAutoCommit(),
+		kgo.BlockRebalanceOnPoll(),
 	)...)
 	if err != nil {
 		return nil, fmt.Errorf("kafka consumer: %w", err)
+	}
+	dlqTopic := os.Getenv("KAFKA_DLQ_TOPIC")
+	if dlqTopic == "" {
+		dlqTopic = topic + "-quarantine"
 	}
 	return &Consumer{
 		client:    cl,
@@ -66,38 +76,36 @@ func New(brokers []string, topic string, pub hub.Publisher, m *rules.Matcher, st
 		store:     st,
 		watch:     watch,
 		debugLogs: env.Bool("KVISIOR_KAFKA_DEBUG_LOGS", false),
-		dlqTopic:  os.Getenv("KAFKA_DLQ_TOPIC"),
+		dlqTopic:  dlqTopic,
 	}, nil
 }
 
-func (c *Consumer) reportMalformed(ctx context.Context, raw []byte, source string) {
+func (c *Consumer) reportMalformed(ctx context.Context, raw []byte, source string) error {
+	if err := c.quarantine(ctx, raw, source); err != nil {
+		return err
+	}
 	total := c.malformed.Add(1)
-	c.quarantine(ctx, raw, source)
 
 	now := time.Now()
 	last := c.lastMalfLog.Load()
 	if last != 0 && now.Sub(time.Unix(0, last)) < time.Minute {
-		return
+		return nil
 	}
 	if !c.lastMalfLog.CompareAndSwap(last, now.UnixNano()) {
-		return
+		return nil
 	}
-	preview := raw
-	if len(preview) > 256 {
-		preview = preview[:256]
-	}
-	slog.Error("malformed_event_skipped",
+	slog.Error("malformed_event_quarantined",
 		"component", "kvisior/kafka",
 		"source", source,
 		"malformed_total", total,
 		"dlq_topic", c.dlqTopic,
-		"bytes", len(raw),
-		"preview", string(preview))
+		"bytes", len(raw))
+	return nil
 }
 
-func (c *Consumer) quarantine(ctx context.Context, raw []byte, source string) {
+func (c *Consumer) quarantine(ctx context.Context, raw []byte, source string) error {
 	if c.dlqTopic == "" || c.client == nil {
-		return
+		return fmt.Errorf("quarantine is not configured")
 	}
 	rec := &kgo.Record{
 		Topic: c.dlqTopic,
@@ -107,13 +115,12 @@ func (c *Consumer) quarantine(ctx context.Context, raw []byte, source string) {
 			{Key: "source", Value: []byte(source)},
 		},
 	}
-	c.client.Produce(ctx, rec, func(_ *kgo.Record, err error) {
-		if err != nil {
-			c.dlqFailed.Add(1)
-			return
-		}
-		c.dlqDelivered.Add(1)
-	})
+	if err := c.client.ProduceSync(ctx, rec).FirstErr(); err != nil {
+		c.dlqFailed.Add(1)
+		return err
+	}
+	c.dlqDelivered.Add(1)
+	return nil
 }
 
 var (
@@ -198,7 +205,6 @@ func RunLive(ctx context.Context, brokers []string, topic string, h *hub.Hub, pw
 			ns, _ := ev["namespace"].(string)
 			pod, _ := ev["pod"].(string)
 
-			binary := rules.IsBinaryExec(sc)
 			watched := pw != nil && sc != "" && pw.ShouldCapture(ns, pod, kind, sc)
 			if pw != nil {
 				podUID, _ := ev["pod_uid"].(string)
@@ -210,9 +216,6 @@ func RunLive(ctx context.Context, brokers []string, topic string, h *hub.Hub, pw
 				}
 			}
 
-			if binary || watched || (m != nil && m.AllowsSyscall(sc)) {
-				h.Publish(hub.Event{Cluster: clusterctx.Local(), Type: "tracee_event", Data: json.RawMessage(raw)})
-			}
 		})
 	}
 }
@@ -223,6 +226,30 @@ func (c *Consumer) Run(ctx context.Context) {
 	defer c.client.Close()
 
 	c.refreshRules(ctx)
+	for !c.rulesLoaded.Load() {
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(time.Second):
+			c.refreshRules(ctx)
+		}
+	}
+	if c.watch != nil {
+		for {
+			loadCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+			err := c.watch.Load(loadCtx)
+			cancel()
+			if err == nil {
+				break
+			}
+			slog.Warn("podwatch_load_failed_before_consumption", "error", err)
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(time.Second):
+			}
+		}
+	}
 
 	go func() {
 		for {
@@ -239,7 +266,7 @@ func (c *Consumer) Run(ctx context.Context) {
 		if ctx.Err() != nil {
 			return
 		}
-		fetches := c.client.PollFetches(ctx)
+		fetches := c.client.PollRecords(ctx, 256)
 		if errs := fetches.Errors(); len(errs) > 0 {
 			for _, e := range errs {
 				if ctx.Err() == nil {
@@ -252,6 +279,26 @@ func (c *Consumer) Run(ctx context.Context) {
 			}
 		}
 
+		// Every replica reads the shared selections before deciding which records
+		// to keep. Without this, an update routed to another replica is missed.
+		if c.watch != nil && !fetches.Empty() {
+			for ctx.Err() == nil {
+				loadCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+				err := c.watch.Load(loadCtx)
+				cancel()
+				if err == nil {
+					break
+				}
+				slog.Warn("podwatch_refresh_failed_before_consumption", "error", err)
+				select {
+				case <-ctx.Done():
+					c.client.AllowRebalance()
+					return
+				case <-time.After(time.Second):
+				}
+			}
+		}
+
 		var processErr error
 		fetches.EachRecord(func(r *kgo.Record) {
 			if processErr != nil {
@@ -260,6 +307,7 @@ func (c *Consumer) Run(ctx context.Context) {
 			processErr = c.processRecord(ctx, r.Value)
 		})
 		if processErr != nil {
+			c.client.AllowRebalance()
 			return
 		}
 
@@ -268,6 +316,7 @@ func (c *Consumer) Run(ctx context.Context) {
 				"component", "kvisior/kafka",
 				"error", err)
 		}
+		c.client.AllowRebalance()
 	}
 }
 
@@ -278,15 +327,16 @@ type sysViolSSE struct {
 
 func (c *Consumer) processRecord(ctx context.Context, raw []byte) error {
 	var ev map[string]any
-	if json.Unmarshal(raw, &ev) != nil {
-		c.reportMalformed(ctx, raw, "policy_consumer")
-		return nil
+	if err := json.Unmarshal(raw, &ev); err != nil || stringField(ev, "syscall") == "" {
+		return c.retryWrite(ctx, "quarantine_write_failed", nil, func(wCtx context.Context) error { return c.reportMalformed(wCtx, raw, "policy_consumer") })
 	}
 	sc := stringField(ev, "syscall")
 	ns := stringField(ev, "namespace")
 	pod := stringField(ev, "pod")
 	watched := c.watch != nil && ns != "" && pod != "" && c.watch.ShouldCapture(ns, pod, eventKindFromMap(ev, sc), sc)
-	if shouldPersistRuntimeEvent(sc, watched) && c.store != nil {
+	matches := c.matcher.Match(ev)
+	selected := shouldPersistRuntimeEvent(sc, watched, len(matches) > 0)
+	if selected && c.store != nil {
 		if err := c.retryWrite(ctx, "binary_event_write_failed", []any{"namespace", ns, "pod", pod}, func(wCtx context.Context) error {
 			return c.store.Cluster(clusterctx.Local()).InsertBinaryExecEvent(wCtx, json.RawMessage(raw))
 		}); err != nil {
@@ -294,7 +344,9 @@ func (c *Consumer) processRecord(ctx context.Context, raw []byte) error {
 		}
 	}
 
-	matches := c.matcher.Match(ev)
+	if selected {
+		c.pub.Publish(hub.Event{Cluster: clusterctx.Local(), Type: "tracee_event", Data: json.RawMessage(raw)})
+	}
 	if c.debugLogs && len(matches) > 0 {
 		slog.Info("rule_matches_found",
 			"component", "kvisior/kafka",
@@ -303,7 +355,7 @@ func (c *Consumer) processRecord(ctx context.Context, raw []byte) error {
 			"pod", ev["pod"])
 	}
 	for _, v := range matches {
-		fp := store.Fingerprint(clusterctx.Local(), v.RuleID, ns, pod)
+		fp := store.Fingerprint(clusterctx.Local(), v.RuleID, ns, pod, stringField(ev, "node"))
 
 		ruleID, ruleName, sev := v.RuleID, v.Rule, v.Sev
 		rawCopy := append(json.RawMessage(nil), raw...)
@@ -319,8 +371,8 @@ func (c *Consumer) processRecord(ctx context.Context, raw []byte) error {
 	return nil
 }
 
-func shouldPersistRuntimeEvent(syscall string, watched bool) bool {
-	return rules.IsBinaryExec(syscall) || watched
+func shouldPersistRuntimeEvent(syscall string, watched, matchesPolicy bool) bool {
+	return rules.IsBinaryExec(syscall) || watched || matchesPolicy
 }
 
 func stringField(ev map[string]any, key string) string {

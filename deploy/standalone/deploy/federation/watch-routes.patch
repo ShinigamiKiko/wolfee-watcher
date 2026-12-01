@@ -1,0 +1,116 @@
+--- a/kvisior/forensicapi.go
++++ b/kvisior/forensicapi.go
+@@ -10,5 +10,4 @@
+ 
+ 	"github.com/wolfee-watcher/kvisior/internal/clusterctx"
+-	"github.com/wolfee-watcher/kvisior/internal/podwatch"
+ 	"github.com/wolfee-watcher/kvisior/internal/store"
+ 	"golang.org/x/sync/singleflight"
+@@ -73,5 +72,12 @@
+ }
+ 
+-func registerForensicRoutes(mux *http.ServeMux, st *store.Store, watches *podwatch.Manager, authed func(http.Handler) http.Handler, fed *federation) {
++type forensicWatch interface {
++ GetWatch(context.Context, string, string) (store.PodWatchSelection, error)
++ SetWatch(context.Context, string, string, store.PodWatchSelection) error
++ DeleteWatch(context.Context, string, string) error
++ GetEvents(string, string, string, string) []json.RawMessage
++}
++
++func registerForensicRoutes(mux *http.ServeMux, st *store.Store, watches forensicWatch, authed func(http.Handler) http.Handler, fed *federation) {
+ 	if st != nil {
+ 		registerForensicHistoryRoutes(mux, st, authed)
+@@ -90,5 +96,6 @@
+ 			sc, err := watches.GetWatch(r.Context(), ns, pod)
+ 			if err != nil {
+-				sc = store.PodWatchSelection{}
++				http.Error(w, "watch database unavailable", http.StatusServiceUnavailable)
++				return
+ 			}
+ 			json.NewEncoder(w).Encode(map[string]any{
+@@ -233,14 +240,10 @@
+ 		}
+ 		scope := st.Cluster(clusterctx.ForRead(r))
+-		selected, err := scope.GetPodWatch(r.Context(), ns, pod)
+-		if err != nil {
+-			http.Error(w, `{"error":"database error"}`, http.StatusInternalServerError)
+-			return
+-		}
++		// Rows were selected at capture time. Disabling a watch preserves its history.
+ 		sinceID, _ := strconv.ParseInt(r.URL.Query().Get("since_id"), 10, 64)
+ 		beforeID, _ := strconv.ParseInt(r.URL.Query().Get("before_id"), 10, 64)
+ 		page, err := scope.QueryFilteredBinaryEvents(r.Context(), store.ForensicEventQuery{
+ 			Namespace: ns, Pod: pod, PodUID: podUID, ContainerID: containerID,
+-			Syscalls: store.WatchedSyscalls(selected), SinceID: sinceID, BeforeID: beforeID,
++			SinceID: sinceID, BeforeID: beforeID,
+ 		})
+ 		if err != nil {
+--- a/kvisior/src/pages/forensics/PodDetail.jsx
++++ b/kvisior/src/pages/forensics/PodDetail.jsx
+@@ -46,4 +46,6 @@
+   const [watchEvents, setWatchEvents] = useState([]);
+   const [watchNoStore, setWatchNoStore] = useState(false);
++  const [watchSaving, setWatchSaving] = useState(false);
++  const [watchError, setWatchError] = useState(null);
+   const [watchLoaded, setWatchLoaded] = useState(false);
+   const [clearLoading, setClearLoading] = useState(false);
+@@ -108,4 +110,7 @@
+   useEffect(() => {
+     setWatchLoaded(false);
++    setWatchNoStore(false);
++    setWatchError(null);
++    setWatchedSyscalls([]);
+     let cancelled = false;
+     apiFetch(`/v1/pod-watch?ns=${encodeURIComponent(pNS)}&pod=${encodeURIComponent(pName)}`, {
+@@ -117,5 +122,6 @@
+           return null;
+         }
+-        return r.ok ? r.json() : null;
++        if (!r.ok) throw new Error('Cannot load watch settings');
++        return r.json();
+       })
+       .then(d => {
+@@ -127,5 +133,5 @@
+         if (!cancelled) setWatchLoaded(true);
+       })
+-      .catch(() => {});
++      .catch(() => { if (!cancelled) { setWatchNoStore(true); setWatchError('Cannot load watch settings'); } });
+     return () => {
+       cancelled = true;
+@@ -134,11 +140,14 @@
+ 
+   const saveWatch = async next => {
+-    setWatchedSyscalls(next);
++    if (!watchLoaded || watchNoStore || watchSaving) return;
++    setWatchSaving(true);
++    setWatchError(null);
+     const url = `/v1/pod-watch?ns=${encodeURIComponent(pNS)}&pod=${encodeURIComponent(pName)}`;
+     try {
++      let response;
+       if (next.length === 0) {
+-        await apiFetch(url, { method: 'DELETE', credentials: 'same-origin' });
++        response = await apiFetch(url, { method: 'DELETE', credentials: 'same-origin' });
+       } else {
+-        await apiFetch(url, {
++        response = await apiFetch(url, {
+           method: 'PUT',
+           credentials: 'same-origin',
+@@ -151,5 +160,11 @@
+         });
+       }
+-    } catch {}
++      if (!response.ok) throw new Error();
++      setWatchedSyscalls(next);
++    } catch {
++      setWatchError('Could not save watch settings');
++    } finally {
++      setWatchSaving(false);
++    }
+   };
+ 
+@@ -356,4 +371,5 @@
+           )}
+           <LogsExport ns={pNS} pod={pName} container={activeContainer} gone={gone} />
++          {watchError && <div role="alert" className="fns-snap-error">{watchError}</div>}
+           {clearError && <div className="fns-snap-error">{clearError}</div>}
+           {!gone && (

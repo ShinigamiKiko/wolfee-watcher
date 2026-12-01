@@ -32,6 +32,18 @@ export function EventRow({ ev, podIP, getSev }) {
         </div>
         <div className="fns-cell fns-cell--cmd">
           {ev.execpath && <span className="fns-bin">{ev.execpath.split('/').pop()}</span>}
+          {ev.repeatCount > 1 && (
+            <span
+              title={
+                ev.forensicGroup?.startsWith('fg1:')
+                  ? 'Executions in this 3-minute group'
+                  : 'Executions in this 5-minute group'
+              }
+            >
+              {' '}
+              ×{ev.repeatCount}
+            </span>
+          )}
           {ev.cmdline && <span className="fns-arg"> {ev.cmdline}</span>}
           {!ev.cmdline && argStr && <span className="fns-arg">{argStr}</span>}
         </div>

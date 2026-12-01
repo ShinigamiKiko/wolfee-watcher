@@ -26,16 +26,32 @@ var (
 )
 
 type FileEntry struct {
-	Path        string `json:"path"`
-	Op          string `json:"op"`
-	Size        int64  `json:"size"`
-	Mtime       string `json:"mtime"`
-	SHA256      string `json:"sha256,omitempty"`
-	SnappedAt   string `json:"snapped_at"`
-	ContainerID string `json:"container_id,omitempty"`
-	Baseline    bool   `json:"baseline,omitempty"`
+	Path        string        `json:"path"`
+	Op          string        `json:"op"`
+	Size        int64         `json:"size"`
+	Mtime       string        `json:"mtime"`
+	SHA256      string        `json:"sha256,omitempty"`
+	SnappedAt   string        `json:"snapped_at"`
+	ContainerID string        `json:"container_id,omitempty"`
+	Baseline    bool          `json:"baseline,omitempty"`
+	Metadata    *FileMetadata `json:"metadata,omitempty"`
 
 	kind int
+}
+
+type FileMetadata struct {
+	Mode          uint32 `json:"mode"`
+	UID           uint32 `json:"uid"`
+	GID           uint32 `json:"gid"`
+	Ctime         string `json:"ctime"`
+	Inode         uint64 `json:"inode"`
+	Device        uint64 `json:"device"`
+	Links         uint64 `json:"links"`
+	Type          string `json:"type"`
+	SymlinkTarget string `json:"symlink_target,omitempty"`
+	XattrHash     string `json:"xattr_hash,omitempty"`
+	OverlayOpaque bool   `json:"overlay_opaque,omitempty"`
+	Whiteout      bool   `json:"whiteout,omitempty"`
 }
 
 type Watcher struct {

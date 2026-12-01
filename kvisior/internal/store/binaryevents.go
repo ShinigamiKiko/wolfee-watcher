@@ -17,6 +17,14 @@ type BinaryExecQuery struct {
 	Limit     int
 }
 
+// QuerySelectedRuntimeEvents returns only events selected when consumed from Kafka.
+func (c *Scoped) QuerySelectedRuntimeEvents(ctx context.Context, limit int) ([]json.RawMessage, error) {
+	if limit <= 0 || limit > 10000 {
+		limit = 10000
+	}
+	return c.listJSONBlobs(ctx, `SELECT data FROM binary_exec_events WHERE cluster_id=$1 AND ts > NOW() - INTERVAL '24 hours' ORDER BY ts DESC, id DESC LIMIT $2`, c.id, limit)
+}
+
 func (c *Scoped) InsertBinaryExecEvent(ctx context.Context, raw json.RawMessage) error {
 	var ev map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &ev); err != nil {
@@ -50,9 +58,6 @@ func (c *Scoped) InsertBinaryExecEvent(ctx context.Context, raw json.RawMessage)
 
 	ns := get("namespace", "ns")
 	pod := get("pod")
-	if ns == "" || pod == "" {
-		return nil
-	}
 	ts := time.Now()
 	if data, ok := ev["ts"]; ok {
 		ts = parseTime(data)
@@ -60,16 +65,45 @@ func (c *Scoped) InsertBinaryExecEvent(ctx context.Context, raw json.RawMessage)
 		ts = parseTime(data)
 	}
 	hash := sha256.Sum256(raw)
-	eventID := get("id", "event_id", "eventId")
-	_, err := c.s.pool.Exec(ctx, `
-		INSERT INTO binary_exec_events
-		  (cluster_id, event_id, event_hash, ts, ns, pod, pod_uid, pod_ip, container, node, "binary", process, cmdline, data)
-		VALUES ($1,NULLIF($2, ''),$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)
-		ON CONFLICT (cluster_id, event_hash) DO NOTHING`,
-		c.id, eventID, hex.EncodeToString(hash[:]), ts, ns, pod,
-		get("pod_uid", "podUID", "uid"), get("pod_ip", "podIP"),
-		get("container", "containerId"), get("node"), get("execpath", "binary"),
-		get("process"), get("cmdline"), raw)
+	eventID := get("event_id", "eventId", "id")
+	if stable := get("event_id"); stable != "" {
+		hash = sha256.Sum256([]byte("tracee/event/v1:" + stable))
+	}
+	eventHash := hex.EncodeToString(hash[:])
+	args := []any{c.id, eventID, eventHash, ts, ns, pod, get("pod_uid", "podUID", "uid"), get("pod_ip", "podIP"), get("containerId", "container"), get("node"), get("execpath", "binary"), get("process"), get("cmdline"), raw}
+	var repeats int64
+	if group := get("forensicGroup"); group != "" && json.Unmarshal(ev["repeatCount"], &repeats) == nil && repeats > 0 {
+		args[2] = fmt.Sprintf("federated:%x", sha256.Sum256([]byte(group)))
+		_, err := c.s.pool.Exec(ctx, `INSERT INTO binary_exec_events
+ (cluster_id,event_id,event_hash,ts,ns,pod,pod_uid,pod_ip,container,node,"binary",process,cmdline,data)
+ VALUES ($1,NULLIF($2,''),$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)
+ ON CONFLICT(cluster_id,event_hash) DO UPDATE SET id=GREATEST(binary_exec_events.id,EXCLUDED.id),data=EXCLUDED.data,ts=EXCLUDED.ts
+ WHERE (binary_exec_events.data->>'repeatCount')::bigint < (EXCLUDED.data->>'repeatCount')::bigint`, args...)
+		return err
+	}
+	if sc := get("syscall"); (sc == "execve" || sc == "execveat") && get("containerId", "container_id") != "" && (ev["ts"] != nil || ev["timestamp"] != nil) {
+		var argv struct {
+			Argv []string `json:"argv"`
+		}
+		_ = json.Unmarshal(ev["args"], &argv)
+		key, _ := json.Marshal([]any{ts.UTC().Truncate(5 * time.Minute), get("containerId", "container_id"), get("execpath", "binary"), get("cmdline"), argv.Argv, get("process")})
+		group := fmt.Sprintf("exec5:%x", sha256.Sum256(key))
+		args[2] = group
+		args = append(args, eventHash)
+		_, err := c.s.pool.Exec(ctx, `WITH accepted AS (
+ INSERT INTO binary_exec_receipts(cluster_id,event_hash,group_hash) VALUES ($1,$15,$3)
+ ON CONFLICT DO NOTHING RETURNING 1)
+ INSERT INTO binary_exec_events (cluster_id,event_id,event_hash,ts,ns,pod,pod_uid,pod_ip,container,node,"binary",process,cmdline,data)
+ SELECT $1,NULLIF($2,''),$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14::jsonb||jsonb_build_object('forensicGroup',$3::text,'repeatCount',1) FROM accepted
+ ON CONFLICT(cluster_id,event_hash) DO UPDATE SET id=GREATEST(binary_exec_events.id,EXCLUDED.id),ts=GREATEST(binary_exec_events.ts,EXCLUDED.ts),
+ data=jsonb_set(binary_exec_events.data,'{repeatCount}',to_jsonb((binary_exec_events.data->>'repeatCount')::bigint+1))
+ `, args...)
+		return err
+	}
+	_, err := c.s.pool.Exec(ctx, `INSERT INTO binary_exec_events
+ (cluster_id,event_id,event_hash,ts,ns,pod,pod_uid,pod_ip,container,node,"binary",process,cmdline,data)
+ VALUES ($1,NULLIF($2,''),$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)
+ ON CONFLICT(cluster_id,event_hash) DO NOTHING`, args...)
 	return err
 }
 
@@ -77,7 +111,7 @@ func (c *Scoped) QueryBinaryExecEvents(ctx context.Context, q BinaryExecQuery) (
 	if q.Limit <= 0 || q.Limit > 10000 {
 		q.Limit = 10000
 	}
-	query := `SELECT data FROM binary_exec_events WHERE cluster_id = $1 AND ts > NOW() - INTERVAL '24 hours'`
+	query := `SELECT data FROM binary_exec_events WHERE cluster_id = $1 AND syscall IN ('execve', 'execveat') AND ts > NOW() - INTERVAL '24 hours'`
 	args := make([]any, 0, 5)
 	args = append(args, c.id)
 	if q.Namespace != "" {
@@ -145,7 +179,7 @@ type ForensicEventPage struct {
 }
 
 const (
-	initialPageLimit    = 5000
+	initialPageLimit    = 200
 	incrementalPageSize = 500
 	maxPageLimit        = 5000
 )
@@ -175,12 +209,12 @@ func (c *Scoped) QueryFilteredBinaryEvents(ctx context.Context, q ForensicEventQ
 			watermarkQuery += fmt.Sprintf(" AND (pod_uid=$%d", len(watermarkArgs))
 			if q.ContainerID != "" {
 				watermarkArgs = append(watermarkArgs, q.ContainerID)
-				watermarkQuery += fmt.Sprintf(" OR (pod_uid='' AND COALESCE(NULLIF(container,''), data->>'containerId')=$%d)", len(watermarkArgs))
+				watermarkQuery += fmt.Sprintf(" OR (pod_uid='' AND COALESCE(NULLIF(data->>'containerId',''),container)=$%d)", len(watermarkArgs))
 			}
 			watermarkQuery += ")"
 		} else if q.ContainerID != "" {
 			watermarkArgs = append(watermarkArgs, q.ContainerID)
-			watermarkQuery += fmt.Sprintf(" AND COALESCE(NULLIF(container,''), data->>'containerId')=$%d", len(watermarkArgs))
+			watermarkQuery += fmt.Sprintf(" AND COALESCE(NULLIF(data->>'containerId',''),container)=$%d", len(watermarkArgs))
 		}
 		if err := c.s.pool.QueryRow(ctx, watermarkQuery, watermarkArgs...).Scan(&watermark); err != nil {
 			return ForensicEventPage{}, err
@@ -206,12 +240,12 @@ func (c *Scoped) QueryFilteredBinaryEvents(ctx context.Context, q ForensicEventQ
 		query += fmt.Sprintf(" AND (pod_uid = $%d", len(args))
 		if q.ContainerID != "" {
 			args = append(args, q.ContainerID)
-			query += fmt.Sprintf(" OR (pod_uid = '' AND COALESCE(NULLIF(container,''), data->>'containerId') = $%d)", len(args))
+			query += fmt.Sprintf(" OR (pod_uid = '' AND COALESCE(NULLIF(data->>'containerId',''),container) = $%d)", len(args))
 		}
 		query += ")"
 	} else if q.ContainerID != "" {
 		args = append(args, q.ContainerID)
-		query += fmt.Sprintf(" AND COALESCE(NULLIF(container,''), data->>'containerId') = $%d", len(args))
+		query += fmt.Sprintf(" AND COALESCE(NULLIF(data->>'containerId',''),container) = $%d", len(args))
 	}
 	comparison, order := ">", "ASC"
 	bound := watermark
@@ -339,22 +373,21 @@ func (c *Scoped) QueryBinaryEventSummary(ctx context.Context) ([]BinaryEventSumm
 			pod,
 			COALESCE(NULLIF(pod_uid, ''), '') AS pod_uid,
 			COALESCE(MAX(NULLIF(pod_ip, '')), '') AS pod_ip,
-			COALESCE(NULLIF(container, ''), NULLIF(data->>'containerId', '')) AS container_id,
+			COALESCE(NULLIF(data->>'containerId', ''), NULLIF(container, ''), '') AS container_id,
 			COALESCE(syscall, '') AS sc,
 			COALESCE(NULLIF("binary", ''), NULLIF(process, ''), COALESCE(syscall, '')) AS bin,
 			COUNT(*),
 			MAX(ts)
 		FROM binary_exec_events
-		WHERE ts > NOW() - INTERVAL '24 hours'
+		WHERE cluster_id = $1 AND ts > NOW() - INTERVAL '24 hours'
 		GROUP BY ns, pod, pod_uid, container_id, sc, bin
-		ORDER BY ns, pod, MAX(ts) DESC
-		LIMIT 10000`)
+		ORDER BY ns, pod, MAX(ts) DESC`, c.id)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 
-	var out []BinaryEventSummary
+	out := []BinaryEventSummary{}
 	for rows.Next() {
 		var item BinaryEventSummary
 		if err := rows.Scan(&item.Namespace, &item.Pod, &item.PodUID, &item.PodIP, &item.ContainerID, &item.Syscall, &item.Binary, &item.Count, &item.LastTS); err != nil {

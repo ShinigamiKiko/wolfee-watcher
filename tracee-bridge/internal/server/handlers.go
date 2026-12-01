@@ -70,14 +70,13 @@ func (s *Server) handleStats(w http.ResponseWriter, _ *http.Request) {
 	if queryReqs > 0 {
 		queryAvgMs = float64(queryLatencyNs) / float64(queryReqs) / float64(time.Millisecond)
 	}
-	queueLen := len(s.eventQueue)
-	queueCap := cap(s.eventQueue)
+	queueLen := len(s.ingestSlots)
+	queueCap := cap(s.ingestSlots)
 	queueFillPct := 0.0
 	if queueCap > 0 {
 		queueFillPct = float64(queueLen) / float64(queueCap) * 100.0
 	}
 	kafkaBufRecs, kafkaBufBytes := s.hub.KafkaProducerBuffered()
-	alertQLen, alertQCap, alertQDropped, alertQLost := s.hub.AlertQueueStats()
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(map[string]any{
 		"hub_filtered":           s.hub.HubFiltered(),
@@ -85,10 +84,10 @@ func (s *Server) handleStats(w http.ResponseWriter, _ *http.Request) {
 		"dedup_flushes":          s.hub.DedupFlushes(),
 		"history_backfilled":     s.hub.Backfilled(),
 		"policy_stale_sec":       s.hub.PolicyStaleSeconds(),
-		"alert_queue_len":        alertQLen,
-		"alert_queue_cap":        alertQCap,
-		"alert_queue_dropped":    alertQDropped,
-		"alert_queue_lost":       alertQLost,
+		"alert_queue_len":        0,
+		"alert_queue_cap":        0,
+		"alert_queue_dropped":    0,
+		"alert_queue_lost":       0,
 		"events_total":           s.eventsTotal.Load(),
 		"events_accepted":        s.eventsAccepted.Load(),
 		"events_rejected":        s.eventsRejected.Load(),
@@ -106,7 +105,7 @@ func (s *Server) handleStats(w http.ResponseWriter, _ *http.Request) {
 		"ingest_queue_len":       queueLen,
 		"ingest_queue_cap":       queueCap,
 		"ingest_queue_pct":       queueFillPct,
-		"ingest_workers":         s.ingestWorkers,
+		"ingest_workers":         cap(s.ingestSlots),
 		"hub_received":           s.hub.Received(),
 		"hub_passed":             s.hub.Passed(),
 		"hub_dropped":            s.hub.HubDropped(),

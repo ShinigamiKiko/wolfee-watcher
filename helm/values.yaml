@@ -108,7 +108,7 @@ centralMigrate:
     repository: localhost/wolfee-watcher/central-migrate
     tag: latest
     pullPolicy: Never
-  schemaVersion: "0022-forensic-layers"
+  schemaVersion: "0024-runtime-delivery"
   adminBootstrapPassword: ""
   resources:
     requests:
@@ -337,6 +337,8 @@ ui:
 
 kafka:
   enabled: true
+  # Set true only for a KRaft quorum that has been initialized or upgraded to version 1.
+  dynamicQuorum: false
   replicaCount: 3
   heapOpts: "-Xmx512m -Xms512m"
 
@@ -372,6 +374,7 @@ kafka:
 tracee:
   enabled: true
   containerdSocketDir: /run/containerd
+  spoolHostPath: /var/lib/wolfee-watcher/native-tracee-source
   image:
     repository: aquasec/tracee
     tag: "0.24.1"

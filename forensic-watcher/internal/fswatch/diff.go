@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"reflect"
 	"sort"
 	"sync"
 	"time"
@@ -219,7 +220,7 @@ func buildDiffs(current, prev map[string]FileEntry, inLower func(string) bool, n
 				if inLower(path) {
 					e.Op = OpModified
 				}
-			case p.SHA256 != cur.SHA256 || p.Mtime != cur.Mtime || p.Size != cur.Size:
+			case p.SHA256 != cur.SHA256 || p.Mtime != cur.Mtime || p.Size != cur.Size || !reflect.DeepEqual(p.Metadata, cur.Metadata):
 				e.Op = OpModified
 			default:
 				continue
@@ -237,7 +238,7 @@ func buildDiffs(current, prev map[string]FileEntry, inLower func(string) bool, n
 		case kindWhiteout:
 			diffs = append(diffs, FileEntry{Path: path, Op: OpRestored, SnappedAt: now})
 		default:
-			diffs = append(diffs, FileEntry{Path: path, Op: OpDeleted, Size: p.Size, Mtime: p.Mtime, SnappedAt: now})
+			diffs = append(diffs, FileEntry{Path: path, Op: OpDeleted, Size: p.Size, Mtime: p.Mtime, Metadata: p.Metadata, SnappedAt: now})
 		}
 	}
 	sortEntries(diffs)

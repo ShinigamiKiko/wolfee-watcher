@@ -1,0 +1,75 @@
+package server
+
+import (
+	"encoding/json"
+	"log/slog"
+	"net/http"
+	"time"
+
+	"github.com/wolfee-watcher/tracee-bridge/internal/mapper"
+	"github.com/wolfee-watcher/tracee-bridge/internal/payload"
+)
+
+func (s *Server) handleTracee(w http.ResponseWriter, r *http.Request) {
+	start := time.Now()
+	defer func() {
+		elapsed := time.Since(start)
+		s.recordIngestLatencyMs(elapsed.Milliseconds())
+		s.ingestLatencyNanos.Add(elapsed.Nanoseconds())
+		s.ingestReqs.Add(1)
+	}()
+
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+
+	nodeName := r.URL.Query().Get("node")
+	defer r.Body.Close()
+
+	events, err := payload.ParseTraceePayloadStream(r.Body, 16<<20)
+	if err != nil {
+		slog.Warn("tracee_payload_parse_failed",
+			"component", "tracee-bridge/ingest",
+			"node", nodeName,
+			"error", err)
+		http.Error(w, "bad json", http.StatusBadRequest)
+		return
+	}
+
+	s.eventsTotal.Add(int64(len(events)))
+
+	items := make([]queueItem, 0, len(events))
+	for _, te := range events {
+		if te.HostName == "" {
+			te.HostName = nodeName
+		}
+		ui := mapper.Map(te)
+		if ui == nil {
+			continue
+		}
+		encoded, err := json.Marshal(ui)
+		if err != nil || len(encoded) > 9_000_000 {
+			http.Error(w, "event exceeds the supported record size", http.StatusRequestEntityTooLarge)
+			return
+		}
+		items = append(items, queueItem{Event: ui, NodeName: nodeName, RawCtxID: ui.ContainerID})
+	}
+	if len(items) == 0 {
+		w.WriteHeader(http.StatusOK)
+		return
+	}
+	var deliveryErr error
+	if s.durableQueue != nil {
+		deliveryErr = s.durableQueue.Push(items)
+	} else {
+		deliveryErr = s.deliver(r.Context(), items)
+	}
+	if deliveryErr != nil {
+		slog.Error("tracee_accept_failed", "error", deliveryErr)
+		w.Header().Set("Retry-After", "2")
+		http.Error(w, "event was not durably accepted", http.StatusServiceUnavailable)
+		return
+	}
+	w.WriteHeader(http.StatusOK)
+}

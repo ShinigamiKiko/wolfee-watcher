@@ -58,10 +58,6 @@ func (m *Manager) NameTaken(ctx context.Context, ns, name string, p decoy.Profil
 			return err
 		},
 		func() error { _, err := m.client.CoreV1().Services(ns).Get(ctx, name, metav1.GetOptions{}); return err },
-		func() error {
-			_, err := m.client.NetworkingV1().NetworkPolicies(ns).Get(ctx, name, metav1.GetOptions{})
-			return err
-		},
 	}
 	if p.Kind == decoy.KindStatefulSet {
 		checks = append(checks, func() error {
@@ -130,14 +126,6 @@ func (m *Manager) CreateDecoy(ctx context.Context, ns, name string, p decoy.Prof
 		cleanup = append(cleanup, func() { _ = m.deleteIfUID(bg, "service", ns, headlessName(name), string(hl.UID)) })
 	}
 
-	np, err := m.client.NetworkingV1().NetworkPolicies(ns).Create(ctx, decoyPolicy(ns, name, p), metav1.CreateOptions{})
-	if err != nil {
-		rollback()
-		return rec, fmt.Errorf("network policy: %w", err)
-	}
-	cleanup = append(cleanup, func() { _ = m.deleteIfUID(bg, "networkpolicy", ns, name, string(np.UID)) })
-	rec.PolicyUID = string(np.UID)
-
 	switch p.Kind {
 	case decoy.KindStatefulSet:
 		sts, err := m.client.AppsV1().StatefulSets(ns).Create(ctx, decoyStatefulSet(ns, name, p), metav1.CreateOptions{})
@@ -180,9 +168,6 @@ func (m *Manager) DeleteDecoy(ctx context.Context, rec registry.Record) error {
 			errs = append(errs, err)
 		}
 	}
-	if err := m.deleteIfUID(ctx, "networkpolicy", rec.Namespace, rec.Name, rec.PolicyUID); err != nil {
-		errs = append(errs, err)
-	}
 	return errors.Join(errs...)
 }
 
@@ -214,8 +199,6 @@ func (m *Manager) deleteIfUID(ctx context.Context, kind, ns, name, uid string) e
 		err = m.client.AppsV1().Deployments(ns).Delete(ctx, name, opts)
 	case "service":
 		err = m.client.CoreV1().Services(ns).Delete(ctx, name, opts)
-	case "networkpolicy":
-		err = m.client.NetworkingV1().NetworkPolicies(ns).Delete(ctx, name, opts)
 	default:
 		return fmt.Errorf("unknown kind %s", kind)
 	}

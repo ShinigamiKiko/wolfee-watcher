@@ -91,7 +91,10 @@ func TestDiffAfterWatchStart(t *testing.T) {
 	got := opsByPath(buildDiffs(cur, prev, lowerLookup([]string{lower}), "now"))
 	want := map[string]string{
 		"/app/state":     OpModified,
+		"/etc":           OpModified,
 		"/etc/hosts":     OpModified,
+		"/usr":           OpAdded,
+		"/usr/bin":       OpAdded,
 		"/usr/bin/miner": OpAdded,
 		"/etc/motd":      OpDeleted,
 	}
@@ -112,8 +115,8 @@ func TestDiffAfterWatchStart(t *testing.T) {
 		t.Fatal(err)
 	}
 	got = opsByPath(buildDiffs(next, cur, lowerLookup([]string{lower}), "later"))
-	if len(got) != 1 || got["/usr/bin/miner"] != OpDeleted {
-		t.Fatalf("removing an added file must be one delete, got %v", got)
+	if got["/usr/bin/miner"] != OpDeleted || got["/usr/bin"] != OpModified {
+		t.Fatalf("removing a file must report its deletion and parent metadata change, got %v", got)
 	}
 }
 

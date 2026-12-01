@@ -3,8 +3,18 @@ import { podName, podNS, podContainers, relTime } from '../../utils/format';
 import { Icon } from '../../components/Icon';
 import { Pager } from '../../components/Pager';
 import { usePaged } from '../../hooks/usePaged';
+import { anomaliesForPod } from './podEventIdentity';
 
-export function PodList({ ns, pods, eventSummary = [], anomalyEvents = [], activeWatches = [], getSev, onSelect }) {
+export function PodList({
+  ns,
+  pods,
+  eventSummary = [],
+  countsReady,
+  anomalyEvents = [],
+  activeWatches = [],
+  getSev,
+  onSelect,
+}) {
   const [search, setSearch] = useState('');
 
   const rows = useMemo(() => {
@@ -26,14 +36,16 @@ export function PodList({ ns, pods, eventSummary = [], anomalyEvents = [], activ
 
     const mkRow = (p, pn, gone, podUID = '', containerID = '') => {
       const identity = podUID || containerID;
-      const evts = byPod.get(`${pn}\0${identity}`) || byPod.get(`${pn}\0${containerID}`) || [];
+      const keys = new Set([identity]);
+      if (containerID) keys.add(containerID);
+      const evts = [...keys].flatMap(key => byPod.get(pn + '\0' + key) || []);
       const summaryIP = evts.find(e => e.pod_ip)?.pod_ip || '';
       const rowIP = p?.status?.podIP || p?.status?.podIPs?.[0]?.ip || summaryIP;
-      const anomalies = anomalyByPod.get(`${pn}\0${podUID || rowIP}`) || [];
+      const anomalies = anomaliesForPod(anomalyByPod, pn, podUID, rowIP);
       const critical = evts
         .filter(e => getSev(e.syscall, e.binary, '') === 'critical')
         .reduce((sum, e) => sum + e.count, 0);
-      const eventCount = evts.reduce((sum, e) => sum + e.count, 0) + anomalies.length;
+      const eventCount = evts.reduce((sum, e) => sum + e.count, 0) + anomalies.reduce((sum, e) => sum + e.count, 0);
       const lastSeen = evts.reduce((m, e) => Math.max(m, new Date(e.last_ts).getTime()), 0);
       return {
         pod: p,
@@ -56,18 +68,33 @@ export function PodList({ ns, pods, eventSummary = [], anomalyEvents = [], activ
       const name = podName(p);
       const uid = p?.metadata?.uid || p?.uid || '';
       const containerID = p?.status?.containerStatuses?.[0]?.containerID?.replace(/^\w+:\/\//, '') || '';
+      if (p?.status?.podIP) liveKeys.add(name + '\0' + p.status.podIP);
       if (uid) liveKeys.add(`${name}\0${uid}`);
       if (containerID) liveKeys.add(`${name}\0${containerID}`);
     }
 
-    const ghosts = [...byPod.keys()]
+    const ghosts = [...new Set([...byPod.keys(), ...anomalyByPod.keys()])]
       .map(key => key.split('\0'))
       .filter(([pn, identity]) => !liveKeys.has(`${pn}\0${identity}`))
       .map(([pn, identity]) => {
         const event = byPod.get(`${pn}\0${identity}`)?.[0];
-        const podUID = event?.pod_uid || '';
-        const containerID = event?.pod_uid ? '' : event?.container_id || identity;
-        return mkRow({ name: pn, namespace: ns, _gone: true }, pn, true, podUID, containerID);
+        const anomaly = anomalyByPod.get(pn + '\0' + identity)?.[0];
+        const podUID = event?.pod_uid || anomaly?.podUID || '';
+        const containerID = event?.pod_uid ? '' : event?.container_id || '';
+        return mkRow(
+          {
+            name: pn,
+            namespace: ns,
+            uid: podUID,
+            _containerID: containerID,
+            status: { podIP: event?.pod_ip || anomaly?.podIP },
+            _gone: true,
+          },
+          pn,
+          true,
+          podUID,
+          containerID,
+        );
       });
 
     return [
@@ -150,7 +177,7 @@ export function PodList({ ns, pods, eventSummary = [], anomalyEvents = [], activ
                 <span
                   className={`fns-sc ${r.eventCount > 100 ? 'fns-sc--high' : r.eventCount > 30 ? 'fns-sc--med' : 'fns-sc--low'}`}
                 >
-                  {r.eventCount}
+                  {countsReady ? r.eventCount : '…'}
                 </span>
               </td>
               <td>

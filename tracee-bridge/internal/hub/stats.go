@@ -47,24 +47,13 @@ func (h *Hub) KafkaTopic() string  { return h.kafkaTopic }
 
 func (h *Hub) DedupFlushes() int64 { return h.cntDedupFlush.Load() }
 
-func (h *Hub) DedupEntries() int {
-	h.dedupMu.Lock()
-	defer h.dedupMu.Unlock()
-	return len(h.dedup)
-}
+func (h *Hub) DedupEntries() int { return 0 }
 
 func (h *Hub) PolicyStaleSeconds() float64 {
 	if h.alerter == nil {
 		return 0
 	}
 	return h.alerter.StaleFor().Seconds()
-}
-
-func (h *Hub) AlertQueueStats() (buffered, capacity int, dropped, lost int64) {
-	if h.alerter == nil {
-		return 0, 0, 0, 0
-	}
-	return h.alerter.QueueStats()
 }
 
 func (h *Hub) KafkaProducerBuffered() (records, bytes int64) {

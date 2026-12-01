@@ -215,7 +215,7 @@ export function Honeypot() {
   }
 
   async function handleDelete(hp) {
-    const what = hp.legacy ? 'Pod and Service' : `${hp.kind}, Service and NetworkPolicy`;
+    const what = hp.legacy ? 'Pod and Service' : `${hp.kind} and Service`;
     if (!window.confirm(`Delete honeypot "${hp.name}" in namespace "${hp.namespace}"?\n\nThis removes the ${what}.`))
       return;
     setDeleting(true);

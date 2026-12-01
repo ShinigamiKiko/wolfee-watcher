@@ -5,6 +5,7 @@ export function NsList({
   namespaces,
   pods,
   eventSummary = [],
+  countsReady,
   anomalyEvents = [],
   activeWatches,
   getSev,
@@ -22,6 +23,10 @@ export function NsList({
     'ingress-nginx',
   ]);
 
+  const available = new Set(namespaces.map(ns => ns?.metadata?.name || ns?.name || ns));
+  const historical = new Set([...eventSummary, ...anomalyEvents].map(row => row.namespace).filter(Boolean));
+  for (const ns of historical) available.add(ns);
+
   return (
     <div className="fns-nslist">
       <div className="fns-nslist-hdr">
@@ -35,13 +40,13 @@ export function NsList({
         </div>
       </div>
       <div className="fns-ns-grid">
-        {namespaces
-          .filter(ns => !SYSTEM_NS.has(ns?.metadata?.name || ns?.name || ns))
+        {[...available]
+          .filter(ns => !SYSTEM_NS.has(ns) || historical.has(ns))
           .map(ns => {
             const nsName = ns?.metadata?.name || ns?.name || ns;
             const podCount = pods.filter(p => podNS(p) === nsName).length;
             const evts = eventSummary.filter(e => e.namespace === nsName);
-            const anomalyCount = anomalyEvents.filter(e => e.namespace === nsName).length;
+            const anomalyCount = anomalyEvents.filter(e => e.namespace === nsName).reduce((n, e) => n + e.count, 0);
             const eventCount = evts.reduce((sum, e) => sum + e.count, 0) + anomalyCount;
             const critical = evts
               .filter(e => getSev(e.syscall, e.binary, '') === 'critical')
@@ -67,7 +72,7 @@ export function NsList({
                 </div>
                 <div className="fns-ns-stats">
                   <div className="fns-ns-stat">
-                    <div className="fns-ns-stat-val">{eventCount}</div>
+                    <div className="fns-ns-stat-val">{countsReady ? eventCount : '…'}</div>
                     <div className="fns-ns-stat-lbl">events/24h</div>
                   </div>
                   {critical > 0 && (
@@ -81,7 +86,7 @@ export function NsList({
               </div>
             );
           })}
-        {namespaces.length === 0 && <div className="fns-empty">No namespaces - waiting for sensor snapshot…</div>}
+        {available.size === 0 && <div className="fns-empty">No namespaces - waiting for sensor snapshot…</div>}
       </div>
     </div>
   );

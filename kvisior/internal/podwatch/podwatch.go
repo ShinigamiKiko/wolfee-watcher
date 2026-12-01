@@ -68,6 +68,10 @@ func (m *Manager) ShouldCapture(ns, pod string, kind events.Kind, name string) b
 	defer m.mu.RUnlock()
 	key := ns + "/" + pod
 	selection := m.watches[key].selection
+	return Matches(selection, kind, name)
+}
+
+func Matches(selection store.PodWatchSelection, kind events.Kind, name string) bool {
 	var names []string
 	switch kind {
 	case events.LSMHook:

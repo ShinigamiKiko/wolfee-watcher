@@ -160,7 +160,19 @@ func (q *DiskSpool) scan(dir string, strict bool) ([]spoolFile, int64, error) {
 }
 
 func (q *DiskSpool) Enqueue(ctx context.Context, raw json.RawMessage) error {
-	if !json.Valid(raw) || len(raw) > 1<<20 {
+	return q.enqueue(ctx, raw, 1<<20)
+}
+
+// EnqueueBatch accepts the bounded JSON arrays emitted by the Tracee relay.
+func (q *DiskSpool) EnqueueBatch(ctx context.Context, raw json.RawMessage) error {
+	if len(raw) == 0 || raw[0] != '[' {
+		return errors.New("expected a batch")
+	}
+	return q.enqueue(ctx, raw, 16<<20)
+}
+
+func (q *DiskSpool) enqueue(ctx context.Context, raw json.RawMessage, maxBytes int) error {
+	if len(raw) > maxBytes || !json.Valid(raw) {
 		return fmt.Errorf("invalid or oversized spool record")
 	}
 	job := spoolJob{raw: append(json.RawMessage(nil), raw...), done: make(chan error, 1)}
@@ -271,7 +283,7 @@ func (q *DiskSpool) persist(raws []json.RawMessage) error {
 		default:
 		}
 	}
-	return nil
+	return syncErr
 }
 func writeSynced(dir, name string, data []byte) error {
 	tmp := filepath.Join(dir, name+".tmp")

@@ -7,7 +7,6 @@ import (
 	"time"
 
 	"github.com/twmb/franz-go/pkg/kgo"
-	"github.com/wolfee-watcher/tracee-bridge/internal/mapper"
 )
 
 func (h *Hub) historyLoop() {
@@ -22,7 +21,6 @@ func (h *Hub) historyLoop() {
 					slog.Error("kafka_history_fetch_failed", "component", "tracee-bridge/hub", "topic", e.Topic, "partition", e.Partition, "error", e.Err)
 				}
 			}
-			continue
 		}
 		fetches.EachRecord(func(r *kgo.Record) {
 			data := r.Value
@@ -40,12 +38,6 @@ func (h *Hub) historyLoop() {
 			}
 			h.mu.Unlock()
 
-			if !replayed && h.alerter != nil && h.alerter.RuleCount() > 0 {
-				var ev mapper.UIEvent
-				if err := json.Unmarshal(data, &ev); err == nil {
-					h.alerter.Evaluate(&ev)
-				}
-			}
 		})
 	}
 }

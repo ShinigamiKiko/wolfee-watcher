@@ -1,0 +1,22 @@
+go 1.25.0
+
+use (
+	./anomaly
+	./audit-runner
+	./central
+	./cert-server
+	./forensic-watcher
+	./honey-operator
+	./kvisior
+	./pkg/alerts
+	./pkg/authz
+	./pkg/certgen
+	./pkg/env
+	./pkg/httputil
+	./pkg/logging
+	./pkg/mtls
+	./scanner-agent
+	./sensor
+	./sentry-audit
+	./tracee-bridge
+)
