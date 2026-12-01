@@ -1,4 +1,5 @@
 import './styles/main.scss';
+import { useEffect } from 'react';
 
 import { BrowserRouter, Routes, Route, Navigate } from 'react-router-dom';
 import { Topbar } from './components/Topbar';
@@ -26,6 +27,7 @@ import { Alerts }        from './pages/alerts';
 import { Honeypot }      from './pages/honeypot';
 import { SBOM }          from './pages/sbom';
 import { Forensics }     from './pages/forensics';
+import { startForensicsPrefetch } from './pages/forensics/prefetch.mjs';
 import { Tracepoints }   from './pages/tracepoints';
 import { Syscalls }      from './pages/syscalls';
 import { Lsm }           from './pages/lsm';
@@ -33,6 +35,8 @@ import { RBAC }          from './pages/rbac';
 import { Settings }      from './pages/Settings';
 
 function AuthedShell() {
+  useEffect(() => startForensicsPrefetch(), []);
+
   return (
     <BridgeProvider>
       <ScannerProvider>

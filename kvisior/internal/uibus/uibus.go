@@ -51,23 +51,21 @@ func New(ctx context.Context, h *hub.Hub, brokers []string) *Bus {
 	return b
 }
 
-func (b *Bus) Publish(e hub.Event) {
-	if b.producer == nil {
-		b.hub.Publish(e)
-		return
+func (b *Bus) Publish(e hub.Event) error {
+	// Every replica reads the same durable journal; no Kafka hop is required.
+	if b.hub.JournalEnabled() || b.producer == nil {
+		return b.hub.Publish(e)
 	}
 	data, err := json.Marshal(e)
 	if err != nil {
-		b.hub.Publish(e)
-		return
+		return err
 	}
-	b.producer.Produce(context.Background(), &kgo.Record{Value: data}, func(_ *kgo.Record, err error) {
-		if err != nil {
-
-			log.Printf("[uibus] produce error: %v — delivering locally only", err)
-			b.hub.Publish(e)
-		}
-	})
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := b.producer.ProduceSync(ctx, &kgo.Record{Value: data}).FirstErr(); err != nil {
+		return b.hub.Publish(e)
+	}
+	return nil
 }
 
 func (b *Bus) runConsumer(ctx context.Context) {

@@ -3,8 +3,11 @@ package server
 import (
 	"context"
 	"crypto/tls"
+	"crypto/x509"
+	"fmt"
 	"log"
 	"net/http"
+	"os"
 	"strings"
 	"time"
 
@@ -12,16 +15,29 @@ import (
 )
 
 func Run(ctx context.Context, tlsCfg *tls.Config, webhookMux, apiMux http.Handler) error {
+	return runOnAddresses(ctx, tlsCfg, webhookMux, apiMux, ":8443", ":8080")
+}
+
+func runOnAddresses(ctx context.Context, tlsCfg *tls.Config, webhookMux, apiMux http.Handler, webhookAddr, apiAddr string) error {
+	configuredTLS, err := webhookTLSConfig(tlsCfg, os.Getenv("WEBHOOK_CLIENT_CA_FILE"), os.Getenv("WEBHOOK_CLIENT_COMMON_NAME"))
+	if err != nil {
+		return err
+	}
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
 	errCh := make(chan error, 2)
 
 	srv := &http.Server{
-		Addr:      ":8443",
-		Handler:   webhookMux,
-		TLSConfig: tlsCfg,
-		ErrorLog:  newFilteredLogger("[sentry-audit/webhook]"),
+		Addr:              webhookAddr,
+		Handler:           webhookMux,
+		TLSConfig:         configuredTLS,
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       15 * time.Second,
+		WriteTimeout:      30 * time.Second,
+		IdleTimeout:       60 * time.Second,
+		MaxHeaderBytes:    1 << 20,
+		ErrorLog:          newFilteredLogger("[sentry-audit/webhook]"),
 	}
 
 	go func() {
@@ -35,7 +51,7 @@ func Run(ctx context.Context, tlsCfg *tls.Config, webhookMux, apiMux http.Handle
 
 	go func() {
 		log.Printf("[sentry-audit] API mTLS listener on :8080")
-		errCh <- mtls.ListenAuto(runCtx, ":8080", mtls.SecureMuxExcept(logRequests(apiMux), "/health"), mtls.SentryAudit, true)
+		errCh <- mtls.ListenAuto(runCtx, apiAddr, mtls.SecureMuxExcept(logRequests(apiMux), "/health"), mtls.SentryAudit, true)
 	}()
 
 	first := <-errCh
@@ -55,6 +71,42 @@ func Run(ctx context.Context, tlsCfg *tls.Config, webhookMux, apiMux http.Handle
 		log.Printf("[sentry-audit] peer listener also exited with error: %v", second)
 	}
 	return first
+}
+
+func webhookTLSConfig(base *tls.Config, caFile, commonName string) (*tls.Config, error) {
+	if base == nil {
+		return nil, fmt.Errorf("webhook TLS configuration required")
+	}
+	cfg := base.Clone()
+	if caFile == "" && commonName == "" {
+		return cfg, nil
+	}
+	if caFile == "" || commonName == "" {
+		return nil, fmt.Errorf("WEBHOOK_CLIENT_CA_FILE and WEBHOOK_CLIENT_COMMON_NAME must both be set")
+	}
+	pem, err := os.ReadFile(caFile)
+	if err != nil {
+		return nil, fmt.Errorf("read webhook client CA: %w", err)
+	}
+	pool := x509.NewCertPool()
+	if !pool.AppendCertsFromPEM(pem) {
+		return nil, fmt.Errorf("invalid webhook client CA")
+	}
+	cfg.ClientCAs = pool
+	cfg.ClientAuth = tls.RequireAndVerifyClientCert
+	prior := cfg.VerifyConnection
+	cfg.VerifyConnection = func(state tls.ConnectionState) error {
+		if prior != nil {
+			if err := prior(state); err != nil {
+				return err
+			}
+		}
+		if len(state.VerifiedChains) == 0 || len(state.PeerCertificates) == 0 || state.PeerCertificates[0].Subject.CommonName != commonName {
+			return fmt.Errorf("unauthorized webhook client identity")
+		}
+		return nil
+	}
+	return cfg, nil
 }
 
 func logRequests(next http.Handler) http.Handler {

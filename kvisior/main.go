@@ -6,6 +6,7 @@ import (
 	"crypto/x509"
 	"embed"
 	"encoding/json"
+	"errors"
 	"io/fs"
 	"log"
 	"net/http"
@@ -16,6 +17,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/wolfee-watcher/kvisior/internal/accounts"
 	"github.com/wolfee-watcher/kvisior/internal/apihandler"
@@ -152,23 +154,29 @@ func main() {
 		var err error
 		pgPool, err = pgxpool.New(ctx, pgDSN)
 		if err != nil {
-			log.Printf("[kvisior] postgres pool: %v — falling back to proxy mode", err)
-		} else {
+			log.Fatalf("[kvisior] invalid postgres pool configuration: %v", err)
+		}
+		defer pgPool.Close()
+		// When storage is configured, starting without it disables the Kafka
+		// consumer permanently. Wait until the database and schema are ready.
+		for {
 			initCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 			st, err = store.NewFromPool(initCtx, pgPool)
 			cancel()
-			if err != nil {
-				log.Printf("[kvisior] postgres store: %v — falling back to proxy mode", err)
-				pgPool.Close()
-				pgPool = nil
-			} else {
-				defer pgPool.Close()
-				log.Printf("[kvisior] PostgreSQL connected — serving /api/* directly from DB")
-				go st.RunRetention(ctx)
-
-				go alertspkg.RunCleanup(ctx, pgPool)
+			if err == nil {
+				break
+			}
+			log.Printf("[kvisior] postgres store unavailable: %v — retrying", err)
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(time.Second):
 			}
 		}
+		log.Printf("[kvisior] PostgreSQL connected — serving /api/* directly from DB")
+		evHub.SetJournal(st)
+		go st.RunRetention(ctx)
+		go alertspkg.RunCleanup(ctx, pgPool)
 	} else {
 		log.Printf("[kvisior] POSTGRES_DSN not set — /api/* proxied to tracee-bridge")
 	}
@@ -201,7 +209,7 @@ func main() {
 	}
 	if len(brokers) > 0 {
 
-		kc, err := kafkaconsumer.New(brokers, kafkaTopic, uiBus, matcher, st)
+		kc, err := kafkaconsumer.New(brokers, kafkaTopic, uiBus, matcher, st, podWatchMgr)
 		if err != nil {
 			log.Printf("[kvisior] kafka consumer init: %v — Forensics live feed disabled", err)
 		} else {
@@ -238,6 +246,9 @@ func main() {
 	mux.HandleFunc("/internal/pull/scanner-state", pushWrap(pushH.HandleScannerStatePull))
 	mux.HandleFunc("/internal/push/forensic", pushWrap(pushH.HandleForensicEvents))
 	mux.HandleFunc("/internal/push/forensic-watch", pushWrap(pushH.HandleForensicWatch))
+	mux.HandleFunc("/internal/push/forensic-v2", pushWrap(pushH.HandleForensicEvents))
+	mux.HandleFunc("/internal/push/logs-v3", pushWrap(pushH.HandleLogs))
+	mux.HandleFunc("/internal/push/logs-v4", pushWrap(pushH.HandleLogs))
 	mux.HandleFunc("/internal/pull/forensic", pushWrap(pushH.HandleForensicDiff))
 	mux.HandleFunc("/internal/pull/alert-rules", pushWrap(pushH.HandleAlertRules))
 	mux.HandleFunc("/internal/push/logs", pushWrap(pushH.HandleLogs))
@@ -248,7 +259,19 @@ func main() {
 	mux.HandleFunc("/internal/pull/integration", pushWrap(pushH.HandleIntegrationPull))
 	log.Printf("[kvisior] push endpoints: /internal/push/{events,audit,sensor,anomaly,honeypot,scan,audit-run,histories,scanner-state,forensic,forensic-watch,logs,snapshot-cache}, /internal/pull/{scanner-state,forensic,alert-rules,logs,log-cursors,snapshot-cache} (secret=%v)", os.Getenv("INTERNAL_PUSH_SECRET") != "")
 
+	var summaryCache *forensicSummaryCache
+	if st != nil {
+		summaryCache = newForensicSummaryCache(st, 30*time.Second)
+		go summaryCache.Run(ctx)
+	}
 	mux.Handle("/v1/stream", authMgr.RequireAuth(evHub))
+	mux.Handle("/v1/events", authMgr.RequireAuth(journalEventsHandler(st)))
+	mux.Handle("/v1/forensics/summary", authMgr.RequireAuth(forensicSummaryHandler(summaryCache)))
+	mux.Handle("/v1/forensics/events", authMgr.RequireAuth(forensicEventsHandler(st)))
+	mux.Handle("/v1/forensics/anomaly-summary", authMgr.RequireAuth(forensicAnomalySummaryHandler(st)))
+	mux.Handle("/v1/forensics/anomalies", authMgr.RequireAuth(forensicAnomalyHistoryHandler(st)))
+	mux.Handle("/v1/audit/recent", authMgr.RequireAuth(recentAuditEventsHandler(st)))
+	mux.Handle("/v1/audit/history", authMgr.RequireAuth(auditHistoryHandler(st)))
 	log.Printf("[kvisior] /v1/stream → SSE hub (buf=5000)")
 
 	if kafkaBrokers != "" {
@@ -270,6 +293,10 @@ func main() {
 		case http.MethodGet:
 			sc, err := podWatchMgr.GetWatch(r.Context(), ns, pod)
 			if err != nil {
+				if !errors.Is(err, pgx.ErrNoRows) {
+					http.Error(w, `{"error":"db error"}`, http.StatusServiceUnavailable)
+					return
+				}
 				sc = []string{}
 			}
 			if sc == nil {
@@ -295,7 +322,10 @@ func main() {
 			}
 			w.WriteHeader(http.StatusNoContent)
 		case http.MethodDelete:
-			podWatchMgr.DeleteWatch(r.Context(), ns, pod)
+			if err := podWatchMgr.DeleteWatch(r.Context(), ns, pod); err != nil {
+				http.Error(w, `{"error":"db error"}`, http.StatusServiceUnavailable)
+				return
+			}
 			w.WriteHeader(http.StatusNoContent)
 		default:
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)

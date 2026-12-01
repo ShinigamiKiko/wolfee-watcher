@@ -4,13 +4,14 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"os"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 const (
-	AlertsTTL       = 5 * time.Minute
+	AlertsTTL       = 24 * time.Hour
 	CleanupInterval = 1 * time.Minute
 
 	cleanupLockKey int64 = 0x77770002
@@ -20,20 +21,29 @@ func RunCleanup(ctx context.Context, pool *pgxpool.Pool) {
 	if pool == nil {
 		return
 	}
+	ttl := AlertsTTL
+	if value := os.Getenv("ALERT_RETENTION"); value != "" {
+		parsed, err := time.ParseDuration(value)
+		if err != nil || parsed <= 0 {
+			log.Printf("[cleanup] invalid ALERT_RETENTION %q; using %s", value, ttl)
+		} else {
+			ttl = parsed
+		}
+	}
 	t := time.NewTicker(CleanupInterval)
 	defer t.Stop()
-	log.Printf("[cleanup] alerts worker started — TTL=%s sweep=%s", AlertsTTL, CleanupInterval)
+	log.Printf("[cleanup] alerts worker started — TTL=%s sweep=%s", ttl, CleanupInterval)
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-t.C:
-			sweepAlertsOnce(ctx, pool)
+			sweepAlertsOnce(ctx, pool, ttl)
 		}
 	}
 }
 
-func sweepAlertsOnce(ctx context.Context, pool *pgxpool.Pool) {
+func sweepAlertsOnce(ctx context.Context, pool *pgxpool.Pool, ttl time.Duration) {
 	cctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	tx, err := pool.Begin(cctx)
@@ -48,7 +58,7 @@ func sweepAlertsOnce(ctx context.Context, pool *pgxpool.Pool) {
 	}
 	tag, err := tx.Exec(cctx,
 		`DELETE FROM alerts WHERE ts < NOW() - $1::interval`,
-		fmt.Sprintf("%d milliseconds", AlertsTTL.Milliseconds()),
+		fmt.Sprintf("%d milliseconds", ttl.Milliseconds()),
 	)
 	if err != nil {
 		log.Printf("[cleanup] alerts sweep error: %v", err)
@@ -59,6 +69,6 @@ func sweepAlertsOnce(ctx context.Context, pool *pgxpool.Pool) {
 		return
 	}
 	if n := tag.RowsAffected(); n > 0 {
-		log.Printf("[cleanup] alerts: deleted %d row(s) older than %s", n, AlertsTTL)
+		log.Printf("[cleanup] alerts: deleted %d row(s) older than %s", n, ttl)
 	}
 }

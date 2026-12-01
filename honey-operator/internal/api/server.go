@@ -1,12 +1,12 @@
 package api
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"crypto/sha1"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
@@ -15,8 +15,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/wolfee-watcher/pkg/httputil"
 	"github.com/wolfee-watcher/honey-operator/internal/k8s"
+	"github.com/wolfee-watcher/pkg/httputil"
 	"github.com/wolfee-watcher/pkg/mtls"
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 )
@@ -114,6 +114,9 @@ func (s *Server) handleList(w http.ResponseWriter, r *http.Request) {
 
 	pods, err := s.manager.List(r.Context(), ns)
 	if err != nil {
+		if writeNamespaceError(w, err) {
+			return
+		}
 		log.Printf("[honey-operator] LIST ERROR ns=%s err=%v", ns, err)
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
@@ -157,8 +160,10 @@ func (s *Server) handleList(w http.ResponseWriter, r *http.Request) {
 	}
 
 	writeJSON(w, http.StatusOK, map[string]interface{}{
-		"honeypots": result,
-		"total":     len(result),
+		"honeypots":        result,
+		"total":            len(result),
+		"namespaces":       s.manager.AllowedNamespaces(),
+		"defaultNamespace": s.manager.DefaultNamespace(),
 	})
 }
 
@@ -178,7 +183,7 @@ func (s *Server) handleCreate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if spec.Namespace == "" {
-		spec.Namespace = "wolfee-watcher"
+		spec.Namespace = s.manager.DefaultNamespace()
 	}
 	if len(spec.Services) == 0 {
 		writeErr(w, http.StatusBadRequest, "at least one service is required")
@@ -189,6 +194,9 @@ func (s *Server) handleCreate(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 
 	if err := s.manager.CheckNamespace(ctx, spec.Namespace); err != nil {
+		if writeNamespaceError(w, err) {
+			return
+		}
 		writeErr(w, http.StatusBadRequest, fmt.Sprintf("namespace %q not found", spec.Namespace))
 		return
 	}
@@ -203,22 +211,27 @@ func (s *Server) handleCreate(w http.ResponseWriter, r *http.Request) {
 		spec.Namespace, spec.Name, spec.Services)
 
 	writeJSON(w, http.StatusCreated, map[string]string{
-		"name":      spec.Name,
-		"namespace": spec.Namespace,
-		"status":    "created",
+		"name":          spec.Name,
+		"namespace":     spec.Namespace,
+		"status":        "created",
+		"networkPolicy": "h-" + spec.Name + "-isolation",
+		"warning":       "NetworkPolicy h-" + spec.Name + "-isolation was created with ingress limited to the selected service ports and an empty egress rule list. Other matching NetworkPolicies can add allow rules; review all policies selecting this Pod.",
 	})
 }
 
 func (s *Server) handleDelete(w http.ResponseWriter, r *http.Request, name string) {
 	ns := r.URL.Query().Get("namespace")
 	if ns == "" {
-		ns = "wolfee-watcher"
+		ns = s.manager.DefaultNamespace()
 	}
 
 	ctx, cancel := context.WithTimeout(r.Context(), 60*time.Second)
 	defer cancel()
 
 	if err := s.manager.Delete(ctx, name, ns); err != nil {
+		if writeNamespaceError(w, err) {
+			return
+		}
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
@@ -230,7 +243,7 @@ func (s *Server) handleDelete(w http.ResponseWriter, r *http.Request, name strin
 func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request, name string) {
 	ns := r.URL.Query().Get("namespace")
 	if ns == "" {
-		ns = "wolfee-watcher"
+		ns = s.manager.DefaultNamespace()
 	}
 
 	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
@@ -238,6 +251,9 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request, name strin
 
 	raw, err := s.manager.Logs(ctx, name, ns, 500)
 	if err != nil {
+		if writeNamespaceError(w, err) {
+			return
+		}
 		if isUnavailableLogsErr(err) {
 			writeJSON(w, http.StatusOK, HoneypotEventsResponse{
 				Name:   name,
@@ -262,7 +278,7 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request, name strin
 func (s *Server) handleLogs(w http.ResponseWriter, r *http.Request, name string) {
 	ns := r.URL.Query().Get("namespace")
 	if ns == "" {
-		ns = "wolfee-watcher"
+		ns = s.manager.DefaultNamespace()
 	}
 
 	tail := int64(500)
@@ -283,6 +299,9 @@ func (s *Server) handleLogs(w http.ResponseWriter, r *http.Request, name string)
 
 	raw, err := s.manager.Logs(ctx, name, ns, tail)
 	if err != nil {
+		if writeNamespaceError(w, err) {
+			return
+		}
 		if k8serrors.IsNotFound(err) {
 			writeJSON(w, http.StatusOK, map[string]any{
 				"name":      name,
@@ -308,9 +327,12 @@ func (s *Server) handleLogs(w http.ResponseWriter, r *http.Request, name string)
 
 func ParseLogs(raw []byte) []HoneypotEvent {
 	var events []HoneypotEvent
-	scanner := bufio.NewScanner(bytes.NewReader(raw))
-	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
+	for _, rawLine := range bytes.Split(raw, []byte{'\n'}) {
+		if len(rawLine) > 64*1024 {
+			log.Printf("[honey-operator] skipped oversized log record: %d bytes", len(rawLine))
+			continue
+		}
+		line := strings.TrimSpace(string(rawLine))
 		if !strings.HasPrefix(line, "{") {
 			continue
 		}
@@ -382,6 +404,14 @@ func writeJSON(w http.ResponseWriter, code int, v interface{}) {
 
 func writeErr(w http.ResponseWriter, code int, msg string) {
 	writeJSON(w, code, ErrorResponse{Error: msg})
+}
+
+func writeNamespaceError(w http.ResponseWriter, err error) bool {
+	if !errors.Is(err, k8s.ErrNamespaceNotAllowed) {
+		return false
+	}
+	writeErr(w, http.StatusForbidden, err.Error())
+	return true
 }
 
 func isUnavailableLogsErr(err error) bool {

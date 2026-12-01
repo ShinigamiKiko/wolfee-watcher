@@ -113,13 +113,18 @@ func (h *Handler) HandleEvents(w http.ResponseWriter, r *http.Request) {
 		var ev map[string]interface{}
 		if json.Unmarshal(raw, &ev) == nil {
 
-			if sc, _ := ev["syscall"].(string); h.matcher.AllowsLiveStream(sc) {
-				h.hub.Publish(hub.Event{Type: "tracee_event", Data: raw})
+			if !h.syncWrite(w, r, "runtime event", func(ctx context.Context) error { return h.store.InsertRuntimeEvent(ctx, raw) }) {
+				return
+			}
+			if err := h.hub.Publish(hub.Event{Type: "tracee_event", Data: raw}); err != nil {
+				http.Error(w, "event journal unavailable", http.StatusServiceUnavailable)
+				return
 			}
 			for _, v := range h.matcher.Match(ev) {
 				ns, _ := ev["namespace"].(string)
 				pod, _ := ev["pod"].(string)
-				fp := store.Fingerprint(v.RuleID, ns, pod, time.Now())
+				node, _ := ev["node"].(string)
+				fp := store.FingerprintOnNode(v.RuleID, ns, pod, node, time.Now())
 				ruleID, ruleName, sev := v.RuleID, v.Rule, v.Sev
 				rawCopy := append(json.RawMessage(nil), raw...)
 				if !h.syncWrite(w, r, "syscall violation", func(ctx context.Context) error {
@@ -128,7 +133,10 @@ func (h *Handler) HandleEvents(w http.ResponseWriter, r *http.Request) {
 					return
 				}
 				sseData, _ := json.Marshal(sysViolSSE{Violation: v, Fingerprint: fp})
-				h.hub.Publish(hub.Event{Type: "violation", Data: sseData})
+				if err := h.hub.Publish(hub.Event{Type: "violation", Data: sseData}); err != nil {
+					http.Error(w, "event journal unavailable", http.StatusServiceUnavailable)
+					return
+				}
 			}
 		}
 	}
@@ -155,7 +163,10 @@ func (h *Handler) HandleAuditEvents(w http.ResponseWriter, r *http.Request) {
 		}) {
 			return
 		}
-		h.hub.Publish(hub.Event{Type: "audit_event", Data: raw})
+		if err := h.hub.Publish(hub.Event{Type: "audit_event", Data: raw}); err != nil {
+			http.Error(w, "event journal unavailable", http.StatusServiceUnavailable)
+			return
+		}
 
 		var ev map[string]interface{}
 		if json.Unmarshal(raw, &ev) == nil {
@@ -173,7 +184,10 @@ func (h *Handler) HandleAuditEvents(w http.ResponseWriter, r *http.Request) {
 					return
 				}
 				sseData, _ := json.Marshal(auditViolSSE{AuditViolation: v, Fingerprint: fp})
-				h.hub.Publish(hub.Event{Type: "audit_violation", Data: sseData})
+				if err := h.hub.Publish(hub.Event{Type: "audit_violation", Data: sseData}); err != nil {
+					http.Error(w, "event journal unavailable", http.StatusServiceUnavailable)
+					return
+				}
 			}
 		}
 	}
@@ -191,7 +205,10 @@ func (h *Handler) HandleSensorSnapshot(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
-	h.localHub.Publish(hub.Event{Type: "sensor_snapshot", Data: snapshot})
+	if err := h.localHub.Publish(hub.Event{Type: "sensor_snapshot", Data: snapshot}); err != nil {
+		http.Error(w, "event journal unavailable", http.StatusServiceUnavailable)
+		return
+	}
 	slog.Info("sensor_snapshot_ingested",
 		"component", "kvisior/push",
 		"bytes", len(snapshot))
@@ -212,7 +229,10 @@ func (h *Handler) HandleAnomalyEvents(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	for _, raw := range body.Events {
-		h.hub.Publish(hub.Event{Type: "anomaly_event", Data: raw})
+		if err := h.hub.Publish(hub.Event{Type: "anomaly_event", Data: raw}); err != nil {
+			http.Error(w, "event journal unavailable", http.StatusServiceUnavailable)
+			return
+		}
 	}
 	w.WriteHeader(http.StatusNoContent)
 }
@@ -250,7 +270,10 @@ func (h *Handler) HandleHoneypotEvents(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
-		h.hub.Publish(hub.Event{Type: "honeypot_event", Data: enriched})
+		if err := h.hub.Publish(hub.Event{Type: "honeypot_event", Data: enriched}); err != nil {
+			http.Error(w, "event journal unavailable", http.StatusServiceUnavailable)
+			return
+		}
 		slog.Info("honeypot_hit",
 			"component", "kvisior/push",
 			"honeypot", ev.HoneypotName,
@@ -542,6 +565,7 @@ func (h *Handler) HandleLogs(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, `{"error":"insert failed"}`, http.StatusInternalServerError)
 		return
 	}
+	if body.Entries[0].DeliveryID != "" { w.Header().Set("X-Log-Delivery-Protocol", "2") }
 	w.WriteHeader(http.StatusNoContent)
 }
 

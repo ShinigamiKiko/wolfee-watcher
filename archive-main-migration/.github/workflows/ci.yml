@@ -1,0 +1,97 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  GOWORK: "off"
+
+jobs:
+  go:
+    name: go (${{ matrix.module }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        module:
+          - anomaly
+          - audit-runner
+          - central
+          - cert-server
+          - forensic-watcher
+          - honey-operator
+          - kvisior
+          - scanner-agent
+          - sensor
+          - sentry-audit
+          - tracee-bridge
+          - pkg/alerts
+          - pkg/auditrules
+          - pkg/authz
+          - pkg/certgen
+          - pkg/env
+          - pkg/httputil
+          - pkg/logging
+          - pkg/mtls
+          - pkg/policy
+    defaults:
+      run:
+        working-directory: ${{ matrix.module }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: ${{ matrix.module }}/go.mod
+          cache-dependency-path: "**/go.sum"
+
+      - name: Stub embedded UI
+        if: matrix.module == 'kvisior'
+        run: mkdir -p dist && touch dist/.keep
+
+      - name: gofmt
+        run: |
+          out=$(gofmt -l .)
+          if [ -n "$out" ]; then echo "$out"; exit 1; fi
+
+      - name: go vet
+        run: go vet ./...
+
+      - name: go test
+        run: go test -race ./...
+
+      - name: golangci-lint
+        uses: golangci/golangci-lint-action@v8
+        with:
+          version: v2.15.0
+          working-directory: ${{ matrix.module }}
+          args: --config=${{ github.workspace }}/.golangci.yml
+
+  ui:
+    name: ui (kvisior)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: kvisior
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: kvisior/package-lock.json
+
+      - run: npm ci
+      - run: npm run lint
+      - run: npm run format:check
+      - run: npm run build

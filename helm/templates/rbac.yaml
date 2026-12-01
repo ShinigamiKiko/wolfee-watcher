@@ -206,29 +206,13 @@ metadata:
   labels:
     {{- include "kvisior.labels" . | nindent 4 }}
 rules:
-  - apiGroups: [""]
-    resources: ["pods", "nodes", "namespaces", "services", "serviceaccounts",
-                "configmaps", "events", "endpoints", "persistentvolumes",
-                "persistentvolumeclaims", "resourcequotas", "limitranges"]
-    verbs: ["get", "list", "watch"]
-  - apiGroups: ["apps"]
-    resources: ["deployments", "daemonsets", "statefulsets", "replicasets"]
-    verbs: ["get", "list", "watch"]
-  - apiGroups: ["rbac.authorization.k8s.io"]
-    resources: ["clusterroles", "clusterrolebindings", "roles", "rolebindings"]
-    verbs: ["get", "list", "watch"]
-  - apiGroups: ["networking.k8s.io"]
-    resources: ["networkpolicies", "ingresses"]
-    verbs: ["get", "list", "watch"]
-  - apiGroups: ["batch"]
-    resources: ["jobs", "cronjobs"]
-    verbs: ["get", "list", "watch"]
-  - apiGroups: [""]
-    resources: ["secrets"]
-    verbs: ["get", "create", "update", "patch"]
   - apiGroups: ["admissionregistration.k8s.io"]
     resources: ["validatingwebhookconfigurations"]
-    verbs: ["get", "create", "update", "patch", "delete"]
+    resourceNames: ["wolfee-watcher-sentry-audit"]
+    verbs: ["get", "update"]
+  - apiGroups: ["admissionregistration.k8s.io"]
+    resources: ["validatingwebhookconfigurations"]
+    verbs: ["create"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding
@@ -240,6 +224,34 @@ roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: ClusterRole
   name: {{ .Release.Name }}-sentry-audit
+subjects:
+  - kind: ServiceAccount
+    name: sentry-audit
+    namespace: {{ include "kvisior.namespace" . }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ .Release.Name }}-sentry-audit-tls
+  namespace: {{ include "kvisior.namespace" . }}
+rules:
+  - apiGroups: [""]
+    resources: ["secrets"]
+    resourceNames: ["sentry-audit-tls"]
+    verbs: ["get", "update"]
+  - apiGroups: [""]
+    resources: ["secrets"]
+    verbs: ["create"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ .Release.Name }}-sentry-audit-tls
+  namespace: {{ include "kvisior.namespace" . }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ .Release.Name }}-sentry-audit-tls
 subjects:
   - kind: ServiceAccount
     name: sentry-audit
@@ -323,6 +335,7 @@ subjects:
     namespace: {{ include "kvisior.namespace" . }}
 {{- end }}
 
+{{- $honeyNamespaces := .Values.honeyOperator.allowedNamespaces | default (list (include "kvisior.namespace" .)) }}
 {{- if .Values.honeyOperator.enabled }}
 ---
 apiVersion: v1
@@ -332,38 +345,45 @@ metadata:
   namespace: {{ include "kvisior.namespace" . }}
   labels:
     {{- include "kvisior.labels" . | nindent 4 }}
+{{- range $namespace := $honeyNamespaces }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
-kind: ClusterRole
+kind: Role
 metadata:
-  name: {{ .Release.Name }}-honey-operator
+  name: {{ $.Release.Name }}-honey-operator
+  namespace: {{ $namespace }}
   labels:
-    {{- include "kvisior.labels" . | nindent 4 }}
+    {{- include "kvisior.labels" $ | nindent 4 }}
 rules:
   - apiGroups: [""]
-    resources: ["pods", "pods/log"]
+    resources: ["pods"]
     verbs: ["get", "list", "create", "delete"]
+  - apiGroups: [""]
+    resources: ["pods/log"]
+    verbs: ["get"]
   - apiGroups: [""]
     resources: ["services", "configmaps"]
     verbs: ["get", "list", "create", "delete"]
-  - apiGroups: [""]
-    resources: ["namespaces"]
-    verbs: ["get", "list"]
+  - apiGroups: ["networking.k8s.io"]
+    resources: ["networkpolicies"]
+    verbs: ["get", "list", "create", "delete"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
-kind: ClusterRoleBinding
+kind: RoleBinding
 metadata:
-  name: {{ .Release.Name }}-honey-operator
+  name: {{ $.Release.Name }}-honey-operator
+  namespace: {{ $namespace }}
   labels:
-    {{- include "kvisior.labels" . | nindent 4 }}
+    {{- include "kvisior.labels" $ | nindent 4 }}
 roleRef:
   apiGroup: rbac.authorization.k8s.io
-  kind: ClusterRole
-  name: {{ .Release.Name }}-honey-operator
+  kind: Role
+  name: {{ $.Release.Name }}-honey-operator
 subjects:
   - kind: ServiceAccount
     name: honey-operator
-    namespace: {{ include "kvisior.namespace" . }}
+    namespace: {{ include "kvisior.namespace" $ }}
+{{- end }}
 {{- end }}
 
 {{- if .Values.auditRunner.enabled }}

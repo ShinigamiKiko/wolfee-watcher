@@ -1,0 +1,25 @@
+{{- $webhookCIDRs := .Values.sentryAudit.webhookClientCIDRs | default .Values.networkPolicy.nodeCIDRs }}
+{{- if and .Values.sentryAudit.enabled $webhookCIDRs }}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ .Release.Name }}-sentry-webhook
+  namespace: {{ include "kvisior.namespace" . }}
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: sentry-audit
+  policyTypes: [Ingress]
+  ingress:
+    - ports:
+        - protocol: TCP
+          port: 8080
+    - from:
+        {{- range $webhookCIDRs }}
+        - ipBlock:
+            cidr: {{ . | quote }}
+        {{- end }}
+      ports:
+        - protocol: TCP
+          port: 8443
+{{- end }}

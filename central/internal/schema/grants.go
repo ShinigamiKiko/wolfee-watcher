@@ -27,6 +27,10 @@ type TableGrant struct {
 var Grants = map[string][]TableGrant{
 
 	RoleUI: {
+		{"ui_event_journal", "SELECT, INSERT, DELETE"},
+		{"ui_event_stream", "SELECT"},
+		{"runtime_events", "SELECT, INSERT, DELETE"},
+		{"anomaly_events", "SELECT"},
 		{"alerts", "SELECT, INSERT, DELETE"},
 		{"integrations", "SELECT"},
 		{"admin_groups", "SELECT, INSERT, UPDATE, DELETE"},
@@ -54,10 +58,12 @@ var Grants = map[string][]TableGrant{
 
 	RoleTraceeBridge: {
 		{"alerts", "SELECT, INSERT"},
+		{"runtime_events", "SELECT"},
 		{"runtime_policies", "SELECT"},
 	},
 
 	RoleAnomaly: {
+		{"anomaly_delivery_outbox", "SELECT, INSERT, DELETE, UPDATE (id)"}, // SELECT FOR UPDATE locks rows before delivery.
 		{"integrations", "SELECT, INSERT, UPDATE, DELETE"},
 		{"network_baselines", "SELECT, INSERT, UPDATE"},
 		{"anomaly_events", "SELECT, INSERT, UPDATE, DELETE"},

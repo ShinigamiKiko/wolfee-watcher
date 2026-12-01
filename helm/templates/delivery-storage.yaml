@@ -1,0 +1,20 @@
+{{- range $name := list "tracee-bridge" "sensor" "anomaly-detector" "sentry-audit" "scanner-agent" "honey-operator" "audit-runner" "ui" }}
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: delivery-{{ $name }}
+  namespace: {{ include "kvisior.namespace" $ }}
+  labels:
+    {{- include "kvisior.labels" $ | nindent 4 }}
+  annotations:
+    helm.sh/resource-policy: keep
+spec:
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests:
+      storage: {{ $.Values.delivery.storageSize | quote }}
+  {{- if $.Values.delivery.storageClass }}
+  storageClassName: {{ $.Values.delivery.storageClass | quote }}
+  {{- end }}
+{{- end }}

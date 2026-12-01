@@ -25,6 +25,8 @@ spec:
       hostAliases:
         {{- toYaml . | nindent 8 }}
       {{- end }}
+      initContainers:
+        {{- include "kvisior.deliveryInit" . | nindent 8 }}
       containers:
         - name: scanner-agent
           image: "{{ include "kvisior.image" .Values.scannerAgent.image }}"
@@ -33,7 +35,12 @@ spec:
             - containerPort: 9090
               name: https
               protocol: TCP
+          volumeMounts:
+            - name: delivery
+              mountPath: /var/lib/wolfee-delivery
           env:
+            - name: DELIVERY_SPOOL_DIR
+              value: /var/lib/wolfee-delivery
             - name: SCANNER_ADDR
               value: ":9090"
             - name: GRYPE_DB_CACHE_DIR
@@ -96,6 +103,10 @@ spec:
             readOnlyRootFilesystem: false
             capabilities:
               drop: ["ALL"]
+      volumes:
+        - name: delivery
+          persistentVolumeClaim:
+            claimName: delivery-scanner-agent
 ---
 apiVersion: v1
 kind: Service

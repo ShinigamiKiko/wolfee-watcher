@@ -19,6 +19,7 @@ const (
 )
 
 type IncomingAlert struct {
+	DeliveryID  string
 	Source      string
 	DetType     string
 	RuleID      string
@@ -45,10 +46,11 @@ func (s *Store) InsertAlerts(ctx context.Context, alerts []IncomingAlert) error 
 		}
 		if _, err := tx.Exec(ctx, `
 			INSERT INTO alerts
-			  (source, det_type, rule_id, rule_name, severity, namespace, target, syscall, detail, fingerprint, data)
-			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
+			  (source, det_type, rule_id, rule_name, severity, namespace, target, syscall, detail, fingerprint, data, delivery_id)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, NULLIF($12,''))
+			ON CONFLICT (delivery_id) DO NOTHING`,
 			a.Source, a.DetType, a.RuleID, a.RuleName, a.Severity,
-			a.Namespace, a.Target, a.Syscall, a.Detail, a.Fingerprint, data); err != nil {
+			a.Namespace, a.Target, a.Syscall, a.Detail, a.Fingerprint, data, a.DeliveryID); err != nil {
 			return err
 		}
 	}
@@ -81,6 +83,7 @@ func (s *Store) GetEnabledIntegration(ctx context.Context, kind string) (json.Ra
 
 func (s *Store) InsertAuditEvent(ctx context.Context, raw json.RawMessage) error {
 	var meta struct {
+		ID        string    `json:"id"`
 		Timestamp time.Time `json:"timestamp"`
 		User      string    `json:"user"`
 		Kind      string    `json:"kind"`
@@ -94,11 +97,22 @@ func (s *Store) InsertAuditEvent(ctx context.Context, raw json.RawMessage) error
 	if ts.IsZero() {
 		ts = time.Now()
 	}
-	_, err := s.pool.Exec(ctx,
-		`INSERT INTO audit_events (ts, "user", kind, ns, resource, data)
-		 VALUES ($1,$2,$3,$4,$5,$6)`,
-		ts, meta.User, meta.Kind, meta.Namespace, meta.Resource, raw)
-	return err
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(874120902)`); err != nil {
+		return err
+	}
+	_, err = tx.Exec(ctx,
+		`INSERT INTO audit_events (ts, "user", kind, ns, resource, data, event_id)
+		 VALUES ($1,$2,$3,$4,$5,$6,NULLIF($7,'')) ON CONFLICT (event_id) DO NOTHING`,
+		ts, meta.User, meta.Kind, meta.Namespace, meta.Resource, raw, meta.ID)
+	if err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
 }
 
 func (s *Store) QueryAuditEventsSince(ctx context.Context, since string, limit int) ([]json.RawMessage, string, error) {
@@ -130,13 +144,21 @@ func (s *Store) QueryAuditEventsSince(ctx context.Context, since string, limit i
 	return events, lastID, rows.Err()
 }
 
+func (s *Store) RecentAuditEvents(ctx context.Context, limit int) ([]json.RawMessage, error) {
+	if limit < 1 || limit > 500 {
+		return nil, fmt.Errorf("invalid limit")
+	}
+	return s.listJSONBlobs(ctx, `SELECT data FROM audit_events ORDER BY id DESC LIMIT $1`, limit)
+}
+
 type ForensicEntry struct {
-	Path      string `json:"path"`
-	Op        string `json:"op"`
-	Size      int64  `json:"size"`
-	Mtime     string `json:"mtime"`
-	SHA256    string `json:"sha256,omitempty"`
-	SnappedAt string `json:"snapped_at"`
+	Path      string          `json:"path"`
+	Op        string          `json:"op"`
+	Size      int64           `json:"size"`
+	Mtime     string          `json:"mtime"`
+	SHA256    string          `json:"sha256,omitempty"`
+	SnappedAt string          `json:"snapped_at"`
+	Metadata  json.RawMessage `json:"metadata,omitempty"`
 }
 
 func (s *Store) InsertForensicEvents(ctx context.Context, ns, pod string, entries []ForensicEntry) error {
@@ -149,21 +171,26 @@ func (s *Store) InsertForensicEvents(ctx context.Context, ns, pod string, entrie
 	mtimes := make([]string, len(entries))
 	shas := make([]string, len(entries))
 	snaps := make([]string, len(entries))
+	metadata := make([]string, len(entries))
 	for i, e := range entries {
 		paths[i], ops[i], sizes[i] = e.Path, e.Op, e.Size
 		mtimes[i], shas[i], snaps[i] = e.Mtime, e.SHA256, e.SnappedAt
+		metadata[i] = string(e.Metadata)
+		if metadata[i] == "" {
+			metadata[i] = "null"
+		}
 	}
 	_, err := s.pool.Exec(ctx,
-		`INSERT INTO forensic_events (ns, pod, path, op, size, mtime, sha256, snapped_at)
-		 SELECT $1, $2, * FROM unnest($3::text[], $4::text[], $5::bigint[], $6::text[], $7::text[], $8::text[])
+		`INSERT INTO forensic_events (ns, pod, path, op, size, mtime, sha256, snapped_at, metadata)
+		 SELECT $1, $2, u.path, u.op, u.size, u.mtime, u.sha, u.snap, u.metadata::jsonb FROM unnest($3::text[], $4::text[], $5::bigint[], $6::text[], $7::text[], $8::text[], $9::text[]) AS u(path,op,size,mtime,sha,snap,metadata)
 		 ON CONFLICT (ns, pod, path, op, snapped_at) DO NOTHING`,
-		ns, pod, paths, ops, sizes, mtimes, shas, snaps)
+		ns, pod, paths, ops, sizes, mtimes, shas, snaps, metadata)
 	return err
 }
 
 func (s *Store) QueryForensicEvents(ctx context.Context, ns, pod string) ([]ForensicEntry, error) {
 	rows, err := s.pool.Query(ctx,
-		`SELECT path, op, size, mtime, sha256, snapped_at
+		`SELECT path, op, size, mtime, sha256, snapped_at, metadata
 		 FROM forensic_events
 		 WHERE ns=$1 AND pod=$2 AND ts > NOW() - INTERVAL '24 hours'
 		 ORDER BY ts`,
@@ -176,7 +203,7 @@ func (s *Store) QueryForensicEvents(ctx context.Context, ns, pod string) ([]Fore
 	for rows.Next() {
 		var e ForensicEntry
 		var sha *string
-		if err := rows.Scan(&e.Path, &e.Op, &e.Size, &e.Mtime, &sha, &e.SnappedAt); err != nil {
+		if err := rows.Scan(&e.Path, &e.Op, &e.Size, &e.Mtime, &sha, &e.SnappedAt, &e.Metadata); err != nil {
 			continue
 		}
 		if sha != nil {
@@ -230,11 +257,46 @@ func (s *Store) QueryContainerLogs(ctx context.Context, ns, pod, container strin
 }
 
 type ContainerLogEntry struct {
-	Ts  time.Time `json:"ts"`
-	Log string    `json:"log"`
+	Ts             time.Time `json:"ts"`
+	Log            string    `json:"log"`
+	DeliveryID     string    `json:"delivery_id"`
+	Stream         string    `json:"stream,omitempty"`
+	Flag           string    `json:"flag,omitempty"`
+	RawBase64      string    `json:"raw_base64,omitempty"`
+	ParseError     string    `json:"parse_error,omitempty"`
+	FragmentID     string    `json:"fragment_id,omitempty"`
+	FragmentOffset int64     `json:"fragment_offset,omitempty"`
+	FragmentFinal  bool      `json:"fragment_final,omitempty"`
 }
 
 func (s *Store) InsertContainerLogEntries(ctx context.Context, node, ns, pod, container string, entries []ContainerLogEntry) error {
+	hasIDs := false
+	for _, e := range entries {
+		if e.DeliveryID != "" {
+			hasIDs = true
+			break
+		}
+	}
+	if hasIDs {
+		timestamps := make([]time.Time, 0, len(entries))
+		logs, ids := make([]string, 0, len(entries)), make([]string, 0, len(entries))
+		metadata := make([]string, 0, len(entries))
+		for _, e := range entries {
+			if e.DeliveryID == "" {
+				return fmt.Errorf("mixed log delivery protocols")
+			}
+			timestamps, logs, ids = append(timestamps, e.Ts), append(logs, e.Log), append(ids, e.DeliveryID)
+			meta, err := json.Marshal(map[string]interface{}{"stream": e.Stream, "flag": e.Flag, "raw_base64": e.RawBase64, "parse_error": e.ParseError, "fragment_id": e.FragmentID, "fragment_offset": e.FragmentOffset, "fragment_final": e.FragmentFinal})
+			if err != nil {
+				return err
+			}
+			metadata = append(metadata, string(meta))
+		}
+		_, err := s.pool.Exec(ctx, `INSERT INTO container_logs (ts, ns, pod, container, log, delivery_id, metadata)
+		 SELECT u.ts, $1, $2, $3, u.log, u.delivery_id, u.metadata::jsonb FROM unnest($4::timestamptz[], $5::text[], $6::text[], $7::text[]) AS u(ts, log, delivery_id, metadata)
+		 ON CONFLICT (delivery_id) DO NOTHING`, ns, pod, container, timestamps, logs, ids, metadata)
+		return err
+	}
 	var maxTs time.Time
 	rows := make([][]interface{}, 0, len(entries))
 	for _, e := range entries {
@@ -323,12 +385,14 @@ func (s *Store) sweepIngested(ctx context.Context) {
 		table string
 		ttl   time.Duration
 	}{
+		{"runtime_events", AuditEventTTL},
+		{"ui_event_journal", AuditEventTTL},
 		{"audit_events", AuditEventTTL},
 		{"forensic_events", ForensicEventTTL},
 		{"container_logs", ContainerLogTTL},
 	} {
 		tag, err := s.pool.Exec(ctx,
-			fmt.Sprintf(`DELETE FROM %s WHERE ts < NOW() - $1::interval`, t.table),
+			fmt.Sprintf(`DELETE FROM %s WHERE %s < NOW() - $1::interval`, t.table, retentionColumn(t.table)),
 			fmt.Sprintf("%d seconds", int64(t.ttl.Seconds())))
 		if err != nil {
 			log.Printf("[store] %s retention sweep: %v", t.table, err)
@@ -345,4 +409,14 @@ func (s *Store) sweepIngested(ctx context.Context) {
 	} else if n := tag.RowsAffected(); n > 0 {
 		log.Printf("[store] log_cursors retention sweep: %d stale cursor(s) dropped", n)
 	}
+}
+
+func retentionColumn(table string) string {
+	if table == "ui_event_journal" {
+		return "created_at"
+	}
+	if table == "runtime_events" {
+		return "ingested_at"
+	}
+	return "ts"
 }

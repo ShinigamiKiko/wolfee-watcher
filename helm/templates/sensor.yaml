@@ -22,6 +22,8 @@ spec:
         runAsNonRoot: true
         runAsUser: 65534
         fsGroup: 65534
+      initContainers:
+        {{- include "kvisior.deliveryInit" . | nindent 8 }}
       containers:
         - name: sensor
           image: "{{ include "kvisior.image" .Values.sensor.image }}"
@@ -33,7 +35,12 @@ spec:
             - containerPort: 8081
               name: health
               protocol: TCP
+          volumeMounts:
+            - name: delivery
+              mountPath: /var/lib/wolfee-delivery
           env:
+            - name: DELIVERY_SPOOL_DIR
+              value: /var/lib/wolfee-delivery
             - name: CERT_SERVER_ADDR
               value: {{ .Values.global.certServerAddr | quote }}
             - name: MTLS_REQUIRED
@@ -77,6 +84,10 @@ spec:
             readOnlyRootFilesystem: true
             capabilities:
               drop: ["ALL"]
+      volumes:
+        - name: delivery
+          persistentVolumeClaim:
+            claimName: delivery-sensor
 ---
 apiVersion: v1
 kind: Service

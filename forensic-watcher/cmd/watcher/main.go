@@ -64,6 +64,10 @@ func main() {
 	}
 
 	watcher := fswatch.New(nodeName, *containerdRoot, central, client)
+	if err := watcher.Restore(); err != nil {
+		slog.Error("watch_restore_failed", "error", err)
+		os.Exit(1)
+	}
 
 	if *podLogsRoot != "" {
 		if lc := logcollect.New(*podLogsRoot, nodeName,

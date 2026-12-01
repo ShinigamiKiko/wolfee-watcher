@@ -4,25 +4,28 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
 type AlertLog struct {
-	DetType   string `json:"detType"`
-	Source    string `json:"source"`
-	RuleID    string `json:"ruleId,omitempty"`
-	RuleName  string `json:"ruleName"`
-	Severity  string `json:"severity,omitempty"`
-	Namespace string `json:"namespace,omitempty"`
-	Target    string `json:"target,omitempty"`
-	Syscall   string `json:"syscall,omitempty"`
-	Detail    string `json:"detail,omitempty"`
+	DeliveryID string `json:"deliveryId,omitempty"`
+	DetType    string `json:"detType"`
+	Source     string `json:"source"`
+	RuleID     string `json:"ruleId,omitempty"`
+	RuleName   string `json:"ruleName"`
+	Severity   string `json:"severity,omitempty"`
+	Namespace  string `json:"namespace,omitempty"`
+	Target     string `json:"target,omitempty"`
+	Syscall    string `json:"syscall,omitempty"`
+	Detail     string `json:"detail,omitempty"`
 
 	Persist     bool            `json:"persist,omitempty"`
 	Fingerprint string          `json:"fingerprint,omitempty"`
@@ -39,12 +42,30 @@ const (
 )
 
 type Forwarder struct {
-	url    string
-	secret string
-	hc     *http.Client
-	timeout time.Duration
+	deliveryLog DeliveryLogger
+	url         string
+	secret      string
+	hc          *http.Client
+	timeout     time.Duration
 
 	q *PushQueue[AlertLog]
+}
+
+// The callback can run while a queue is recovering during construction. Keep
+// its logger independent of the owner's queue pointer until initialization ends.
+type DeliveryLogger struct {
+	mu   sync.Mutex
+	last time.Time
+}
+
+func (l *DeliveryLogger) LogErrOnce(format string, args ...interface{}) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if time.Since(l.last) < time.Minute {
+		return
+	}
+	l.last = time.Now()
+	slog.Warn("delivery_retry", "message", fmt.Sprintf(format, args...))
 }
 
 func NewForwarder() *Forwarder {
@@ -84,11 +105,23 @@ func NewForwarder() *Forwarder {
 	return f
 }
 
-func (f *Forwarder) Send(a AlertLog) {
+func (f *Forwarder) Send(a AlertLog) error {
 	if f == nil || f.url == "" {
-		return
+		return fmt.Errorf("alert forwarding is not configured")
 	}
-	f.q.Push(a)
+	if a.DeliveryID == "" {
+		a.DeliveryID = NewDeliveryID()
+	}
+	if err := f.q.Push(a); err != nil {
+		slog.Error("alert_not_accepted", "error", err)
+		return err
+	}
+	return nil
+}
+
+// Deliver is used by transactional outboxes, whose rows remain until HTTP ACK.
+func (f *Forwarder) Deliver(ctx context.Context, batch []AlertLog) bool {
+	return f != nil && f.url != "" && f.deliverBatch(ctx, batch)
 }
 
 func (f *Forwarder) OnDeliveryFailed(fn func(batch []AlertLog)) {
@@ -115,15 +148,15 @@ func (f *Forwarder) Close() {
 func (f *Forwarder) deliverBatch(ctx context.Context, batch []AlertLog) bool {
 	body, err := json.Marshal(map[string]interface{}{"alerts": batch})
 	if err != nil {
-		f.q.LogErrOnce("marshal failed, dropping %d alert(s): %v", len(batch), err)
-		return true
+		f.deliveryLog.LogErrOnce("marshal failed, dropping %d alert(s): %v", len(batch), err)
+		return false
 	}
 	reqCtx, cancel := context.WithTimeout(ctx, f.timeout)
 	defer cancel()
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, f.url, bytes.NewReader(body))
 	if err != nil {
-		f.q.LogErrOnce("build request failed, dropping %d alert(s): %v", len(batch), err)
-		return true
+		f.deliveryLog.LogErrOnce("build request failed, dropping %d alert(s): %v", len(batch), err)
+		return false
 	}
 	req.Header.Set("Content-Type", "application/json")
 	if f.secret != "" {
@@ -131,15 +164,15 @@ func (f *Forwarder) deliverBatch(ctx context.Context, batch []AlertLog) bool {
 	}
 	resp, err := f.hc.Do(req)
 	if err != nil {
-		f.q.LogErrOnce("post: %v", err)
+		f.deliveryLog.LogErrOnce("post: %v", err)
 		return false
 	}
 
 	io.Copy(io.Discard, resp.Body)
 	resp.Body.Close()
-	if resp.StatusCode >= 400 {
-		f.q.LogErrOnce("kvisior responded %d", resp.StatusCode)
-		return resp.StatusCode < 500 && resp.StatusCode != http.StatusTooManyRequests
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		f.deliveryLog.LogErrOnce("kvisior responded %d", resp.StatusCode)
+		return false
 	}
 	return true
 }

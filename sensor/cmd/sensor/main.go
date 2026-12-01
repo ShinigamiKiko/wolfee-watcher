@@ -62,14 +62,14 @@ func main() {
 	centralClient := central.New()
 	if centralClient != nil {
 		ls = logstore.New(centralClient, client)
-		slog.Info("log_history_enabled",
+		slog.Info("snapshot_cache_enabled",
 			"component", "sensor/main",
 			"mode", "kvisior")
 	} else {
-		slog.Warn("log_history_disabled",
+		slog.Warn("snapshot_cache_disabled",
 			"component", "sensor/main",
 			"reason", "KVISIOR_URL unset",
-			"mode", "kubelet_proxy")
+			"mode", "local")
 	}
 
 	var httpClient *http.Client

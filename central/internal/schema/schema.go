@@ -1,8 +1,38 @@
 package schema
 
-const Version = "0008-honeypot-events"
+import _ "embed"
+
+//go:embed runtime_groups.sql
+var runtimeGroups string
+
+//go:embed journal_references.sql
+var journalReferences string
+
+//go:embed journal_references_enable.sql
+var journalReferencesEnable string
+
+//go:embed forensic_history_index.sql
+var forensicHistoryIndex string
+
+const Version = "0017-forensic-history-index"
 
 var DDL = []string{
+	`CREATE TABLE IF NOT EXISTS ui_event_journal (
+ id BIGSERIAL PRIMARY KEY, event_key TEXT NOT NULL UNIQUE,
+ kind TEXT NOT NULL, data JSONB NOT NULL, created_at TIMESTAMPTZ NOT NULL DEFAULT NOW())`,
+	`CREATE INDEX IF NOT EXISTS idx_ui_event_journal_created ON ui_event_journal(created_at)`,
+	`CREATE TABLE IF NOT EXISTS runtime_events (
+ id BIGSERIAL PRIMARY KEY, event_id TEXT NOT NULL UNIQUE,
+ ts TIMESTAMPTZ NOT NULL, data JSONB NOT NULL,
+ ingested_at TIMESTAMPTZ NOT NULL DEFAULT NOW())`,
+	`CREATE INDEX IF NOT EXISTS idx_runtime_events_ingested ON runtime_events(ingested_at)`,
+	`CREATE INDEX IF NOT EXISTS idx_runtime_events_forensic_lookup ON runtime_events ((data->>'namespace'), (data->>'pod'), ts DESC, event_id DESC)`,
+	`CREATE INDEX IF NOT EXISTS idx_runtime_events_ts ON runtime_events (ts DESC)`,
+	runtimeGroups,
+	`CREATE INDEX IF NOT EXISTS idx_runtime_events_forensic_summary ON runtime_events (ts DESC) WHERE data->>'syscall' IN ('execve','execveat')`,
+	`CREATE TABLE IF NOT EXISTS anomaly_delivery_outbox (
+ id BIGSERIAL PRIMARY KEY, event_id TEXT NOT NULL UNIQUE, data JSONB NOT NULL,
+ created_at TIMESTAMPTZ NOT NULL DEFAULT NOW())`,
 
 	`CREATE TABLE IF NOT EXISTS schema_migrations (
 	version    TEXT PRIMARY KEY,
@@ -26,6 +56,8 @@ var DDL = []string{
 	delivered_at TIMESTAMPTZ
 )`,
 	`CREATE INDEX IF NOT EXISTS idx_alerts_ts          ON alerts(ts DESC)`,
+	`ALTER TABLE alerts ADD COLUMN IF NOT EXISTS delivery_id TEXT`,
+	`CREATE UNIQUE INDEX IF NOT EXISTS idx_alerts_delivery_id ON alerts(delivery_id)`,
 	`CREATE INDEX IF NOT EXISTS idx_alerts_undelivered ON alerts(id) WHERE delivered_at IS NULL`,
 	`CREATE INDEX IF NOT EXISTS idx_alerts_fingerprint ON alerts(fingerprint, ts DESC) WHERE fingerprint IS NOT NULL`,
 	`CREATE TABLE IF NOT EXISTS integrations (
@@ -79,6 +111,7 @@ var DDL = []string{
 	data        JSONB        NOT NULL
 )`,
 	`ALTER TABLE kvisior_violations ADD COLUMN IF NOT EXISTS fingerprint TEXT NOT NULL DEFAULT ''`,
+	`ALTER TABLE kvisior_violations ADD COLUMN IF NOT EXISTS node TEXT NOT NULL DEFAULT ''`,
 
 	`ALTER TABLE kvisior_violations ADD COLUMN IF NOT EXISTS state            TEXT        NOT NULL DEFAULT 'ACTIVE'`,
 	`ALTER TABLE kvisior_violations ADD COLUMN IF NOT EXISTS state_expires_at TIMESTAMPTZ`,
@@ -199,6 +232,7 @@ var DDL = []string{
 	created_at  TIMESTAMPTZ NOT NULL DEFAULT NOW(),
 	PRIMARY KEY (type, key)
 )`,
+	forensicHistoryIndex,
 
 	`CREATE TABLE IF NOT EXISTS audit_events (
 	id       BIGSERIAL PRIMARY KEY,
@@ -210,6 +244,8 @@ var DDL = []string{
 	data     JSONB NOT NULL
 )`,
 	`CREATE INDEX IF NOT EXISTS idx_audit_events_ts ON audit_events(ts)`,
+	`ALTER TABLE audit_events ADD COLUMN IF NOT EXISTS event_id TEXT`,
+	`CREATE UNIQUE INDEX IF NOT EXISTS idx_audit_event_id ON audit_events(event_id)`,
 
 	`CREATE TABLE IF NOT EXISTS container_logs (
 	id        BIGSERIAL PRIMARY KEY,
@@ -223,6 +259,9 @@ var DDL = []string{
 	ON container_logs(ns, pod, container, ts)`,
 
 	`CREATE INDEX IF NOT EXISTS idx_container_logs_ts ON container_logs(ts)`,
+	`ALTER TABLE container_logs ADD COLUMN IF NOT EXISTS delivery_id TEXT`,
+	`ALTER TABLE container_logs ADD COLUMN IF NOT EXISTS metadata JSONB`,
+	`CREATE UNIQUE INDEX IF NOT EXISTS idx_container_logs_delivery_id ON container_logs(delivery_id)`,
 	`CREATE TABLE IF NOT EXISTS log_cursors (
 	key        TEXT PRIMARY KEY,
 	cursor_ts  TIMESTAMPTZ NOT NULL,
@@ -258,6 +297,7 @@ var DDL = []string{
 	snapped_at TEXT
 )`,
 	`CREATE INDEX IF NOT EXISTS idx_forensic_events_ns_pod_ts ON forensic_events(ns, pod, ts)`,
+	`ALTER TABLE forensic_events ADD COLUMN IF NOT EXISTS metadata JSONB`,
 
 	`CREATE INDEX IF NOT EXISTS idx_forensic_events_ts ON forensic_events(ts)`,
 
@@ -288,4 +328,6 @@ var DDL = []string{
 	ON honeypot_events(namespace, honeypot, ts)`,
 	`CREATE INDEX IF NOT EXISTS idx_honeypot_events_created_at
 	ON honeypot_events(created_at)`,
+	journalReferences,
+	journalReferencesEnable,
 }

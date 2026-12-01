@@ -22,6 +22,7 @@ spec:
         runAsNonRoot: true
         runAsUser: 65534
       initContainers:
+        {{- include "kvisior.deliveryInit" . | nindent 8 }}
         {{- include "kvisior.waitForDeps" . | nindent 8 }}
         {{- include "kvisior.waitForSchema" (dict "ctx" . "creds" .Values.postgres.serviceCredentials.ui) | nindent 8 }}
       containers:
@@ -32,7 +33,12 @@ spec:
             - containerPort: 8080
               name: http
               protocol: TCP
+          volumeMounts:
+            - name: delivery
+              mountPath: /var/lib/wolfee-delivery
           env:
+            - name: DELIVERY_SPOOL_DIR
+              value: /var/lib/wolfee-delivery
             - name: KVISIOR_ADDR
               value: ":8080"
             - name: POSTGRES_DSN
@@ -45,6 +51,8 @@ spec:
               value: {{ .Values.global.internalPushSecret | quote }}
             - name: KVISIOR_SECURE_COOKIE
               value: {{ .Values.ui.secureCookie | default "false" | quote }}
+            - name: ALERT_RETENTION
+              value: {{ .Values.ui.alertRetention | default "24h" | quote }}
             - name: KAFKA_BROKERS
               value: {{ .Values.kafka.brokers | quote }}
             - name: KAFKA_TOPIC
@@ -72,6 +80,10 @@ spec:
             readOnlyRootFilesystem: true
             capabilities:
               drop: ["ALL"]
+      volumes:
+        - name: delivery
+          persistentVolumeClaim:
+            claimName: delivery-ui
 ---
 apiVersion: v1
 kind: Service

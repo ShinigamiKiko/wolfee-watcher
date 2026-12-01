@@ -48,6 +48,7 @@ func main() {
 	slog.Info("dependency_ready", "component", "honey-operator/main", "dependency", "kubernetes")
 
 	manager := k8s.New(client)
+	go manager.RunReconciler(ctx, 30*time.Second)
 
 	w := watcher.New(manager, os.Getenv("KVISIOR_PUSH_URL"), os.Getenv("INTERNAL_PUSH_SECRET"))
 	go w.Run(ctx, 5*time.Second)

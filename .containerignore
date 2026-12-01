@@ -1,0 +1,13 @@
+.git
+.agents
+habr
+**/node_modules
+**/dist
+backups
+*.log
+*.tar.gz
+deploy/*.tar.gz
+deploy/certs
+release-values.json
+credentials.json
+manifest.yaml

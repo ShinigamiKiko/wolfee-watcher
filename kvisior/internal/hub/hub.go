@@ -18,14 +18,26 @@ type Event struct {
 }
 
 type Publisher interface {
-	Publish(Event)
+	Publish(Event) error
+}
+
+type Journal interface {
+	AppendEvent(context.Context, Event) error
+	EventsAfter(context.Context, int64, int) ([]JournalEvent, error)
+}
+
+type JournalEvent struct {
+	ID    int64
+	Event Event
 }
 
 type Hub struct {
-	mu      sync.Mutex
-	clients map[chan<- Event]struct{}
-	buf     []Event
-	bufMax  int
+	mu           sync.Mutex
+	clients      map[chan<- Event]struct{}
+	buf          []Event
+	bufMax       int
+	journal      Journal
+	journalSlots chan struct{}
 }
 
 const maxClients = 512
@@ -37,7 +49,23 @@ func New(bufMax int) *Hub {
 	}
 }
 
-func (h *Hub) Publish(e Event) {
+func (h *Hub) SetJournal(j Journal) {
+	h.mu.Lock()
+	h.journal = j
+	h.journalSlots = make(chan struct{}, maxClients)
+	h.mu.Unlock()
+}
+func (h *Hub) JournalEnabled() bool { h.mu.Lock(); defer h.mu.Unlock(); return h.journal != nil }
+
+func (h *Hub) Publish(e Event) error {
+	h.mu.Lock()
+	journal := h.journal
+	h.mu.Unlock()
+	if journal != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		return journal.AppendEvent(ctx, e)
+	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if len(h.buf) >= h.bufMax {
@@ -50,6 +78,7 @@ func (h *Hub) Publish(e Event) {
 		default:
 		}
 	}
+	return nil
 }
 
 func (h *Hub) Subscribe(ctx context.Context) <-chan Event {
@@ -119,6 +148,20 @@ func summarizeBuffer(buf []Event) string {
 }
 
 func (h *Hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	h.mu.Lock()
+	journal, slots := h.journal, h.journalSlots
+	h.mu.Unlock()
+	if journal != nil {
+		select {
+		case slots <- struct{}{}:
+			defer func() { <-slots }()
+		default:
+			http.Error(w, "stream capacity reached", http.StatusServiceUnavailable)
+			return
+		}
+		serveJournal(w, r, journal)
+		return
+	}
 	fl, ok := w.(http.Flusher)
 	if !ok {
 		http.Error(w, "streaming unsupported", http.StatusInternalServerError)

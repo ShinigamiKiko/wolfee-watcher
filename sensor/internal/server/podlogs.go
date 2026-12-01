@@ -3,7 +3,6 @@ package server
 import (
 	"encoding/json"
 	"io"
-	"log"
 	"net/http"
 	"strconv"
 	"strings"
@@ -26,10 +25,6 @@ func (s *Server) handlePodLogs(w http.ResponseWriter, r *http.Request) {
 	container := q.Get("container")
 	previous := q.Get("previous") == "true"
 	sinceSeconds := parseSinceSeconds(q.Get("sinceSeconds"))
-
-	if s.tryServeLogsFromStore(w, r, ns, name, container, previous, sinceSeconds) {
-		return
-	}
 	s.serveLogsFromKubelet(w, r, ns, name, container, previous, sinceSeconds)
 }
 
@@ -43,43 +38,11 @@ func parseSinceSeconds(secStr string) int64 {
 	return 0
 }
 
-func (s *Server) tryServeLogsFromStore(w http.ResponseWriter, r *http.Request, ns, name, container string, previous bool, sinceSeconds int64) bool {
-	if s.ls == nil || previous || sinceSeconds <= 0 {
-		return false
-	}
-	lines, err := s.ls.Get(r.Context(), ns, name, container, sinceSeconds)
-	if err != nil {
-		log.Printf("[sensor] logstore.Get %s/%s/%s: %v — falling back to kubelet", ns, name, container, err)
-		return false
-	}
-	if len(lines) == 0 {
-		return false
-	}
-	rawLines := make([]string, 0, len(lines))
-	for _, l := range lines {
-		if l.Log == "" {
-			continue
-		}
-		if l.Timestamp != "" {
-			rawLines = append(rawLines, l.Timestamp+" "+l.Log)
-		} else {
-			rawLines = append(rawLines, l.Log)
-		}
-	}
-	json.NewEncoder(w).Encode(map[string]any{
-		"namespace": ns,
-		"pod":       name,
-		"container": container,
-		"source":    "postgres",
-		"lines":     lines,
-		"logs":      strings.Join(rawLines, "\n"),
-		"fetchedAt": time.Now().UTC().Format(time.RFC3339Nano),
-	})
-	return true
-}
+const maxPodLogBytes = int64(8 << 20)
 
 func (s *Server) serveLogsFromKubelet(w http.ResponseWriter, r *http.Request, ns, name, container string, previous bool, sinceSeconds int64) {
-	opts := &corev1.PodLogOptions{Previous: previous}
+	limitBytes := maxPodLogBytes
+	opts := &corev1.PodLogOptions{Previous: previous, Timestamps: true, LimitBytes: &limitBytes}
 	if container != "" {
 		opts.Container = container
 	}
@@ -91,10 +54,15 @@ func (s *Server) serveLogsFromKubelet(w http.ResponseWriter, r *http.Request, ns
 		return
 	}
 	defer stream.Close()
-	raw, err := io.ReadAll(stream)
+	raw, err := io.ReadAll(io.LimitReader(stream, maxPodLogBytes+1))
 	if err != nil {
 		w.WriteHeader(http.StatusInternalServerError)
 		json.NewEncoder(w).Encode(map[string]any{"error": err.Error()})
+		return
+	}
+	if int64(len(raw)) > maxPodLogBytes {
+		w.WriteHeader(http.StatusRequestEntityTooLarge)
+		json.NewEncoder(w).Encode(map[string]any{"error": "live log response exceeds 8 MiB; request a smaller time range or tail"})
 		return
 	}
 	json.NewEncoder(w).Encode(map[string]any{
@@ -117,24 +85,21 @@ func applyLogTimeFilters(r *http.Request, opts *corev1.PodLogOptions, sinceSecon
 		if err == nil {
 			mt := metav1.NewTime(t)
 			opts.SinceTime = &mt
-			return
 		}
-	}
-	if sinceSeconds > 0 {
+	} else if sinceSeconds > 0 {
 		opts.SinceSeconds = &sinceSeconds
-		return
 	}
-	applyTailFilter(q.Get("tail"), opts, false)
+	applyTailFilter(q.Get("tail"), opts)
 }
 
-func applyTailFilter(tailStr string, opts *corev1.PodLogOptions, previous bool) {
+func applyTailFilter(tailStr string, opts *corev1.PodLogOptions) {
 	if tailStr != "" && tailStr != "all" {
 		if v, err := strconv.ParseInt(tailStr, 10, 64); err == nil && v > 0 && v <= 10000 {
 			opts.TailLines = &v
 		}
 		return
 	}
-	if tailStr == "" && !previous {
+	if tailStr == "" {
 		tail := int64(500)
 		opts.TailLines = &tail
 	}

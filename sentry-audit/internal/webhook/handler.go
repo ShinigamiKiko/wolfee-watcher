@@ -35,7 +35,7 @@ type Evaluator interface {
 }
 
 type eventForwarder interface {
-	Forward(events []json.RawMessage)
+	Forward(events []json.RawMessage) error
 }
 
 type Handler struct {
@@ -87,19 +87,38 @@ func (h *Handler) handleAdmission(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "empty request", http.StatusBadRequest)
 		return
 	}
+	if req.DryRun != nil && *req.DryRun {
+		writeAdmissionResponse(w, req)
+		return
+	}
 
 	ev := fromAdmissionRequest(req)
+	var rawReview struct {
+		Request *struct {
+			SourceIPs []string `json:"sourceIPs"`
+		} `json:"request"`
+	}
+	if err := json.Unmarshal(body, &rawReview); err == nil && rawReview.Request != nil {
+		ev.SourceIPs = rawReview.Request.SourceIPs
+	}
 	h.store.Push(ev)
 	if h.evaluator != nil {
 		h.evaluator.Evaluate(ev)
 	}
 	if h.forwarder != nil {
 		if raw, err := json.Marshal(ev); err == nil {
-			h.forwarder.Forward([]json.RawMessage{raw})
+			if err := h.forwarder.Forward([]json.RawMessage{raw}); err != nil {
+				log.Printf("[sentry-audit] durable acceptance failed: %v", err)
+				http.Error(w, "event storage unavailable", http.StatusServiceUnavailable)
+				return
+			}
 		}
 	}
 	log.Printf("[sentry-audit] %s %s/%s by %s", ev.Kind, ev.Namespace, ev.Name, ev.User)
+	writeAdmissionResponse(w, req)
+}
 
+func writeAdmissionResponse(w http.ResponseWriter, req *admissionv1.AdmissionRequest) {
 	resp := &admissionv1.AdmissionReview{
 		TypeMeta: metav1.TypeMeta{APIVersion: "admission.k8s.io/v1", Kind: "AdmissionReview"},
 		Response: &admissionv1.AdmissionResponse{UID: req.UID, Allowed: true},

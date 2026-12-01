@@ -1,0 +1,111 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"strconv"
+	"time"
+
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/wolfee-watcher/kvisior/internal/clusterctx"
+)
+
+// The hub uses its existing federation middleware. The edge serves live data
+// from the same committed journal as the standalone UI, including on reconnect.
+func edgeJournal(pool *pgxpool.Pool) http.Handler {
+	slots := make(chan struct{}, 128)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			http.Error(w, "GET required", 405)
+			return
+		}
+		select {
+		case slots <- struct{}{}:
+			defer func() { <-slots }()
+		default:
+			http.Error(w, "stream capacity reached", 503)
+			return
+		}
+		cursor := r.Header.Get("Last-Event-ID")
+		if cursor == "" {
+			cursor = r.URL.Query().Get("since")
+		}
+		var after int64
+		var err error
+		if cursor != "" {
+			after, err = strconv.ParseInt(cursor, 10, 64)
+			if err != nil || after < 0 {
+				http.Error(w, "invalid cursor", 400)
+				return
+			}
+		} else {
+			err = pool.QueryRow(r.Context(), "select greatest(coalesce(max(id),0)-100,0) from ui_event_journal").Scan(&after)
+			if err != nil {
+				http.Error(w, "journal unavailable", 503)
+				return
+			}
+		}
+		fl, ok := w.(http.Flusher)
+		if !ok {
+			http.Error(w, "streaming unsupported", 500)
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.Header().Set("Cache-Control", "no-cache")
+		w.Header().Set("X-Accel-Buffering", "no")
+		w.WriteHeader(200)
+		fl.Flush()
+		for {
+			n, last, err := writeJournalPage(r.Context(), w, pool, after)
+			if err != nil {
+				return
+			}
+			after = last
+			if n == 0 {
+				if _, err = fmt.Fprint(w, ": heartbeat\n\n"); err != nil {
+					return
+				}
+			}
+			fl.Flush()
+			if n == 200 {
+				continue
+			}
+			select {
+			case <-r.Context().Done():
+				return
+			case <-time.After(500 * time.Millisecond):
+			}
+		}
+	})
+}
+
+func writeJournalPage(ctx context.Context, w http.ResponseWriter, pool *pgxpool.Pool, after int64) (int, int64, error) {
+	rows, err := pool.Query(ctx, "select id, kind, data from ui_event_stream where id>$1 order by id limit 200", after)
+	if err != nil {
+		return 0, after, err
+	}
+	defer rows.Close()
+	count := 0
+	for rows.Next() {
+		var event struct {
+			Cluster string          `json:"cluster"`
+			Type    string          `json:"type"`
+			Data    json.RawMessage `json:"data"`
+		}
+		event.Cluster = clusterctx.Local()
+		if err := rows.Scan(&after, &event.Type, &event.Data); err != nil {
+			return count, after, err
+		}
+		b, err := json.Marshal(event)
+		if err != nil {
+			return count, after, err
+		}
+		if _, err = fmt.Fprintf(w, "id: %d\ndata: %s\n\n", after, b); err != nil {
+			return count, after, err
+		}
+		count++
+	}
+	return count, after, rows.Err()
+}

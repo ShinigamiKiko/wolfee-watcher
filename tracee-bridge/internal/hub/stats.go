@@ -79,6 +79,9 @@ type KafkaStats struct {
 	Topic           string               `json:"topic"`
 	TotalMessages   int64                `json:"total_messages"`
 	TotalLag        int64                `json:"total_lag"`
+	QuarantineTopic string               `json:"quarantine_topic"`
+	QuarantineRecords *int64             `json:"quarantine_records"`
+	QuarantineError string               `json:"quarantine_error,omitempty"`
 	Partitions      []KafkaPartitionInfo `json:"partitions"`
 	Error           string               `json:"error,omitempty"`
 }
@@ -102,6 +105,7 @@ type KafkaAdminResult struct {
 func (h *Hub) KafkaAdminStats(ctx context.Context) KafkaAdminResult {
 	res := KafkaAdminResult{TS: time.Now().Unix()}
 	res.Kafka.Topic = h.kafkaTopic
+	res.Kafka.QuarantineTopic = h.kafkaTopic + "-quarantine"
 	if h.producer == nil {
 		res.Kafka.Error = "no kafka producer"
 		return res
@@ -149,6 +153,17 @@ func (h *Hub) KafkaAdminStats(ctx context.Context) KafkaAdminResult {
 			}
 		}
 		res.Kafka.Partitions = append(res.Kafka.Partitions, pi)
+	}
+	qCtx, qCancel := context.WithTimeout(ctx, 5*time.Second)
+	defer qCancel()
+	start, startErr := adm.ListStartOffsets(qCtx, res.Kafka.QuarantineTopic)
+	end, endErr := adm.ListEndOffsets(qCtx, res.Kafka.QuarantineTopic)
+	if startErr != nil || endErr != nil || start.Error() != nil || end.Error() != nil {
+		res.Kafka.QuarantineError = "quarantine topic unavailable"
+	} else {
+		var count int64
+		end.Each(func(offset kadm.ListedOffset) { if first, ok := start.Lookup(offset.Topic, offset.Partition); ok && first.Err == nil && offset.Err == nil && offset.Offset >= first.Offset { count += offset.Offset - first.Offset } })
+		res.Kafka.QuarantineRecords = &count
 	}
 	return res
 }

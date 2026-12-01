@@ -1,97 +1,86 @@
-import { useState, useMemo, useEffect, useRef } from 'react';
+import { useState, useMemo, useEffect } from 'react';
 import '../../styles/forensics/forensics.scss';
-import { useBridge } from '../../context/BridgeContext';
 import { useSensor }  from '../../context/SensorContext';
 import { podName } from '../../utils/format';
-import { useSeverityConfig, isForensicEvent } from './forensicsHelpers';
+import { useSeverityConfig } from './forensicsHelpers';
 import { SeverityModal } from './SeverityModal';
 import { PodDetail }     from './PodDetail';
 import { PodList }       from './PodList';
 import { NsList }        from './NsList';
-import { NETWORK_KINDS } from '../alerts/alertsConstants';
-
-function anomalyToForensic(a) {
-  const isNet = NETWORK_KINDS.has(a.kind);
-  const dst = a.dst_ip ? `${a.dst_ip}${a.dst_port ? ':' + a.dst_port : ''}` : (a.dst_service || '');
-  const cmdline = isNet
-    ? `${a.kind} → ${dst || '?'}${a.protocol ? ' ' + a.protocol : ''}`
-    : (a.detail || [a.syscall, dst && `→ ${dst}`].filter(Boolean).join(' ') || a.kind);
-  return {
-    id:        `fanomaly-${a.id}`,
-    ts:        a.ts,
-    namespace: a.src_namespace,
-    pod:       a.src_pod,
-    process:   a.src_process,
-    node:      a.src_node,
-    container: a.src_container,
-    syscall:   isNet ? 'network' : (a.syscall || a.kind),
-    cmdline,
-    _anomaly:  true,
-    args: {
-      kind: a.kind,
-      ...(dst ? { dst } : {}),
-      ...(a.detail ? { detail: a.detail } : {}),
-      ...(a.baseline_state ? { baseline: a.baseline_state } : {}),
-    },
-  };
-}
-
-function dedupBinary(evts) {
-  const seen = new Set();
-  const out = [];
-  for (const e of evts) {
-    const bucket = Math.floor(new Date(e.ts).getTime() / (5 * 60 * 1000));
-    const bin = e.execpath || e.process || e.syscall;
-    const key = `${bucket}|${e.namespace}|${e.pod}|${bin}|${e.cmdline || ''}`;
-    if (!seen.has(key)) { seen.add(key); out.push(e); }
-  }
-  return out;
-}
+import { createRequestGate } from './requestGate.mjs';
+import { readSummaryCache, writeSummaryCache } from './summaryCache.mjs';
 
 export function Forensics() {
-  const { events } = useBridge();
   const { namespaces, pods }   = useSensor();
   const { config, save, getSev } = useSeverityConfig();
 
-  const [backfill, setBackfill] = useState([]);
-  const [anomalies, setAnomalies] = useState([]);
-  const fetched = useRef(false);
+  const [summaries, setSummaries] = useState(() => readSummaryCache('forensics')?.items || []);
+  const [historyError, setHistoryError] = useState('');
+  const [anomalySummaries, setAnomalySummaries] = useState(() => readSummaryCache('forensics-anomalies')?.items || []);
 
   useEffect(() => {
-    if (fetched.current) return;
-    fetched.current = true;
-    fetch('/v1/binary-backfill', { credentials: 'same-origin' })
-      .then(r => r.ok ? r.json() : null)
-      .then(d => { if (d?.events) setBackfill(d.events); })
-      .catch(() => {});
-  }, []);
-
-  useEffect(() => {
-    let alive = true;
-    const load = async () => {
+    const summaryGate = createRequestGate();
+    const anomalyGate = createRequestGate();
+    const loadSummary = async () => {
+      const request = summaryGate.next();
       try {
-        const res = await fetch('/anomaly/api/anomalies?limit=1000', { credentials: 'same-origin' });
-        if (!res.ok) return;
-        const d = await res.json();
-        if (alive) setAnomalies(d.events || []);
-      } catch {}
+        const r = await fetch('/v1/forensics/summary', { credentials: 'same-origin', signal: request.signal });
+        if (!r.ok) throw new Error('history unavailable');
+        const data = await r.json();
+        if (!summaryGate.isCurrent(request)) return;
+        const items = data.pods || [];
+        setSummaries(items);
+        writeSummaryCache(items, 'forensics');
+        setHistoryError('');
+      } catch (err) {
+        if (err.name !== 'AbortError' && summaryGate.isCurrent(request)) setHistoryError('Не удалось загрузить историю Forensics');
+      }
     };
+    const loadAnomalySummary = async () => {
+      const request = anomalyGate.next();
+      try {
+        const r = await fetch('/v1/forensics/anomaly-summary', { credentials: 'same-origin', signal: request.signal });
+        if (!r.ok) return;
+        const data = await r.json();
+        const items = data.pods || [];
+        if (anomalyGate.isCurrent(request)) {
+          setAnomalySummaries(items);
+          writeSummaryCache(items, 'forensics-anomalies');
+        }
+      } catch (err) {
+        if (err.name !== 'AbortError') console.debug('anomaly summary unavailable', err);
+      }
+    };
+    const load = () => { Promise.allSettled([loadSummary(), loadAnomalySummary()]); };
     load();
-    const t = setInterval(load, 10000);
-    return () => { alive = false; clearInterval(t); };
+    const timer = setInterval(load, 30000);
+    return () => {
+      clearInterval(timer);
+      summaryGate.cancel();
+      anomalyGate.cancel();
+    };
   }, []);
 
-  const anomalyEvents = useMemo(
-    () => anomalies.filter(a => NETWORK_KINDS.has(a.kind) || a.syscall).map(anomalyToForensic),
-    [anomalies],
-  );
-
-  const binaryEvents = useMemo(() => {
-    const live = events.filter(e => isForensicEvent(e.syscall));
-    const liveIds = new Set(live.map(e => e.id).filter(Boolean));
-    const merged = [...live, ...backfill.filter(e => !liveIds.has(e.id))];
-    return [...dedupBinary(merged), ...anomalyEvents];
-  }, [events, backfill, anomalyEvents]);
+  const allNamespaces = useMemo(() => {
+    const names = new Set(namespaces.map(n => n?.metadata?.name || n?.name || n));
+    summaries.forEach(s => names.add(s.namespace));
+    anomalySummaries.forEach(s => names.add(s.namespace));
+    return [...names];
+  }, [namespaces, summaries, anomalySummaries]);
+  const allPods = useMemo(() => {
+    const list = [...pods];
+    const keys = new Set(pods.map(p => `${p?.metadata?.namespace || p?.namespace}/${podName(p)}/${p?.metadata?.uid || ''}`));
+    for (const source of [summaries, anomalySummaries]) {
+      source.forEach(s => {
+        const key = `${s.namespace}/${s.pod}/${s.podUID || ''}`;
+        if (!keys.has(key)) {
+          keys.add(key);
+          list.push({metadata:{name:s.pod,namespace:s.namespace,uid:s.podUID || ''}, _historical:true});
+        }
+      });
+    }
+    return list;
+  }, [pods, summaries, anomalySummaries]);
 
   const [view,         setView]         = useState('ns');
   const [activeNS,     setActiveNS]     = useState(null);
@@ -126,9 +115,10 @@ export function Forensics() {
         )}
       </div>
 
-      {view === 'ns'     && <NsList namespaces={namespaces} allEvents={binaryEvents} getSev={getSev} onSelect={openNS} onSeverityOpen={() => setSevModalOpen(true)} />}
-      {view === 'pods'   && <PodList ns={activeNS} pods={pods} allEvents={binaryEvents} getSev={getSev} onSelect={openPod} />}
-      {view === 'detail' && activePod && <PodDetail pod={activePod} ns={activeNS} allEvents={binaryEvents} getSev={getSev} onBack={() => goBack('pods')} />}
+      {historyError && <div role="alert">{historyError}</div>}
+      {view === 'ns'     && <NsList namespaces={allNamespaces} summaries={summaries} anomalySummaries={anomalySummaries} onSelect={openNS} onSeverityOpen={() => setSevModalOpen(true)} />}
+      {view === 'pods'   && <PodList ns={activeNS} pods={allPods} summaries={summaries} onSelect={openPod} />}
+      {view === 'detail' && activePod && <PodDetail pod={activePod} ns={activeNS} getSev={getSev} onBack={() => goBack('pods')} />}
 
       {sevModalOpen && <SeverityModal config={config} onSave={save} onClose={() => setSevModalOpen(false)} />}
     </div>

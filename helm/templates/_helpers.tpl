@@ -32,7 +32,7 @@ postgres://{{ .creds.user }}:{{ .creds.password }}@postgres.{{ $ns }}.svc.cluste
     - name: WAIT_DSN
       value: {{ include "kvisior.serviceDSN" . | quote }}
     - name: WAIT_SCHEMA_VERSION
-      value: {{ .ctx.Values.centralMigrate.schemaVersion | quote }}
+      value: {{ .ctx.Values.centralMigrate.waitSchemaVersion | default .ctx.Values.centralMigrate.schemaVersion | quote }}
   securityContext:
     allowPrivilegeEscalation: false
     readOnlyRootFilesystem: true
@@ -59,4 +59,17 @@ postgres://{{ .creds.user }}:{{ .creds.password }}@postgres.{{ $ns }}.svc.cluste
     runAsUser: 65534
     capabilities:
       drop: ["ALL"]
+{{- end -}}
+
+{{- define "kvisior.deliveryInit" -}}
+- name: prepare-delivery-storage
+  image: busybox:1.36
+  command: ["sh", "-c", "chown 65534:65534 /delivery && chmod 700 /delivery"]
+  securityContext:
+    runAsUser: 0
+    runAsNonRoot: false
+    allowPrivilegeEscalation: false
+  volumeMounts:
+    - name: delivery
+      mountPath: /delivery
 {{- end -}}

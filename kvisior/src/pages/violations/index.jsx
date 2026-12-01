@@ -10,6 +10,7 @@ import { SyscallDetail } from './SyscallDetail';
 import { BuildDetail }   from './BuildDetail';
 import { DeployDetail }  from './DeployDetail';
 import { AuditDetail }   from './AuditDetail';
+import { AuditHistory } from './AuditHistory';
 import { evalBuildViolations, evalDeployViolations } from './evaluators';
 
 import { OUTER_TABS, RUNTIME_TABS, KIND_COLOR, ackKey, fpKey } from './violationsConstants';
@@ -564,6 +565,8 @@ export function Violations() {
           {}
           {!showSilenced && outerTab === 'Audit' && (
             <div className="card" style={{ marginRight: selected ? 0 : 24, display: 'flex', flexDirection: 'column' }}>
+              <AuditHistory />
+              <div style={{ padding: '12px 16px' }}><strong>Audit policy violations</strong></div>
               <div className="table-wrap" style={{ flex: 1 }}>
                 <table className="data-table">
                   <thead><tr>{auditCols.map(sortTh)}<th></th></tr></thead>

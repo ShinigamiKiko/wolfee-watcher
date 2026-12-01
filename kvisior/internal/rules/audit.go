@@ -62,17 +62,21 @@ func (r AuditRule) isEnabled() bool {
 }
 
 type AuditViolation struct {
-	Policy    string `json:"policy"`
-	RuleID    string `json:"ruleId"`
-	Sev       string `json:"sev"`
-	Check     string `json:"check"`
-	Action    string `json:"action"`
-	Kind      string `json:"kind"`
-	Resource  string `json:"resource"`
-	Namespace string `json:"ns"`
-	Name      string `json:"name"`
-	User      string `json:"user"`
-	Timestamp string `json:"timestamp"`
+	Policy    string   `json:"policy"`
+	RuleID    string   `json:"ruleId"`
+	Sev       string   `json:"sev"`
+	Check     string   `json:"check"`
+	Action    string   `json:"action"`
+	Kind      string   `json:"kind"`
+	Resource  string   `json:"resource"`
+	Namespace string   `json:"ns"`
+	Name      string   `json:"name"`
+	User      string   `json:"user"`
+	Groups    []string `json:"groups,omitempty"`
+	SourceIPs []string `json:"sourceIPs,omitempty"`
+	UserAgent string   `json:"userAgent,omitempty"`
+	Source    string   `json:"source,omitempty"`
+	Timestamp string   `json:"timestamp"`
 }
 
 type AuditMatcher struct {
@@ -133,11 +137,30 @@ func (m *AuditMatcher) Match(ev map[string]interface{}) []AuditViolation {
 				Namespace: evNamespace,
 				Name:      evName,
 				User:      evUser,
+				Groups:    auditStringSlice(ev["groups"]),
+				SourceIPs: auditStringSlice(ev["sourceIPs"]),
+				UserAgent: strField(ev, "userAgent"),
+				Source:    strField(ev, "source"),
 				Timestamp: evTs,
 			})
 		}
 	}
 	return hits
+}
+
+func auditStringSlice(value interface{}) []string {
+	var out []string
+	switch values := value.(type) {
+	case []interface{}:
+		for _, v := range values {
+			if s, ok := v.(string); ok {
+				out = append(out, s)
+			}
+		}
+	case []string:
+		out = append(out, values...)
+	}
+	return out
 }
 
 func sev(s string) string {

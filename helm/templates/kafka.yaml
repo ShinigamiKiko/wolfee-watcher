@@ -150,6 +150,8 @@ spec:
               /opt/kafka/bin/kafka-storage.sh format -t "$CLUSTER_ID" -c "$CONF" --ignore-formatted
               exec /opt/kafka/bin/kafka-server-start.sh "$CONF"
           env:
+            - name: KAFKA_HEAP_OPTS
+              value: {{ .Values.kafka.heapOpts | default "-Xms128m -Xmx384m" | quote }}
             - name: POD_NAME
               valueFrom:
                 fieldRef:

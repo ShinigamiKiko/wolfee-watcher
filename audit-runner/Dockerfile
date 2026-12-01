@@ -5,7 +5,7 @@ COPY pkg/ ./pkg/
 COPY audit-runner/go.work.docker ./go.work
 WORKDIR /repo/audit-runner
 RUN rm -rf vendor/
-RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /audit-runner ./cmd/runner
+RUN --mount=type=cache,target=/root/.cache/go-build --mount=type=cache,target=/go/pkg/mod GOMAXPROCS=2 CGO_ENABLED=0 GOOS=linux go build -p 2 -trimpath -ldflags="-s -w" -o /audit-runner ./cmd/runner
 
 FROM alpine:3.19 AS kube-bench-dl
 ARG KUBE_BENCH_VERSION=0.8.0

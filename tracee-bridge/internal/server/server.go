@@ -4,11 +4,13 @@ import (
 	"context"
 	"log/slog"
 	"net/http"
+	"os"
 	"sync/atomic"
 	"time"
 
-	"github.com/wolfee-watcher/pkg/mtls"
+	alertspkg "github.com/wolfee-watcher/pkg/alerts"
 	"github.com/wolfee-watcher/pkg/httputil"
+	"github.com/wolfee-watcher/pkg/mtls"
 	"github.com/wolfee-watcher/tracee-bridge/internal/hub"
 	"github.com/wolfee-watcher/tracee-bridge/internal/k8s"
 	"github.com/wolfee-watcher/tracee-bridge/internal/mapper"
@@ -35,9 +37,9 @@ func defaultComponents() []string {
 var histBoundsMs = []int64{1, 2, 5, 10, 25, 50, 100, 250, 500, 1000}
 
 type queueItem struct {
-	ev       *mapper.UIEvent
-	nodeName string
-	rawCtxID string
+	Event    *mapper.UIEvent `json:"event"`
+	NodeName string          `json:"node"`
+	RawCtxID string          `json:"containerId"`
 }
 
 type Server struct {
@@ -60,6 +62,7 @@ type Server struct {
 	queryLatencyNanos  atomic.Int64
 
 	eventQueue    chan queueItem
+	durableQueue  *alertspkg.PushQueue[[]queueItem]
 	ingestWorkers int
 
 	querySem     chan struct{}
@@ -76,7 +79,7 @@ func New(ctx context.Context, h *hub.Hub, addr string) *Server {
 	queryTimeoutMS := envInt("TRACEE_QUERY_TIMEOUT_MS", 4000)
 
 	queueSize := envInt("TRACEE_INGEST_QUEUE_SIZE", 50000)
-	workers := envInt("TRACEE_INGEST_WORKERS", 8)
+	workers := 1 // One ordered durable worker, with Kafka batch production.
 
 	s := &Server{
 		ctx:           ctx,
@@ -92,8 +95,20 @@ func New(ctx context.Context, h *hub.Hub, addr string) *Server {
 		debugLogs:     envBool("TRACEE_BRIDGE_DEBUG_LOGS", false),
 	}
 
-	for i := 0; i < workers; i++ {
-		go s.ingestWorker()
+	if os.Getenv("DELIVERY_SPOOL_DIR") != "" {
+		s.durableQueue = alertspkg.NewPushQueue("tracee-ingest", queueSize, 16, 4, time.Second, 20*time.Second,
+			func(ctx context.Context, batches [][]queueItem) bool {
+				var items []queueItem
+				for _, batch := range batches {
+					items = append(items, batch...)
+				}
+				if err := s.deliver(ctx, items); err != nil {
+					slog.Warn("tracee_delivery_retry", "error", err)
+					return false
+				}
+				return true
+			})
+		go func() { <-ctx.Done(); s.durableQueue.Close() }()
 	}
 
 	slog.Info("ingest_pipeline_started",
@@ -107,29 +122,46 @@ func New(ctx context.Context, h *hub.Hub, addr string) *Server {
 	return s
 }
 
-func (s *Server) ingestWorker() {
-	for {
-		select {
-		case <-s.ctx.Done():
-			return
-		case item, ok := <-s.eventQueue:
-			if !ok {
-				return
-			}
-			ui := item.ev
-			if item.nodeName != "" && ui.Node == "" {
-				ui.Node = item.nodeName
-			}
-			if ui.Pod == "" || ui.Namespace == "" {
-				s.podCache.Enrich(item.rawCtxID, &ui.Pod, &ui.Namespace, &ui.Node)
-			}
-			if ui.Namespace != "" && s.podCache.IsSystemNS(ui.Namespace) {
-				continue
-			}
-			s.hub.Broadcast(ui)
-			s.eventsAccepted.Add(1)
+func (s *Server) deliver(ctx context.Context, items []queueItem) error {
+	var unknown []string
+	for _, item := range items {
+		if item.Event != nil && (item.Event.Pod == "" || item.Event.Namespace == "") && item.RawCtxID != "" {
+			unknown = append(unknown, item.RawCtxID)
 		}
 	}
+	// The batch is already in the durable queue here. Bound the wait so an
+	// unavailable Kubernetes API or non-Kubernetes container cannot stop it.
+	s.podCache.WaitForUnknown(ctx, unknown, 10*time.Second)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	events := make([]*mapper.UIEvent, 0, len(items))
+	unresolved := 0
+	for _, item := range items {
+		ui := item.Event
+		if item.NodeName != "" && ui.Node == "" {
+			ui.Node = item.NodeName
+		}
+		if ui.Pod == "" || ui.Namespace == "" {
+			if !s.podCache.Enrich(item.RawCtxID, &ui.Pod, &ui.Namespace, &ui.Node) && item.RawCtxID != "" {
+				unresolved++
+			}
+		}
+		if ui.PodUID == "" {
+			if info, ok := s.podCache.Lookup(item.RawCtxID); ok {
+				ui.PodUID = info.PodUID
+			}
+		}
+		events = append(events, ui)
+	}
+	if unresolved > 0 {
+		slog.Warn("tracee_pod_enrichment_unresolved", "events", unresolved)
+	}
+	if err := s.hub.PublishBatch(ctx, events); err != nil {
+		return err
+	}
+	s.eventsAccepted.Add(int64(len(events)))
+	return nil
 }
 
 func (s *Server) Run() error {

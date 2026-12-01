@@ -4,6 +4,7 @@ import (
 	"context"
 	"log"
 	"log/slog"
+	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -19,68 +20,20 @@ const (
 	streamMaxMem     = int64(50_000)
 	historyReplayCap = int64(10_000)
 	chanBuf          = 64
-	dedupTTL         = 5 * time.Minute
 	defaultMaxDrops  = int32(256)
 	pgOpTimeout      = 3 * time.Second
 )
 
-var alwaysPass = map[string]bool{
-	"connect": true, "bind": true,
-	"accept": true, "accept4": true,
-	"sendto": true,
-	"dup2":   true, "dup3": true,
-	"execve": true, "execveat": true, "sched_process_exec": true,
-	"ptrace": true, "process_vm_writev": true,
-	"memfd_create": true, "bpf": true,
-	"socket": true,
-	"mmap":   true, "mprotect": true,
-	"init_module": true, "finit_module": true, "module_load": true,
-	"pivot_root": true, "unshare": true, "setns": true,
-	"chroot": true, "mount": true, "umount2": true,
-	"security_sb_mount": true,
-	"setuid":            true, "setgid": true,
-	"setreuid": true, "setresuid": true, "setresgid": true,
-	"capset": true,
-	"open":   true, "openat": true,
-	"io_uring_setup": true, "io_uring_enter": true, "io_uring_register": true,
-
-	"sched_process_fork": true, "sched_process_exit": true,
-	"task_rename": true, "sched_switch": true, "module_free": true,
-	"cgroup_mkdir": true, "cgroup_rmdir": true, "cgroup_attach_task": true,
-
-	"clone": true, "kill": true, "chdir": true, "openat2": true,
-
-	"security_file_open": true, "security_inode_unlink": true,
-	"security_inode_rename": true, "security_inode_symlink": true,
-	"security_inode_mknod": true,
-	"security_bprm_check":  true, "security_mmap_file": true,
-	"security_file_mprotect": true,
-	"security_socket_create": true,
-	"security_socket_connect": true,
-	"security_socket_bind": true,
-	"security_socket_accept": true,
-	"security_socket_listen": true,
-	"security_socket_setsockopt": true,
-	"security_bpf": true,
-	"security_bpf_map": true,
-	"security_kernel_read_file": true,
-}
-
-func isLSMHook(sc string) bool {
-	return strings.HasPrefix(sc, "security_")
-}
-
 type Hub struct {
-	mu          sync.RWMutex
-	clients     map[*client]struct{}
-	memHistory  [][]byte
-	dedupMu     sync.Mutex
-	dedup       map[string]time.Time
-	ctx         context.Context
-	producer    *kgo.Client
-	sseConsumer *kgo.Client
-	kafkaTopic  string
-	pool        *pgxpool.Pool
+	mu             sync.RWMutex
+	clients        map[*client]struct{}
+	memHistory     [][]byte
+	ctx            context.Context
+	producer       *kgo.Client
+	produceRecords func(context.Context, ...*kgo.Record) error
+	sseConsumer    *kgo.Client
+	kafkaTopic     string
+	pool           *pgxpool.Pool
 
 	cntReceived    atomic.Int64
 	cntPassed      atomic.Int64
@@ -122,7 +75,6 @@ func New(ctx context.Context, brokers []string, topic string, pgDSN string) *Hub
 	}
 	h := &Hub{
 		clients:        make(map[*client]struct{}),
-		dedup:          make(map[string]time.Time),
 		maxClientDrops: int32(envInt("SSE_CLIENT_MAX_DROPS", int(defaultMaxDrops))),
 		debugLogs:      envBool("TRACEE_BRIDGE_DEBUG_LOGS", false),
 		ctx:            ctx,
@@ -132,7 +84,7 @@ func New(ctx context.Context, brokers []string, topic string, pgDSN string) *Hub
 	producer, err := kgo.NewClient(
 		kgo.SeedBrokers(brokers...),
 		kgo.DefaultProduceTopic(topic),
-		kgo.ProducerBatchMaxBytes(1_000_000),
+		kgo.ProducerBatchMaxBytes(10_000_000),
 		kgo.RecordDeliveryTimeout(5*time.Second),
 		kgo.RequiredAcks(kgo.AllISRAcks()),
 	)
@@ -173,8 +125,15 @@ func New(ctx context.Context, brokers []string, topic string, pgDSN string) *Hub
 		log.Fatalf("[hub] kafka sse consumer init: %v", err)
 	}
 	h.sseConsumer = sseConsumer
-	go h.sseFanOutLoop()
-	go h.logFunnelLoop()
+	defer func() {
+		go h.sseFanOutLoop()
+		go h.logFunnelLoop()
+		if h.pool != nil && os.Getenv("DELIVERY_SPOOL_DIR") != "" {
+			go h.runAlerts(brokers, topic)
+		} else {
+			slog.Error("alert_consumer_disabled", "reason", "persistent storage and postgres are required")
+		}
+	}()
 
 	if pgDSN == "" {
 		slog.Warn("postgres_dsn_missing",
@@ -192,22 +151,11 @@ func New(ctx context.Context, brokers []string, topic string, pgDSN string) *Hub
 		h.alerter = alerter.New(ctx, nil)
 		return h
 	}
-	pingCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
-	if err := pool.Ping(pingCtx); err != nil {
-		slog.Warn("postgres_unreachable",
-			"component", "tracee-bridge/hub",
-			"error", err,
-			"history_available", false)
-		pool.Close()
-		h.alerter = alerter.New(ctx, nil)
-		return h
-	}
+	// Keep a reconnecting pool even when PostgreSQL/schema is not ready yet.
+	// Capture must not depend on a database being available at bridge startup.
 	h.pool = pool
 	h.alerter = alerter.New(ctx, pool)
-	slog.Info("postgres_connected",
-		"component", "tracee-bridge/hub",
-		"history_available", true)
+	slog.Info("postgres_pool_configured", "component", "tracee-bridge/hub")
 
 	return h
 }

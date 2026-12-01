@@ -8,9 +8,12 @@ import (
 	"sync"
 	"time"
 
+	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/fields"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
+	"k8s.io/client-go/tools/cache"
 	"k8s.io/client-go/tools/clientcmd"
 	metricsclient "k8s.io/metrics/pkg/client/clientset/versioned"
 )
@@ -19,11 +22,15 @@ type PodInfo struct {
 	PodName   string
 	Namespace string
 	NodeName  string
+	PodUID    string
 }
 
 type PodCache struct {
 	mu      sync.RWMutex
 	cache   map[string]PodInfo
+	seen    map[string]time.Time
+	misses  map[string]time.Time
+	changed chan struct{}
 	cs      *kubernetes.Clientset
 	mc      *metricsclient.Clientset
 	restCfg *rest.Config
@@ -41,7 +48,7 @@ var systemNamespaces = map[string]bool{
 }
 
 func New(ctx context.Context) *PodCache {
-	pc := &PodCache{cache: make(map[string]PodInfo)}
+	pc := &PodCache{cache: make(map[string]PodInfo), seen: make(map[string]time.Time), misses: make(map[string]time.Time), changed: make(chan struct{})}
 
 	cfg, err := rest.InClusterConfig()
 	if err != nil {
@@ -71,6 +78,20 @@ func New(ctx context.Context) *PodCache {
 	}
 
 	pc.refresh()
+	watcher := cache.NewSharedIndexInformer(cache.NewListWatchFromClient(cs.CoreV1().RESTClient(), "pods", metav1.NamespaceAll, fields.Everything()), &corev1.Pod{}, 0, cache.Indexers{})
+	_, _ = watcher.AddEventHandler(cache.ResourceEventHandlerFuncs{
+		AddFunc: func(obj interface{}) {
+			if pod, ok := obj.(*corev1.Pod); ok {
+				pc.rememberPod(pod)
+			}
+		},
+		UpdateFunc: func(_, obj interface{}) {
+			if pod, ok := obj.(*corev1.Pod); ok {
+				pc.rememberPod(pod)
+			}
+		},
+	})
+	go watcher.Run(ctx.Done())
 	go func() {
 		t := time.NewTicker(30 * time.Second)
 		defer t.Stop()
@@ -86,6 +107,58 @@ func New(ctx context.Context) *PodCache {
 
 	log.Printf("[podcache] started — watching all pods for container enrichment")
 	return pc
+}
+
+// WaitForUnknown gives the Kubernetes API time to report a newly started
+// container. Unknown non-Kubernetes containers must not stall every batch.
+func (pc *PodCache) WaitForUnknown(ctx context.Context, ids []string, timeout time.Duration) {
+	if pc.cs == nil || len(ids) == 0 {
+		return
+	}
+	now := time.Now()
+	pc.mu.Lock()
+	waiting := make(map[string]struct{})
+	for _, raw := range ids {
+		id := shortID(raw)
+		if id == "" {
+			continue
+		}
+		if _, ok := pc.cache[id]; ok {
+			continue
+		}
+		if until := pc.misses[id]; now.Before(until) {
+			continue
+		}
+		pc.misses[id] = now.Add(time.Minute)
+		waiting[id] = struct{}{}
+	}
+	pc.mu.Unlock()
+	if len(waiting) == 0 {
+		return
+	}
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	for {
+		pc.mu.RLock()
+		remaining := 0
+		for id := range waiting {
+			if _, ok := pc.cache[id]; !ok {
+				remaining++
+			}
+		}
+		changed := pc.changed
+		pc.mu.RUnlock()
+		if remaining == 0 {
+			return
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-timer.C:
+			return
+		case <-changed:
+		}
+	}
 }
 
 type ComponentStatus struct {

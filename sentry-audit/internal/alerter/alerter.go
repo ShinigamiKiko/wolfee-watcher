@@ -134,12 +134,8 @@ func (a *Alerter) Evaluate(ev webhook.AuditEvent) {
 }
 
 func ruleMatches(r auditRule, ev webhook.AuditEvent) bool {
-
-	isConnect := ev.Kind == webhook.EventKindExec ||
-		ev.Kind == webhook.EventKindAttach ||
-		ev.Kind == webhook.EventKindPortForward
 	nsFilter := strings.TrimSpace(r.Namespace)
-	if nsFilter != "" && ev.Namespace != "" && !isConnect && ev.Namespace != nsFilter {
+	if nsFilter != "" && ev.Namespace != "" && ev.Namespace != nsFilter {
 		return false
 	}
 	for _, checkID := range r.AuditChecks {

@@ -24,10 +24,12 @@ const (
 )
 
 type Consumer struct {
-	client  *kgo.Client
-	pub     hub.Publisher
-	matcher *rules.Matcher
-	store   *store.Store
+	client          *kgo.Client
+	pub             hub.Publisher
+	matcher         *rules.Matcher
+	store           *store.Store
+	watch           *podwatch.Manager
+	quarantineTopic string
 
 	debugLogs        bool
 	rulesLoaded      atomic.Bool
@@ -35,23 +37,29 @@ type Consumer struct {
 	lastTotalRules   atomic.Int64
 }
 
-func New(brokers []string, topic string, pub hub.Publisher, m *rules.Matcher, st *store.Store) (*Consumer, error) {
+func New(brokers []string, topic string, pub hub.Publisher, m *rules.Matcher, st *store.Store, watch *podwatch.Manager) (*Consumer, error) {
+	if st == nil {
+		return nil, fmt.Errorf("kafka processing requires persistent storage")
+	}
 	cl, err := kgo.NewClient(
 		kgo.SeedBrokers(brokers...),
 		kgo.ConsumerGroup(consumerGroup),
 		kgo.ConsumeTopics(topic),
 		kgo.ConsumeResetOffset(kgo.NewOffset().AtStart()),
 		kgo.DisableAutoCommit(),
+		kgo.BlockRebalanceOnPoll(),
 	)
 	if err != nil {
 		return nil, fmt.Errorf("kafka consumer: %w", err)
 	}
 	return &Consumer{
-		client:    cl,
-		pub:       pub,
-		matcher:   m,
-		store:     st,
-		debugLogs: envBool("KVISIOR_KAFKA_DEBUG_LOGS", false),
+		client:          cl,
+		pub:             pub,
+		matcher:         m,
+		store:           st,
+		watch:           watch,
+		quarantineTopic: topic + "-quarantine",
+		debugLogs:       envBool("KVISIOR_KAFKA_DEBUG_LOGS", false),
 	}, nil
 }
 
@@ -106,7 +114,7 @@ func RunLive(ctx context.Context, brokers []string, topic string, h *hub.Hub, ri
 			}
 
 			if forensic || (m != nil && m.AllowsSyscall(sc)) {
-				h.Publish(hub.Event{Type: "tracee_event", Data: json.RawMessage(raw)})
+				// Durable runtime events are published by the processing consumer.
 			}
 		})
 	}
@@ -116,8 +124,17 @@ func (c *Consumer) Run(ctx context.Context) {
 	rulesTick := time.NewTicker(rulesRefreshEvery)
 	defer rulesTick.Stop()
 	defer c.client.Close()
+	defer c.client.AllowRebalance()
 
 	c.refreshRules(ctx)
+	for !c.rulesLoaded.Load() {
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(time.Second):
+			c.refreshRules(ctx)
+		}
+	}
 
 	go func() {
 		for {
@@ -134,7 +151,7 @@ func (c *Consumer) Run(ctx context.Context) {
 		if ctx.Err() != nil {
 			return
 		}
-		fetches := c.client.PollFetches(ctx)
+		fetches := c.client.PollRecords(ctx, 256)
 		if errs := fetches.Errors(); len(errs) > 0 {
 			for _, e := range errs {
 				if ctx.Err() == nil {
@@ -147,21 +164,85 @@ func (c *Consumer) Run(ctx context.Context) {
 			}
 		}
 
-		var processErr error
-		fetches.EachRecord(func(r *kgo.Record) {
-			if processErr != nil {
-				return
+		records := fetches.Records()
+		if len(records) > 0 && c.watch != nil {
+			for ctx.Err() == nil {
+				loadCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+				err := c.watch.Load(loadCtx)
+				cancel()
+				if err == nil {
+					break
+				}
+				slog.Warn("podwatch_refresh_failed", "error", err)
+				select {
+				case <-ctx.Done():
+					c.client.AllowRebalance()
+					return
+				case <-time.After(time.Second):
+				}
 			}
-			if err := c.processRecord(ctx, r.Value); err != nil {
-				processErr = err
+		}
+		for len(records) > 0 && ctx.Err() == nil {
+			end := 1
+			size := len(records[0].Value)
+			for end < len(records) && size+len(records[end].Value) <= 2<<20 {
+				size += len(records[end].Value)
+				end++
 			}
-		})
-		if processErr != nil {
-			slog.Error("record_processing_failed",
-				"component", "kvisior/kafka",
-				"action", "leave_offsets_uncommitted",
-				"error", processErr)
-			continue
+			batch := make([]json.RawMessage, 0, end)
+			for _, r := range records[:end] {
+				event, err := decodeRuntimeEvent(r.Value)
+				if err != nil {
+					for ctx.Err() == nil {
+						if qerr := c.quarantine(ctx, r, err); qerr == nil {
+							break
+						} else {
+							slog.Error("quarantine_write_failed", "topic", r.Topic, "partition", r.Partition, "offset", r.Offset, "error", qerr)
+						}
+						select {
+						case <-ctx.Done():
+							c.client.AllowRebalance()
+							return
+						case <-time.After(time.Second):
+						}
+					}
+					continue
+				}
+				sc, _ := event["syscall"].(string)
+				ns, _ := event["namespace"].(string)
+				pod, _ := event["pod"].(string)
+				watched := c.watch != nil && c.watch.ShouldCapture(ns, pod, sc)
+				if shouldStoreRuntimeEvent(sc, watched, len(c.matcher.Match(event)) > 0) {
+					batch = append(batch, r.Value)
+				}
+			}
+			for ctx.Err() == nil {
+				var err error
+				if len(batch) > 0 {
+					err = c.store.PersistRuntimeBatch(ctx, batch)
+				}
+				if err == nil {
+					for _, raw := range batch {
+						if err = c.evaluateRules(ctx, raw); err != nil {
+							break
+						}
+					}
+				}
+				if err == nil {
+					break
+				}
+				slog.Error("record_processing_failed", "partition", records[0].Partition, "offset", records[0].Offset, "error", err)
+				select {
+				case <-ctx.Done():
+					return
+				case <-time.After(time.Second):
+				}
+			}
+			records = records[end:]
+		}
+		if ctx.Err() != nil {
+			c.client.AllowRebalance()
+			return
 		}
 
 		if err := c.client.CommitUncommittedOffsets(ctx); err != nil && ctx.Err() == nil {
@@ -169,7 +250,36 @@ func (c *Consumer) Run(ctx context.Context) {
 				"component", "kvisior/kafka",
 				"error", err)
 		}
+		c.client.AllowRebalance()
 	}
+}
+
+func decodeRuntimeEvent(raw []byte) (map[string]interface{}, error) {
+	var event map[string]interface{}
+	if err := json.Unmarshal(raw, &event); err != nil {
+		return nil, err
+	}
+	if event == nil {
+		return nil, fmt.Errorf("runtime event must be an object")
+	}
+	if err := store.ValidateRuntimeEvent(raw); err != nil {
+		return nil, err
+	}
+	return event, nil
+}
+
+func (c *Consumer) quarantine(ctx context.Context, source *kgo.Record, cause error) error {
+	record := &kgo.Record{Topic: c.quarantineTopic, Key: []byte(fmt.Sprintf("%s:%d:%d", source.Topic, source.Partition, source.Offset)), Value: source.Value,
+		Headers: []kgo.RecordHeader{{Key: "source_topic", Value: []byte(source.Topic)}, {Key: "source_partition", Value: []byte(strconv.FormatInt(int64(source.Partition), 10))}, {Key: "source_offset", Value: []byte(strconv.FormatInt(source.Offset, 10))}, {Key: "reason", Value: []byte(cause.Error())}}}
+	if err := c.client.ProduceSync(ctx, record).FirstErr(); err != nil {
+		return err
+	}
+	slog.Error("runtime_event_quarantined", "topic", source.Topic, "partition", source.Partition, "offset", source.Offset, "quarantine_topic", c.quarantineTopic, "error", cause)
+	return nil
+}
+
+func shouldStoreRuntimeEvent(syscall string, watched, matchesPolicy bool) bool {
+	return rules.IsBinaryExec(syscall) || watched || matchesPolicy
 }
 
 type sysViolSSE struct {
@@ -177,10 +287,10 @@ type sysViolSSE struct {
 	Fingerprint string `json:"fingerprint"`
 }
 
-func (c *Consumer) processRecord(ctx context.Context, raw []byte) error {
+func (c *Consumer) evaluateRules(ctx context.Context, raw []byte) error {
 	var ev map[string]interface{}
-	if json.Unmarshal(raw, &ev) != nil {
-		return nil
+	if err := json.Unmarshal(raw, &ev); err != nil {
+		return fmt.Errorf("invalid runtime event: %w", err)
 	}
 
 	matches := c.matcher.Match(ev)
@@ -194,8 +304,9 @@ func (c *Consumer) processRecord(ctx context.Context, raw []byte) error {
 	for _, v := range matches {
 		ns, _ := ev["namespace"].(string)
 		pod, _ := ev["pod"].(string)
+		node, _ := ev["node"].(string)
 		evTs := eventTime(ev)
-		fp := store.Fingerprint(v.RuleID, ns, pod, evTs)
+		fp := store.FingerprintOnNode(v.RuleID, ns, pod, node, evTs)
 
 		ruleID, ruleName, sev := v.RuleID, v.Rule, v.Sev
 		rawCopy := append(json.RawMessage(nil), raw...)
@@ -209,7 +320,9 @@ func (c *Consumer) processRecord(ctx context.Context, raw []byte) error {
 		}
 
 		sseData, _ := json.Marshal(sysViolSSE{Violation: v, Fingerprint: fp})
-		c.pub.Publish(hub.Event{Type: "violation", Data: sseData})
+		if err := c.pub.Publish(hub.Event{Type: "violation", Data: sseData}); err != nil {
+			return err
+		}
 	}
 	return nil
 }

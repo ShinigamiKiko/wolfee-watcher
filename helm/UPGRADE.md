@@ -119,15 +119,12 @@
     реплике (все видят всё), push-события разъезжаются по репликам через
     внутренний топик `kvisior-ui-events`, ретеншн-свипы сериализованы
     Postgres advisory-lock'ом (подметает одна реплика за тик).
-  - **Сбор логов контейнеров переехал из sensor в forensic-watcher**
-    (DaemonSet): каждый узел читает свой `/var/log/pods` локально и пушит
-    батчи с настоящими CRI-таймстемпами — apiserver больше не в пути
-    данных, нагрузка масштабируется с числом узлов. Sensor оставил себе
-    только чтение истории (форензик `sinceSeconds`) и snapshot-cache.
-    Новые hostPath-маунт `/var/log/pods` и настройка
-    `forensicWatcher.logExcludeNamespaces` (обрезать объём на больших
-    кластерах). `/internal/push/logs` принимает и старый формат
-    (`ts`+`lines`) на время mixed-version rollout.
+  - **Логи контейнеров запрашиваются on-demand**: кнопка в UI обращается
+    к Sensor, который в этот момент читает текущий или previous лог через
+    Kubernetes API с tail/byte-лимитами. Постоянный collector в
+    forensic-watcher и запись `container_logs` по расписанию отключены;
+    PostgreSQL больше не является источником ответа кнопки. Snapshot-cache
+    в Sensor сохраняется отдельно от логов.
   - tracee-bridge ключует Kafka-записи `ns/pod` (раньше — только pod):
     стабильный порядок по workload'у и отсутствие коллизий имён между
     namespace'ами.

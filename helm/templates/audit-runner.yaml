@@ -21,6 +21,8 @@ spec:
       securityContext:
         runAsNonRoot: true
         runAsUser: 65534
+      initContainers:
+        {{- include "kvisior.deliveryInit" . | nindent 8 }}
       containers:
         - name: audit-runner
           image: "{{ include "kvisior.image" .Values.auditRunner.image }}"
@@ -29,7 +31,12 @@ spec:
             - name: api
               containerPort: 8080
               protocol: TCP
+          volumeMounts:
+            - name: delivery
+              mountPath: /var/lib/wolfee-delivery
           env:
+            - name: DELIVERY_SPOOL_DIR
+              value: /var/lib/wolfee-delivery
             - name: AUDIT_ADDR
               value: "0.0.0.0:8080"
             - name: CERT_SERVER_ADDR
@@ -63,6 +70,10 @@ spec:
             readOnlyRootFilesystem: true
             capabilities:
               drop: ["ALL"]
+      volumes:
+        - name: delivery
+          persistentVolumeClaim:
+            claimName: delivery-audit-runner
 ---
 apiVersion: v1
 kind: Service

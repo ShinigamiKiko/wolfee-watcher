@@ -1,6 +1,7 @@
 package logcollect
 
 import (
+	"compress/gzip"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -72,6 +73,38 @@ func flatten(batches [][]fswatch.LogEntry) []string {
 		}
 	}
 	return out
+}
+
+func TestCollectRotatedLogsInTimestampOrder(t *testing.T) {
+	batches, mu := startCentral(t, nil)
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "0.log"), []byte("2026-06-10T12:00:02Z stdout F current\n"), 0600); err != nil { t.Fatal(err) }
+	if err := os.WriteFile(filepath.Join(dir, "0.log.20260610-120000"), []byte("2026-06-10T12:00:01Z stdout F rotated\n"), 0600); err != nil { t.Fatal(err) }
+	c := New(dir, "node-test", fswatch.NewCentralClient(), nil)
+	if err := c.collectContainer(context.Background(), container{ns: "ns", pod: "pod", name: "app", dir: dir}); err != nil { t.Fatal(err) }
+	mu.Lock()
+	defer mu.Unlock()
+	lines := flatten(*batches)
+	if len(lines) != 2 || lines[0] != "rotated" || lines[1] != "current" { t.Fatalf("unexpected lines: %v", lines) }
+}
+
+func TestCollectCompressedRotatedLog(t *testing.T) {
+	batches, mu := startCentral(t, nil)
+	dir := t.TempDir()
+	f, err := os.Create(filepath.Join(dir, "0.log.20260610-120000.gz"))
+	if err != nil { t.Fatal(err) }
+	z := gzip.NewWriter(f)
+	if _, err := z.Write([]byte("2026-06-10T12:00:01Z stdout F compressed\n")); err != nil { t.Fatal(err) }
+	if err := z.Close(); err != nil { t.Fatal(err) }
+	if err := f.Close(); err != nil { t.Fatal(err) }
+	c := New(dir, "node-test", fswatch.NewCentralClient(), nil)
+	ct := container{ns:"ns", pod:"pod", name:"app", dir:dir}
+	if err := c.collectContainer(context.Background(), ct); err != nil { t.Fatal(err) }
+	if err := c.collectContainer(context.Background(), ct); err != nil { t.Fatal(err) }
+	mu.Lock()
+	defer mu.Unlock()
+	lines := flatten(*batches)
+	if len(lines) != 1 || lines[0] != "compressed" { t.Fatalf("unexpected lines: %v", lines) }
 }
 
 func TestCollectContainerCommitsOffsetsWhenAllLinesPredateCursor(t *testing.T) {

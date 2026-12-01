@@ -1,3 +1,4 @@
+{{- $honeyNamespaces := .Values.honeyOperator.allowedNamespaces | default (list (include "kvisior.namespace" .)) }}
 {{- if .Values.honeyOperator.enabled }}
 apiVersion: apps/v1
 kind: Deployment
@@ -9,6 +10,8 @@ metadata:
     app.kubernetes.io/name: honey-operator
 spec:
   replicas: {{ .Values.honeyOperator.replicaCount }}
+  strategy:
+    type: Recreate
   selector:
     matchLabels:
       app.kubernetes.io/name: honey-operator
@@ -21,6 +24,8 @@ spec:
       securityContext:
         runAsNonRoot: true
         runAsUser: 65534
+      initContainers:
+        {{- include "kvisior.deliveryInit" . | nindent 8 }}
       containers:
         - name: honey-operator
           image: "{{ include "kvisior.image" .Values.honeyOperator.image }}"
@@ -35,7 +40,20 @@ spec:
             - name: health
               containerPort: 9096
               protocol: TCP
+          volumeMounts:
+            - name: delivery
+              mountPath: /var/lib/wolfee-delivery
           env:
+            - name: HONEYPOT_ALLOWED_NAMESPACES
+              value: {{ join "," $honeyNamespaces | quote }}
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+            - name: HONEYPOT_IMAGE
+              value: {{ .Values.honeyOperator.honeypotImage | default "localhost/wolfee-watcher/honeypot:latest" | quote }}
+            - name: DELIVERY_SPOOL_DIR
+              value: /var/lib/wolfee-delivery
             - name: CERT_SERVER_ADDR
               value: {{ .Values.global.certServerAddr | quote }}
             - name: MTLS_REQUIRED
@@ -67,6 +85,10 @@ spec:
             readOnlyRootFilesystem: true
             capabilities:
               drop: ["ALL"]
+      volumes:
+        - name: delivery
+          persistentVolumeClaim:
+            claimName: delivery-honey-operator
 ---
 apiVersion: v1
 kind: Service

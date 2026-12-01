@@ -61,6 +61,35 @@ spec:
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
+        {{- with .Values.certServer.federationTLSImage }}
+        - name: federation-issuer
+          image: {{ . | quote }}
+          imagePullPolicy: IfNotPresent
+          env:
+            - name: ADDR
+              value: ":8092"
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+          ports:
+            - name: https
+              containerPort: 8092
+          volumeMounts:
+            - name: ca-secret
+              mountPath: /etc/wolfee-watcher/ca
+              readOnly: true
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 8092
+              scheme: HTTPS
+          resources:
+            {{- toYaml $.Values.certServer.resources | nindent 12 }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+        {{- end }}
       volumes:
         - name: ca-secret
           secret:
@@ -82,6 +111,11 @@ spec:
       port: 8090
       targetPort: 8090
       protocol: TCP
+    {{- if .Values.certServer.federationTLSImage }}
+    - name: https
+      port: 8092
+      targetPort: 8092
+    {{- end }}
 ---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
@@ -104,4 +138,13 @@ spec:
       ports:
         - port: 8090
           protocol: TCP
+    {{- if .Values.certServer.federationTLSImage }}
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: kvisior-edge
+      ports:
+        - port: 8092
+          protocol: TCP
+    {{- end }}
 {{- end }}

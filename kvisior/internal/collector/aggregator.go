@@ -145,7 +145,10 @@ func (a *Aggregator) pollAnomaly(ctx context.Context) {
 	}
 	a.anomalyErrN = 0
 	for _, raw := range resp.Events {
-		a.hub.Publish(hub.Event{Type: "anomaly_event", Data: raw})
+		if err := a.hub.Publish(hub.Event{Type: "anomaly_event", Data: raw}); err != nil {
+			log.Printf("[collector/anomaly] journal failed, cursor retained: %v", err)
+			return
+		}
 		var ev struct {
 			ID string `json:"id"`
 		}

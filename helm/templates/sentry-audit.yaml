@@ -9,6 +9,8 @@ metadata:
     app.kubernetes.io/name: sentry-audit
 spec:
   replicas: {{ .Values.sentryAudit.replicaCount }}
+  strategy:
+    type: Recreate
   selector:
     matchLabels:
       app.kubernetes.io/name: sentry-audit
@@ -21,6 +23,8 @@ spec:
       securityContext:
         runAsNonRoot: true
         runAsUser: 65534
+      initContainers:
+        {{- include "kvisior.deliveryInit" . | nindent 8 }}
       containers:
         - name: sentry-audit
           image: "{{ include "kvisior.image" .Values.sentryAudit.image }}"
@@ -32,7 +36,23 @@ spec:
             - containerPort: 8080
               name: api
               protocol: TCP
+          volumeMounts:
+            - name: delivery
+              mountPath: /var/lib/wolfee-delivery
+            {{- with .Values.sentryAudit.webhookClientAuth }}
+            - name: webhook-client-ca
+              mountPath: /etc/sentry-webhook-client-ca
+              readOnly: true
+            {{- end }}
           env:
+            - name: DELIVERY_SPOOL_DIR
+              value: /var/lib/wolfee-delivery
+            {{- with .Values.sentryAudit.webhookClientAuth }}
+            - name: WEBHOOK_CLIENT_CA_FILE
+              value: /etc/sentry-webhook-client-ca/ca.crt
+            - name: WEBHOOK_CLIENT_COMMON_NAME
+              value: {{ required "sentryAudit.webhookClientAuth.commonName required" .commonName | quote }}
+            {{- end }}
             - name: CERT_SERVER_ADDR
               value: {{ .Values.global.certServerAddr | quote }}
             - name: MTLS_REQUIRED
@@ -70,6 +90,15 @@ spec:
             readOnlyRootFilesystem: true
             capabilities:
               drop: ["ALL"]
+      volumes:
+        - name: delivery
+          persistentVolumeClaim:
+            claimName: delivery-sentry-audit
+        {{- with .Values.sentryAudit.webhookClientAuth }}
+        - name: webhook-client-ca
+          secret:
+            secretName: {{ required "sentryAudit.webhookClientAuth.caSecret required" .caSecret | quote }}
+        {{- end }}
 ---
 apiVersion: v1
 kind: Service

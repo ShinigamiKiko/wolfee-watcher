@@ -105,6 +105,8 @@ export function AuditDetail({ v, onClose }) {
         {kv('User',      v.user)}
         {kv('Groups',    v.groups?.join(', '))}
         {kv('Source IPs', v.sourceIPs?.join(', '))}
+        {kv('Client', v.userAgent)}
+        {kv('Source', v.source)}
         {kv('Resource',  v.resource)}
         {kv('Name',      v.name)}
         {kv('Namespace', v.ns)}

@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"os"
+	"sort"
 	"sync"
 	"time"
 
@@ -19,12 +21,28 @@ const (
 )
 
 type FileEntry struct {
-	Path      string `json:"path"`
-	Op        string `json:"op"`
-	Size      int64  `json:"size"`
-	Mtime     string `json:"mtime"`
-	SHA256    string `json:"sha256,omitempty"`
-	SnappedAt string `json:"snapped_at"`
+	Path      string        `json:"path"`
+	Op        string        `json:"op"`
+	Size      int64         `json:"size"`
+	Mtime     string        `json:"mtime"`
+	SHA256    string        `json:"sha256,omitempty"`
+	SnappedAt string        `json:"snapped_at"`
+	Metadata  *FileMetadata `json:"metadata,omitempty"`
+}
+
+type FileMetadata struct {
+	Mode          uint32 `json:"mode"`
+	UID           uint32 `json:"uid"`
+	GID           uint32 `json:"gid"`
+	Ctime         string `json:"ctime"`
+	Inode         uint64 `json:"inode"`
+	Device        uint64 `json:"device"`
+	Links         uint64 `json:"links"`
+	Type          string `json:"type"`
+	SymlinkTarget string `json:"symlink_target,omitempty"`
+	XattrHash     string `json:"xattr_hash,omitempty"`
+	OverlayOpaque bool   `json:"overlay_opaque,omitempty"`
+	Whiteout      bool   `json:"whiteout,omitempty"`
 }
 
 type Watcher struct {
@@ -33,16 +51,22 @@ type Watcher struct {
 	central        *CentralClient
 	client         kubernetes.Interface
 
-	mu      sync.RWMutex
-	watches map[string]*watchState
+	mu        sync.RWMutex
+	lifecycle sync.Mutex
+	watches   map[string]*watchState
+	stateDir  string
 }
 
 type watchState struct {
-	ns        string
-	pod       string
-	upperDir  string
-	startedAt time.Time
-	lastSnap  map[string]FileEntry
+	opMu        sync.Mutex
+	ns          string
+	pod         string
+	upperDir    string
+	upperDirs   map[string]string
+	startedAt   time.Time
+	lastSnap    map[string]FileEntry
+	pending     []FileEntry
+	pendingSnap map[string]FileEntry
 }
 
 func New(nodeName, containerdRoot string, central *CentralClient, client kubernetes.Interface) *Watcher {
@@ -52,11 +76,13 @@ func New(nodeName, containerdRoot string, central *CentralClient, client kuberne
 		central:        central,
 		client:         client,
 		watches:        make(map[string]*watchState),
+		stateDir:       os.Getenv("FORENSIC_STATE_DIR"),
 	}
 }
 
 func (w *Watcher) Run(ctx context.Context) {
 	log.Printf("[fswatch] started on node=%s poll=%s", w.nodeName, pollInterval)
+	w.pollAll(ctx)
 	ticker := time.NewTicker(pollInterval)
 	defer ticker.Stop()
 	for {
@@ -64,13 +90,15 @@ func (w *Watcher) Run(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			log.Printf("[fswatch] poll tick — checking %d watches", len(w.watches))
+			log.Printf("[fswatch] poll tick — checking %d watches", len(w.ActiveWatches()))
 			w.pollAll(ctx)
 		}
 	}
 }
 
 func (w *Watcher) StartWatch(ctx context.Context, ns, pod string) error {
+	w.lifecycle.Lock()
+	defer w.lifecycle.Unlock()
 	key := ns + "/" + pod
 
 	w.mu.Lock()
@@ -79,29 +107,39 @@ func (w *Watcher) StartWatch(ctx context.Context, ns, pod string) error {
 		return nil
 	}
 
-	upperDir, err := w.findUpperDir(ctx, ns, pod)
+	upperDirs, err := w.findAllUpperDirs(ctx, ns, pod)
 	if err != nil {
 		return fmt.Errorf("find upperdir for %s: %w", key, err)
 	}
-	state, entries, err := w.newWatchState(upperDir, ns, pod)
+	state, entries, err := w.newWatchState(upperDirs, ns, pod)
 	if err != nil {
 		return err
 	}
 	w.watches[key] = state
+	if err := w.saveState(state); err != nil {
+		delete(w.watches, key)
+		return fmt.Errorf("persist initial watch: %w", err)
+	}
 	w.persistWatch(ctx, key, ns, pod)
-	log.Printf("[fswatch] watching %s (upperDir=%s, baseline=%d files)", key, upperDir, len(entries))
+	log.Printf("[fswatch] watching %s (containers=%d, baseline=%d files)", key, len(upperDirs), len(entries))
 	return nil
 }
 
-func (w *Watcher) newWatchState(upperDir, ns, pod string) (*watchState, []FileEntry, error) {
+func (w *Watcher) newWatchState(upperDirs map[string]string, ns, pod string) (*watchState, []FileEntry, error) {
+	names := make([]string, 0, len(upperDirs))
+	for name := range upperDirs {
+		names = append(names, name)
+	}
+	sort.Strings(names)
 	state := &watchState{
 		ns:        ns,
 		pod:       pod,
-		upperDir:  upperDir,
+		upperDir:  upperDirs[names[0]],
+		upperDirs: upperDirs,
 		startedAt: time.Now(),
 		lastSnap:  make(map[string]FileEntry),
 	}
-	entries, err := w.snapDir(upperDir)
+	entries, err := w.snapContainers(upperDirs)
 	if err != nil {
 		return nil, nil, fmt.Errorf("initial snap: %w", err)
 	}
@@ -122,11 +160,24 @@ func (w *Watcher) persistWatch(ctx context.Context, key, ns, pod string) {
 	}
 }
 
-func (w *Watcher) StopWatch(ctx context.Context, ns, pod string) {
+func (w *Watcher) StopWatch(ctx context.Context, ns, pod string) error {
+	w.lifecycle.Lock()
+	defer w.lifecycle.Unlock()
 	key := ns + "/" + pod
 	w.mu.Lock()
+	s := w.watches[key]
 	delete(w.watches, key)
 	w.mu.Unlock()
+	if s != nil {
+		s.opMu.Lock()
+		defer s.opMu.Unlock()
+		if err := w.deleteState(ns, pod); err != nil {
+			w.mu.Lock()
+			w.watches[key] = s
+			w.mu.Unlock()
+			return fmt.Errorf("delete watch state %s: %w", key, err)
+		}
+	}
 	if w.central != nil {
 		opCtx, cancel := context.WithTimeout(ctx, pgOpTimeout)
 		defer cancel()
@@ -135,6 +186,7 @@ func (w *Watcher) StopWatch(ctx context.Context, ns, pod string) {
 		}
 	}
 	log.Printf("[fswatch] stopped watching %s", key)
+	return nil
 }
 
 func (w *Watcher) IsWatching(ns, pod string) bool {
@@ -156,6 +208,27 @@ func (w *Watcher) ActiveWatches() []string {
 
 func (w *Watcher) FindUpperDir(ctx context.Context, ns, pod string) (string, error) {
 	return w.findUpperDir(ctx, ns, pod)
+}
+
+func (w *Watcher) FindAllUpperDirs(ctx context.Context, ns, pod string) (map[string]string, error) {
+	return w.findAllUpperDirs(ctx, ns, pod)
+}
+
+func (w *Watcher) GetUpperDirs(ns, pod string) (map[string]string, error) {
+	w.mu.RLock()
+	defer w.mu.RUnlock()
+	s, ok := w.watches[ns+"/"+pod]
+	if !ok {
+		return nil, fmt.Errorf("not watching %s/%s", ns, pod)
+	}
+	dirs := make(map[string]string, len(s.upperDirs))
+	for name, dir := range s.upperDirs {
+		dirs[name] = dir
+	}
+	if len(dirs) == 0 && s.upperDir != "" {
+		dirs["legacy"] = s.upperDir
+	}
+	return dirs, nil
 }
 
 func (w *Watcher) GetUpperDir(ns, pod string) (string, error) {

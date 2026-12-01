@@ -8,9 +8,11 @@ import (
 	"os"
 	"os/signal"
 	"syscall"
+	"time"
 
 	"github.com/wolfee-watcher/pkg/logging"
 	"github.com/wolfee-watcher/sentry-audit/internal/alerter"
+	"github.com/wolfee-watcher/sentry-audit/internal/auditlog"
 	"github.com/wolfee-watcher/sentry-audit/internal/selfregister"
 	"github.com/wolfee-watcher/sentry-audit/internal/server"
 	"github.com/wolfee-watcher/sentry-audit/internal/store"
@@ -23,6 +25,37 @@ func main() {
 	logging.Setup("sentry-audit")
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer cancel()
+	if os.Getenv("AUDIT_LOG_READER") == "true" {
+		if os.Getenv("DELIVERY_SPOOL_DIR") == "" {
+			slog.Error("audit_reader_spool_required")
+			os.Exit(1)
+		}
+		fwd := webhook.NewAuditLogForwarder(os.Getenv("KVISIOR_PUSH_URL"), os.Getenv("INTERNAL_PUSH_SECRET"), nil)
+		if fwd == nil {
+			slog.Error("audit_reader_forwarder_required")
+			os.Exit(1)
+		}
+		defer fwd.Close()
+		go func() {
+			ticker := time.NewTicker(30 * time.Second)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case <-ticker.C:
+					stats := fwd.Stats()
+					slog.Info("audit_log_delivery_backlog", "records", stats.Records, "bytes", stats.Bytes, "oldest_seconds", stats.OldestAgeSeconds, "error", stats.Error)
+				}
+			}
+		}()
+		reader := &auditlog.Reader{Path: os.Getenv("AUDIT_LOG_PATH"), StateDir: os.Getenv("AUDIT_LOG_STATE_DIR"), Forwarder: fwd, StartAtEnd: os.Getenv("AUDIT_LOG_START_AT_END") == "true"}
+		if err := reader.Run(ctx); err != nil {
+			slog.Error("audit_reader_failed", "error", err)
+			os.Exit(1)
+		}
+		return
+	}
 
 	slog.Info("service_starting",
 		"component", "sentry-audit/main",

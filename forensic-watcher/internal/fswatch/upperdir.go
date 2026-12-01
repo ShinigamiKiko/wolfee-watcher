@@ -41,6 +41,26 @@ func (w *Watcher) findUpperDir(ctx context.Context, ns, pod string) (string, err
 	return upperDir, nil
 }
 
+// findAllUpperDirs resolves every running application or ephemeral container.
+func (w *Watcher) findAllUpperDirs(ctx context.Context, ns, pod string) (map[string]string, error) {
+	p, err := w.client.CoreV1().Pods(ns).Get(ctx, pod, metav1.GetOptions{})
+	if err != nil { return nil, err }
+	if p.Spec.NodeName != w.nodeName { return nil, fmt.Errorf("pod %s/%s is on node %s, not %s", ns, pod, p.Spec.NodeName, w.nodeName) }
+	base := filepath.Join(w.containerdRoot, "io.containerd.snapshotter.v1.overlayfs", "snapshots")
+	result := make(map[string]string)
+	statuses := append(append([]corev1.ContainerStatus(nil), p.Status.ContainerStatuses...), p.Status.EphemeralContainerStatuses...)
+	for _, cs := range statuses {
+		if cs.State.Running == nil || cs.ContainerID == "" { continue }
+		id := strings.TrimPrefix(cs.ContainerID, "containerd://")
+		if !isValidContainerID(id) { return nil, fmt.Errorf("invalid container ID for %s", cs.Name) }
+		dir, err := findUpperDirFromHostMounts(id, w.containerdRoot, base)
+		if err != nil { return nil, fmt.Errorf("resolve %s: %w", cs.Name, err) }
+		result[cs.Name] = dir
+	}
+	if len(result) == 0 { return nil, fmt.Errorf("no running containers in %s/%s", ns, pod) }
+	return result, nil
+}
+
 func isValidContainerID(id string) bool {
 	if len(id) < 12 || len(id) > 128 {
 		return false

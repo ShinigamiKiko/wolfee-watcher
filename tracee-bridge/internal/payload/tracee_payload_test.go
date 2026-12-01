@@ -40,3 +40,17 @@ func TestParseTraceePayloadStream_Invalid(t *testing.T) {
 		t.Fatal("expected error for invalid payload")
 	}
 }
+
+func TestPayloadKeepsUnknownSourceFieldsAndRejectsTruncation(t *testing.T) {
+	raw := `{"timestamp":1,"eventName":"connect","futureField":{"threadId":123}}`
+	events, err := ParseTraceePayloadStream(strings.NewReader(raw), 1024)
+	if err != nil || len(events) != 1 || !strings.Contains(string(events[0].Original), "futureField") {
+		t.Fatal("source fields lost", err)
+	}
+	if _, err := ParseTraceePayloadStream(strings.NewReader(raw), 20); err == nil {
+		t.Fatal("oversized input must not be partially acknowledged")
+	}
+	if _, err := ParseTraceePayloadStream(strings.NewReader(raw+` {}`), 1024); err == nil {
+		t.Fatal("trailing payload must not be ignored")
+	}
+}

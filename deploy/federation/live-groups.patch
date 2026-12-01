@@ -1,0 +1,33 @@
+--- a/kvisior/src/context/BridgeContext.jsx
++++ b/kvisior/src/context/BridgeContext.jsx
+@@ -87,4 +87,8 @@
+     setEvents(prev => {
+-      const byId = new Map(prev.map(e => [e.id ?? e.ts, e]));
+-      for (const e of pending) byId.set(e.id ?? e.ts, e);
++      const key = e => e.forensicGroup ?? e.id ?? e.ts;
++      const byId = new Map(prev.map(e => [key(e), e]));
++      for (const e of pending) {
++        const id = key(e);
++        if (!e.forensicGroup || (e.repeatCount ?? 1) >= (byId.get(id)?.repeatCount ?? 1)) byId.set(id, e);
++      }
+       return [...byId.values()].sort((a, b) => b._tsMs - a._tsMs).slice(0, MAX_EVENTS);
+--- a/kvisior/src/pages/forensics/PodDetail.jsx
++++ b/kvisior/src/pages/forensics/PodDetail.jsx
+@@ -1,2 +1,3 @@
+ import { apiFetch } from '../../data/cluster';
++import { useBridge } from '../../context/BridgeContext';
+ import { useState, useMemo, useEffect } from 'react';
+@@ -36,2 +37,3 @@
+ export function PodDetail({ pod, allEvents = [], activeWatches = [], getSev, onEventsCleared }) {
++  const { events: liveEvents } = useBridge();
+   const [windowH, setWindowH] = useState(24);
+@@ -262,3 +264,3 @@
+     const now = Date.now();
+-    const binary = [...allEvents, ...pulled.events].filter(e => {
++    const binary = [...allEvents, ...pulled.events, ...liveEvents.filter(e => e.forensicGroup)].filter(e => {
+       if (e.pod !== pName || e.namespace !== pNS) return false;
+@@ -277,3 +279,3 @@
+     return dedupRuntimeEvents([...binary, ...watch]);
+-  }, [allEvents, pulled.events, pName, pNS, pUID, pContainerID, windowH, watchEvents]);
++  }, [allEvents, pulled.events, liveEvents, pName, pNS, pUID, pContainerID, windowH, watchEvents]);
+ 

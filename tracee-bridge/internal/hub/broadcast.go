@@ -1,42 +1,25 @@
 package hub
 
 import (
+	"context"
 	"encoding/json"
 	"log/slog"
-	"sync/atomic"
-	"time"
 
 	"github.com/twmb/franz-go/pkg/kgo"
 
 	"github.com/wolfee-watcher/tracee-bridge/internal/mapper"
 )
 
-const kafkaProduceErrorLogEvery = time.Minute
-
-var lastKafkaProduceErrorLog atomic.Int64
-
 func (h *Hub) Broadcast(ev *mapper.UIEvent) {
+	if err := h.Publish(h.ctx, ev); err != nil {
+		slog.Warn("kafka_produce_failed", "error", err)
+	}
+}
+
+// Publish returns only after Kafka acknowledges the record. Callers retain their
+// durable input until this succeeds. Content-based suppression belongs in UI.
+func (h *Hub) Publish(ctx context.Context, ev *mapper.UIEvent) error {
 	h.cntReceived.Add(1)
-	if !alwaysPass[ev.Syscall] && !isLSMHook(ev.Syscall) && ev.Execpath == "" && ev.Cmdline == "" {
-		h.cntDropped.Add(1)
-		return
-	}
-	if ev.Pod != "" {
-		key := dedupKey(ev)
-		h.dedupMu.Lock()
-		now := time.Now()
-		if now.Sub(h.dedup[key]) < dedupTTL {
-			h.dedupMu.Unlock()
-			h.cntDedup.Add(1)
-			return
-		}
-		h.dedup[key] = now
-		if len(h.dedup) > 5000 {
-			h.dedup = make(map[string]time.Time)
-		}
-		h.dedupMu.Unlock()
-	}
-	h.cntPassed.Add(1)
 	data, err := json.Marshal(ev)
 	if err != nil {
 		slog.Warn("event_marshal_failed",
@@ -44,30 +27,30 @@ func (h *Hub) Broadcast(ev *mapper.UIEvent) {
 			"error", err,
 			"namespace", ev.Namespace,
 			"pod", ev.Pod)
-		return
+		return err
 	}
-
-	h.producer.Produce(h.ctx, &kgo.Record{Value: data, Key: []byte(ev.Namespace + "/" + ev.Pod)}, func(_ *kgo.Record, err error) {
-		if err != nil && h.ctx.Err() == nil {
-			dropped := h.cntDropped.Add(1)
-			if shouldLogKafkaProduceError() {
-				slog.Warn("kafka_produce_failed",
-					"component", "tracee-bridge/hub",
-					"topic", h.kafkaTopic,
-					"error", err,
-					"dropped_total", dropped)
-			}
-		}
-	})
+	err = h.writeRecords(ctx, &kgo.Record{Value: data, Key: []byte(ev.Namespace + "/" + ev.Pod)})
+	if err == nil {
+		h.cntPassed.Add(1)
+	}
+	return err
 }
 
-func shouldLogKafkaProduceError() bool {
-	now := time.Now()
-	last := lastKafkaProduceErrorLog.Load()
-	if last != 0 && now.Sub(time.Unix(0, last)) < kafkaProduceErrorLogEvery {
-		return false
+func (h *Hub) PublishBatch(ctx context.Context, events []*mapper.UIEvent) error {
+	records := make([]*kgo.Record, 0, len(events))
+	for _, ev := range events {
+		data, err := json.Marshal(ev)
+		if err != nil {
+			return err
+		}
+		records = append(records, &kgo.Record{Value: data, Key: []byte(ev.Namespace + "/" + ev.Pod)})
 	}
-	return lastKafkaProduceErrorLog.CompareAndSwap(last, now.UnixNano())
+	h.cntReceived.Add(int64(len(records)))
+	if err := h.writeRecords(ctx, records...); err != nil {
+		return err
+	}
+	h.cntPassed.Add(int64(len(records)))
+	return nil
 }
 
 func (h *Hub) sendToClient(c *client, data []byte) {
@@ -89,17 +72,9 @@ func (h *Hub) sendToClient(c *client, data []byte) {
 	}
 }
 
-func dedupKey(ev *mapper.UIEvent) string {
-	switch {
-	case ev.Cmdline != "":
-		return ev.Pod + ":" + ev.Syscall + ":" + ev.Process + ":" + ev.Cmdline
-	case ev.Execpath != "":
-		return ev.Pod + ":" + ev.Syscall + ":" + ev.Process + ":" + ev.Execpath
-	case ev.Process != "":
-		return ev.Pod + ":" + ev.Syscall + ":" + ev.Process
-	case ev.Syscall != "":
-		return ev.Pod + ":" + ev.Syscall
-	default:
-		return ev.Pod
+func (h *Hub) writeRecords(ctx context.Context, records ...*kgo.Record) error {
+	if h.produceRecords != nil {
+		return h.produceRecords(ctx, records...)
 	}
+	return h.producer.ProduceSync(ctx, records...).FirstErr()
 }

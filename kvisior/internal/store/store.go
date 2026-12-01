@@ -67,12 +67,24 @@ func Fingerprint(ruleID, ns, pod string, ts time.Time) string {
 	return fmt.Sprintf("%x", h[:12])
 }
 
+// Keep existing fingerprints when no node is supplied, so existing callers and
+// historical acknowledgements retain their identity.
+func FingerprintOnNode(ruleID, ns, pod, node string, ts time.Time) string {
+	if node == "" {
+		return Fingerprint(ruleID, ns, pod, ts)
+	}
+	bucket := ts.Truncate(time.Hour).Unix()
+	h := sha256.Sum256([]byte(fmt.Sprintf("%s\x00%s\x00%s\x00%s\x00%d", ruleID, ns, pod, node, bucket)))
+	return fmt.Sprintf("%x", h[:12])
+}
+
 func (s *Store) WriteViolation(ctx context.Context, vtype, ruleID, ruleName, sev, ns, pod, fingerprint string, data json.RawMessage) {
 	_, err := s.pool.Exec(ctx,
-		`INSERT INTO kvisior_violations(vtype,rule_id,rule_name,sev,namespace,pod,fingerprint,data,last_seen)
-		 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,NOW())
+		`INSERT INTO kvisior_violations(vtype,rule_id,rule_name,sev,namespace,pod,fingerprint,data,last_seen,node)
+		 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,NOW(),COALESCE($8::jsonb->>'node',''))
 		 ON CONFLICT (fingerprint) WHERE fingerprint != '' DO UPDATE SET
 		    data      = EXCLUDED.data,
+		    node      = EXCLUDED.node,
 		    last_seen = NOW(),
 		    state = CASE
 		              WHEN kvisior_violations.state IN ('FP','ACK','DISMISSED')

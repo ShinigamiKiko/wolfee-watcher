@@ -2,6 +2,8 @@ package consumer
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/json"
 	"fmt"
 	"log"
 	"log/slog"
@@ -103,7 +105,7 @@ type Consumer struct {
 	processed atomic.Int64
 	anomalies atomic.Int64
 
-	lastRecordAt atomic.Int64
+	lastRecordAt  atomic.Int64
 	heartbeatOnce sync.Once
 
 	memfdMu   sync.Mutex
@@ -129,7 +131,8 @@ func New(ctx context.Context, brokers []string, topic string, pool *pgxpool.Pool
 		kgo.ConsumeTopics(topic),
 
 		kgo.ConsumeResetOffset(kgo.NewOffset().AtStart()),
-		kgo.AutoCommitInterval(5*time.Second),
+		kgo.DisableAutoCommit(),
+		kgo.BlockRebalanceOnPoll(),
 
 		kgo.OnPartitionsAssigned(func(_ context.Context, _ *kgo.Client, assigned map[string][]int32) {
 			slog.Info("kafka_partitions_assigned",
@@ -166,6 +169,7 @@ func New(ctx context.Context, brokers []string, topic string, pool *pgxpool.Pool
 		ctx:       ctx,
 	}
 	go c.cleanupMemfd()
+	go c.runOutbox(ctx)
 	return c
 }
 
@@ -235,23 +239,49 @@ func (c *Consumer) Run(ctx context.Context) error {
 				return ctx.Err()
 			case <-time.After(time.Second):
 			}
-			continue
 		}
 		fetches.EachRecord(func(r *kgo.Record) {
 			c.processed.Add(1)
 			c.lastRecordAt.Store(time.Now().UnixNano())
-			extID := fmt.Sprintf("%d:%d", r.Partition, r.Offset)
-			for _, a := range c.evaluateRaw(ctx, r.Value) {
-				if c.isDuplicate(a) {
-					continue
-				}
+			for i, a := range c.evaluateRaw(ctx, r.Value) {
+				extID := fmt.Sprintf("%s:%s:%d", sourceIdentity(r), a.Kind, i)
 				c.anomalies.Add(1)
-				c.emit(ctx, a, extID)
+				for ctx.Err() == nil {
+					if err := c.emit(ctx, a, extID); err == nil {
+						break
+					} else {
+						slog.Error("anomaly_persist_retry", "error", err, "source", extID)
+					}
+					select {
+					case <-ctx.Done():
+						return
+					case <-time.After(time.Second):
+					}
+				}
 			}
 		})
+		if ctx.Err() != nil {
+			c.kafka.AllowRebalance()
+			return ctx.Err()
+		}
+		if err := c.kafka.CommitUncommittedOffsets(ctx); err != nil {
+			slog.Warn("anomaly_commit_failed", "error", err)
+		}
+		c.kafka.AllowRebalance()
 	}
 }
 
 func (c *Consumer) Stats() (processed, anomalies int64) {
 	return c.processed.Load(), c.anomalies.Load()
+}
+
+func sourceIdentity(r *kgo.Record) string {
+	sum := sha256.Sum256(r.Value)
+	var event struct {
+		ID string `json:"id"`
+	}
+	if json.Unmarshal(r.Value, &event) == nil && event.ID != "" {
+		return r.Topic + ":" + event.ID
+	}
+	return fmt.Sprintf("%s:%x", r.Topic, sum[:])
 }

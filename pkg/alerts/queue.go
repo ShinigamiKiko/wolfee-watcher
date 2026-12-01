@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"os"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -29,15 +30,40 @@ type PushQueue[T any] struct {
 	backoff  time.Duration
 	drain    time.Duration
 	dropped  atomic.Int64
+	spool    *diskSpool[T]
+	wake     chan struct{}
 
 	errMu  sync.Mutex
 	lastEr time.Time
 }
 
+type QueueStats struct {
+	Records int `json:"records"`
+	Bytes int64 `json:"bytes"`
+	OldestAgeSeconds float64 `json:"oldest_age_seconds"`
+	Error string `json:"error,omitempty"`
+}
+
+// Stats reports durable backlog; capacity is bounded by available storage.
+func (q *PushQueue[T]) Stats() QueueStats {
+	if q == nil { return QueueStats{} }
+	if q.spool == nil { return QueueStats{Records: len(q.ch)} }
+	files, err := q.spool.files(); if err != nil { return QueueStats{Error: err.Error()} }
+	out := QueueStats{Records: len(files)}
+	var oldest time.Time
+	for _, file := range files {
+		info, err := os.Stat(file); if os.IsNotExist(err) { continue }; if err != nil { out.Error = err.Error(); continue }
+		out.Bytes += info.Size()
+		if oldest.IsZero() || info.ModTime().Before(oldest) { oldest = info.ModTime() }
+	}
+	if !oldest.IsZero() { out.OldestAgeSeconds = max(0, time.Since(oldest).Seconds()) }
+	return out
+}
+
 func NewPushQueue[T any](name string, capacity, maxBatch, attempts int, backoff, drainTimeout time.Duration,
 	deliver func(ctx context.Context, batch []T) bool) *PushQueue[T] {
 	stopCtx, stop := context.WithCancel(context.Background())
-	return &PushQueue[T]{
+	q := &PushQueue[T]{
 		name:     name,
 		ch:       make(chan T, capacity),
 		done:     make(chan struct{}),
@@ -48,7 +74,18 @@ func NewPushQueue[T any](name string, capacity, maxBatch, attempts int, backoff,
 		attempts: attempts,
 		backoff:  backoff,
 		drain:    drainTimeout,
+		wake:     make(chan struct{}, 1),
 	}
+	if base := os.Getenv("DELIVERY_SPOOL_DIR"); base != "" {
+		var err error
+		q.spool, err = openSpool[T](base, name)
+		if err != nil {
+			panic(fmt.Errorf("open durable queue %s: %w", name, err))
+		}
+		// Recovery starts even when no new events arrive after a restart.
+		q.once.Do(func() { go q.loop() })
+	}
+	return q
 }
 
 func (q *PushQueue[T]) OnDrop(fn func(batch []T)) {
@@ -58,9 +95,9 @@ func (q *PushQueue[T]) OnDrop(fn func(batch []T)) {
 	q.onDrop = fn
 }
 
-func (q *PushQueue[T]) Push(item T) {
+func (q *PushQueue[T]) Push(item T) error {
 	if q == nil {
-		return
+		return fmt.Errorf("delivery queue is not configured")
 	}
 	q.once.Do(func() { go q.loop() })
 	q.mu.Lock()
@@ -68,14 +105,29 @@ func (q *PushQueue[T]) Push(item T) {
 	if q.closed {
 		q.dropped.Add(1)
 		q.LogErrOnce("queue closed, dropping item")
-		return
+		return fmt.Errorf("queue %s is closed", q.name)
+	}
+	if q.spool != nil {
+		if err := q.spool.push(item); err != nil {
+			return fmt.Errorf("persist %s: %w", q.name, err)
+		}
+		select {
+		case q.wake <- struct{}{}:
+		default:
+		}
+		return nil
 	}
 	select {
 	case q.ch <- item:
 	default:
 		q.dropped.Add(1)
 		q.LogErrOnce("queue full, dropping item")
+		if q.onDrop != nil {
+			q.onDrop([]T{item})
+		}
+		return fmt.Errorf("queue %s is full", q.name)
 	}
+	return nil
 }
 
 func (q *PushQueue[T]) Close() {
@@ -105,6 +157,10 @@ func (q *PushQueue[T]) Close() {
 
 func (q *PushQueue[T]) loop() {
 	defer close(q.done)
+	if q.spool != nil {
+		q.diskLoop()
+		return
+	}
 	for first := range q.ch {
 		if q.stopCtx.Err() != nil {
 			leftover := []T{first}
@@ -180,6 +236,10 @@ func (q *PushQueue[T]) Len() int {
 	if q == nil {
 		return 0
 	}
+	if q.spool != nil {
+		files, _ := q.spool.files()
+		return len(files)
+	}
 	return len(q.ch)
 }
 
@@ -198,6 +258,9 @@ func (q *PushQueue[T]) Dropped() int64 {
 }
 
 func (q *PushQueue[T]) LogErrOnce(format string, args ...interface{}) {
+	if q == nil {
+		return
+	}
 	q.errMu.Lock()
 	defer q.errMu.Unlock()
 	if time.Since(q.lastEr) < time.Minute {

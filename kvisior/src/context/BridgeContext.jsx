@@ -3,6 +3,8 @@ import { fetchStats, fetchComponents, fetchK8sMetrics, fetchKafkaStats } from '.
 import { reconcileRules } from '../data/syscalls';
 import { matchAuditEvents } from '../pages/violations/auditMatcher';
 import { useApp } from './AppContext';
+import { useLocation } from 'react-router-dom';
+import { createStreamRequest, rememberStreamCursor } from './streamRequest.mjs';
 
 const BridgeCtx = createContext(null);
 export const useBridge = () => useContext(BridgeCtx);
@@ -17,6 +19,9 @@ function pushCapped(arr, item) {
 
 export function BridgeProvider({ children }) {
   const { toast } = useApp();
+  const location = useLocation();
+  const streamCursors = useRef({ full: '', sensor: '' });
+  const streamScope = location.pathname === '/forensics' ? 'sensor' : 'full';
   const [connected,       setConnected]       = useState(false);
   const [events,          setEvents]          = useState([]);
   const [violations,      setViolations]      = useState([]);
@@ -44,10 +49,43 @@ export function BridgeProvider({ children }) {
     let delay = 2_000;
     let alive = true;
     let errorCount = 0;
+    const streamRequest = createStreamRequest(location.pathname, streamCursors.current);
+    let cursor = streamCursors.current[streamRequest.mode] || '';
+    let pendingRuntime = [];
+    let pendingAudit = [];
+    const seenHoney = new Set();
+    const runtimeKey = e => typeof e.id === 'string' ? e.id : JSON.stringify([e.id, e.ts, e.node, e.containerId, e.syscall, e.args]);
+    const flushRuntime = () => {
+      if (!pendingRuntime.length) return;
+      const batch = pendingRuntime;
+      pendingRuntime = [];
+      setEvents(prev => {
+        const byId = new Map(prev.map(e => [runtimeKey(e), e]));
+        for (const item of batch) byId.set(runtimeKey(item), item);
+        return [...byId.values()].sort((a, b) => new Date(b.ts) - new Date(a.ts)).slice(0, MAX_EVENTS);
+      });
+    };
+    const flushAudit = () => {
+      if (!pendingAudit.length) return;
+      const batch = pendingAudit;
+      pendingAudit = [];
+      setAuditEvents(prev => {
+        const byId = new Map(prev.map(e => [e.id, e]));
+        for (const e of batch) byId.set(e.id, e);
+        return [...byId.values()].slice(-5_000);
+      });
+    };
+    const runtimeTimer = setInterval(flushRuntime, 100);
+    const auditTimer = setInterval(flushAudit, 100);
+
 
     const connect = () => {
       if (!alive) return;
-      es = new EventSource('/v1/stream');
+      const nextRequest = createStreamRequest(location.pathname, {
+        ...streamCursors.current,
+        [streamRequest.mode]: cursor,
+      });
+      es = new EventSource(nextRequest.url);
 
       es.onopen = () => {
         setConnected(true);
@@ -73,6 +111,10 @@ export function BridgeProvider({ children }) {
         let msg;
         try { msg = JSON.parse(ev.data); } catch { return; }
         const { type, data } = msg;
+        if (ev.lastEventId) {
+          cursor = ev.lastEventId;
+          streamCursors.current = rememberStreamCursor(streamCursors.current, streamRequest.mode, cursor);
+        }
         if (!data) return;
 
         if (localStorage.getItem('swSseDebug') === '1') {
@@ -91,13 +133,7 @@ export function BridgeProvider({ children }) {
               execpath:  data.execpath  || '—',
               cmdline:   data.cmdline   || '',
             };
-            setEvents(prev => {
-              const byId = new Map(prev.map(e => [e.id ?? e.ts, e]));
-              byId.set(normalized.id ?? normalized.ts, normalized);
-              return [...byId.values()]
-                .sort((a, b) => new Date(b.ts) - new Date(a.ts))
-                .slice(0, MAX_EVENTS);
-            });
+            pendingRuntime.push(normalized);
             break;
           }
 
@@ -125,11 +161,7 @@ export function BridgeProvider({ children }) {
 
           case 'audit_event': {
             if (!data.id) return;
-            setAuditEvents(prev => {
-              const byId = new Map(prev.map(e => [e.id, e]));
-              byId.set(data.id, data);
-              return [...byId.values()].slice(-5_000);
-            });
+            pendingAudit.push(data);
             break;
           }
 
@@ -165,18 +197,21 @@ export function BridgeProvider({ children }) {
           }
 
           case 'honeypot_event': {
+            const honeyKey = e => JSON.stringify([e.namespace, e.honeypotName, e.id || e]);
+            const key = honeyKey(data);
+            if (seenHoney.has(key)) break;
+            seenHoney.add(key);
             setHoneypotEvents(prev => {
-              const exists = prev.some(e =>
-                e.honeypotName === data.honeypotName &&
-                e.timestamp    === data.timestamp    &&
-                e.src_ip       === data.src_ip
-              );
-              if (exists) return prev;
+              if (prev.some(e => honeyKey(e) === key)) return prev;
               return [...prev, data].slice(-1_000);
             });
-            const svc  = data.server  || data.dest_port || '?';
-            const src  = data.src_ip  || '?';
-            toast('error', `Honeypot hit: ${data.honeypotName}`, `${src} → ${svc}`);
+            // Journal replay restores history; notifications describe recent hits.
+            const age = Date.now() - new Date(data.timestamp).getTime();
+            if (age >= 0 && age < 10_000) {
+              const svc = data.server || data.dest_port || '?';
+              const src = data.src_ip || '?';
+              toast('error', `Honeypot hit: ${data.honeypotName}`, `${src} -> ${svc}`);
+            }
             break;
           }
 
@@ -190,9 +225,13 @@ export function BridgeProvider({ children }) {
     return () => {
       alive = false;
       clearTimeout(retryTimer);
+      clearInterval(runtimeTimer);
+      clearInterval(auditTimer);
+      flushRuntime();
+      flushAudit();
       es?.close();
     };
-  }, []);
+  }, [streamScope]);
 
   useEffect(() => {
     const handler = () => setRulesVersion(v => v + 1);

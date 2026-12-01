@@ -71,7 +71,15 @@ func (s *Server) handleStats(w http.ResponseWriter, _ *http.Request) {
 		queryAvgMs = float64(queryLatencyNs) / float64(queryReqs) / float64(time.Millisecond)
 	}
 	queueLen := len(s.eventQueue)
+	if s.durableQueue != nil {
+		queueLen = s.durableQueue.Len()
+	}
 	queueCap := cap(s.eventQueue)
+	queueMode := "synchronous"
+	if s.durableQueue != nil {
+		queueCap = 0
+		queueMode = "disk"
+	}
 	queueFillPct := 0.0
 	if queueCap > 0 {
 		queueFillPct = float64(queueLen) / float64(queueCap) * 100.0
@@ -96,6 +104,8 @@ func (s *Server) handleStats(w http.ResponseWriter, _ *http.Request) {
 		"pg_mode":                s.hub.PGMode(),
 		"uptime_sec":             int64(time.Since(s.startTime).Seconds()),
 		"ingest_queue_len":       queueLen,
+		"ingest_queue_durable":   s.durableQueue.Stats(),
+		"ingest_queue_mode":      queueMode,
 		"ingest_queue_cap":       queueCap,
 		"ingest_queue_pct":       queueFillPct,
 		"ingest_workers":         s.ingestWorkers,
@@ -220,7 +230,7 @@ func (s *Server) handleEventsQuery(w http.ResponseWriter, r *http.Request) {
 	}
 	resCh := make(chan queryResult, 1)
 	go func() {
-		raw, truncated, err := s.hub.GetWindowHistory(hours, limit)
+		raw, truncated, err := s.hub.GetWindowHistory(ctx, hours, limit, nsFilter, podFilter, containerFilter)
 		resCh <- queryResult{raw: raw, truncated: truncated, err: err}
 	}()
 

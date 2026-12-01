@@ -5,7 +5,9 @@ import (
 	"flag"
 	"log/slog"
 	"os"
+	"os/signal"
 	"strings"
+	"syscall"
 
 	"github.com/wolfee-watcher/pkg/env"
 	"github.com/wolfee-watcher/pkg/logging"
@@ -39,7 +41,8 @@ func main() {
 		"postgres_configured", *pgDSN != "",
 		"kvisior_configured", true)
 
-	ctx := context.Background()
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
 	h := hub.New(ctx, strings.Split(*brokers, ","), *topic, *pgDSN)
 	srv := server.New(ctx, h, *addr)
 

@@ -5,7 +5,7 @@ COPY pkg/ ./pkg/
 COPY cert-server/go.work.docker ./go.work
 WORKDIR /repo/cert-server
 RUN rm -rf vendor/
-RUN CGO_ENABLED=0 GOOS=linux go build -ldflags="-s -w" -o /cert-server ./cmd/
+RUN --mount=type=cache,target=/root/.cache/go-build --mount=type=cache,target=/go/pkg/mod GOMAXPROCS=2 CGO_ENABLED=0 GOOS=linux go build -p 2 -ldflags="-s -w" -o /cert-server ./cmd/
 
 FROM alpine:3.19 AS ca-certs
 RUN apk add --no-cache ca-certificates

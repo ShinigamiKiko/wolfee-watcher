@@ -17,6 +17,7 @@ const (
 	EventKindExec        EventKind = "exec"
 	EventKindAttach      EventKind = "attach"
 	EventKindPortForward EventKind = "portforward"
+	EventKindProxy       EventKind = "proxy"
 	EventKindUnknown     EventKind = "unknown"
 )
 
@@ -27,6 +28,8 @@ type AuditEvent struct {
 	User      string   `json:"user"`
 	Groups    []string `json:"groups"`
 	SourceIPs []string `json:"sourceIPs,omitempty"`
+	UserAgent string   `json:"userAgent,omitempty"`
+	Source    string   `json:"source,omitempty"`
 
 	Kind      EventKind `json:"kind"`
 	Resource  string    `json:"resource"`
@@ -37,8 +40,11 @@ type AuditEvent struct {
 	Commands  []string `json:"commands,omitempty"`
 	Ports     []int32  `json:"ports,omitempty"`
 
-	Allowed    bool  `json:"allowed"`
-	StatusCode int32 `json:"statusCode,omitempty"`
+	Allowed      bool   `json:"allowed"`
+	StatusCode   int32  `json:"statusCode,omitempty"`
+	Stage        string `json:"stage"`
+	OutcomeKnown bool   `json:"outcomeKnown"`
+	DryRun       bool   `json:"dryRun"`
 }
 
 func decodeKind(op admissionv1.Operation, resourceKind, subResource string) EventKind {
@@ -51,6 +57,8 @@ func decodeKind(op admissionv1.Operation, resourceKind, subResource string) Even
 			return EventKindAttach
 		case "portforward":
 			return EventKindPortForward
+		case "proxy":
+			return EventKindProxy
 		}
 
 		switch resourceKind {
@@ -60,6 +68,8 @@ func decodeKind(op admissionv1.Operation, resourceKind, subResource string) Even
 			return EventKindAttach
 		case "PodPortForwardOptions":
 			return EventKindPortForward
+		case "PodProxyOptions":
+			return EventKindProxy
 		}
 		return EventKindUnknown
 	}
@@ -76,15 +86,19 @@ func decodeKind(op admissionv1.Operation, resourceKind, subResource string) Even
 
 func fromAdmissionRequest(req *admissionv1.AdmissionRequest) AuditEvent {
 	ev := AuditEvent{
-		ID:        string(req.UID),
-		Timestamp: time.Now().UTC(),
-		User:      req.UserInfo.Username,
-		Groups:    req.UserInfo.Groups,
-		Kind:      decodeKind(req.Operation, req.Kind.Kind, req.SubResource),
-		Resource:  req.Resource.Resource,
-		Namespace: req.Namespace,
-		Name:      req.Name,
-		Allowed:   true,
+		ID:           string(req.UID),
+		Timestamp:    time.Now().UTC(),
+		User:         req.UserInfo.Username,
+		Groups:       req.UserInfo.Groups,
+		Kind:         decodeKind(req.Operation, req.Kind.Kind, req.SubResource),
+		Resource:     req.Resource.Resource,
+		Namespace:    req.Namespace,
+		Name:         req.Name,
+		Allowed:      true,
+		Stage:        "admission",
+		Source:       "admission",
+		OutcomeKnown: false,
+		DryRun:       req.DryRun != nil && *req.DryRun,
 	}
 
 	if ev.Kind == EventKindExec || ev.Kind == EventKindAttach {

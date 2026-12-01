@@ -1,21 +1,22 @@
 import { useState, useMemo } from 'react';
 import { podName, podNS, podContainers } from '../../utils/format';
 
-export function PodList({ ns, pods, allEvents, getSev, onSelect }) {
+export function PodList({ ns, pods, summaries, onSelect }) {
   const [search, setSearch] = useState('');
+  const summaryByKey = useMemo(() => new Map(
+    summaries.map(e => [`${e.namespace}/${e.pod}/${e.podUID || ''}`, e.count]),
+  ), [summaries]);
 
   const rows = useMemo(() => {
-    const cutoff = Date.now() - 24 * 60 * 60 * 1000;
     return pods
       .filter(p => podNS(p) === ns && (search === '' || podName(p).includes(search)))
       .map(p => {
         const pn   = podName(p);
-        const evts = allEvents.filter(e => e.pod === pn && e.namespace === ns && new Date(e.ts).getTime() >= cutoff);
-        const critical = evts.filter(e => getSev(e.syscall, e.execpath, e.process) === 'critical').length;
-        return { pod: p, name: pn, evts, critical, containers: podContainers(p) };
+        const count = summaryByKey.get(`${ns}/${pn}/${p.metadata?.uid || ''}`) || 0;
+        return { pod: p, name: pn, count, containers: podContainers(p) };
       })
-      .sort((a, b) => b.critical - a.critical || b.evts.length - a.evts.length);
-  }, [ns, pods, allEvents, search, getSev]);
+      .sort((a, b) => b.count - a.count);
+  }, [ns, pods, summaryByKey, search]);
 
   return (
     <div className="fns-podlist">
@@ -29,15 +30,15 @@ export function PodList({ ns, pods, allEvents, getSev, onSelect }) {
       </div>
       <table className="fns-ptable">
         <thead>
-          <tr><th>Pod name</th><th>Containers</th><th>Binaries / 24h</th><th>Critical</th></tr>
+          <tr><th>Pod name</th><th>Containers</th><th>Binaries / 24h</th></tr>
         </thead>
         <tbody>
           {rows.map(r => (
-            <tr key={r.name} className="fns-prow" onClick={() => onSelect(r.pod)}>
+            <tr key={`${r.name}/${r.pod.metadata?.uid || 'legacy'}`} className="fns-prow" onClick={() => onSelect(r.pod)}>
               <td>
                 <div className="fns-pname-wrap">
-                  <div className="fns-sdot fns-sdot--running" />
-                  <span className="fns-pname">{r.name}</span>
+                  {!r.pod._historical && <div className="fns-sdot fns-sdot--running" />}
+                  <span className="fns-pname">{r.name}{r.pod._historical ? (r.pod.metadata?.uid ? ' (история)' : ' (UID неизвестен)') : ''}</span>
                 </div>
               </td>
               <td>
@@ -49,19 +50,13 @@ export function PodList({ ns, pods, allEvents, getSev, onSelect }) {
                 </div>
               </td>
               <td>
-                <span className={`fns-sc ${r.evts.length > 100 ? 'fns-sc--high' : r.evts.length > 30 ? 'fns-sc--med' : 'fns-sc--low'}`}>
-                  {r.evts.length}
+                <span className={`fns-sc ${r.count > 100 ? 'fns-sc--high' : r.count > 30 ? 'fns-sc--med' : 'fns-sc--low'}`}>
+                  {r.count}
                 </span>
-              </td>
-              <td>
-                {r.critical > 0
-                  ? <span className="fns-crit-badge">⊗ {r.critical}</span>
-                  : <span className="fns-dim">—</span>
-                }
               </td>
             </tr>
           ))}
-          {rows.length === 0 && <tr><td colSpan={4} className="fns-empty">No pods found</td></tr>}
+          {rows.length === 0 && <tr><td colSpan={3} className="fns-empty">No pods found</td></tr>}
         </tbody>
       </table>
     </div>

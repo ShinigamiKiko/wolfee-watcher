@@ -1,5 +1,8 @@
 # tracee-bridge — fix: bounded queue вместо rate-limit на ingest
 
+> Historical implementation. Superseded by [durable event delivery](../docs/event-delivery.md):
+> HTTP 200 now follows durable acceptance, and queue overflow no longer bypasses enrichment.
+
 ## Проблема
 
 На `/tracee/event` стоял per-IP rate limiter (`TRACEE_INGEST_RATE_PER_MIN=6000`,

@@ -22,6 +22,7 @@ spec:
         runAsNonRoot: true
         runAsUser: 65534
       initContainers:
+        {{- include "kvisior.deliveryInit" . | nindent 8 }}
         {{- include "kvisior.waitForSchema" (dict "ctx" . "creds" .Values.postgres.serviceCredentials.anomaly) | nindent 8 }}
       containers:
         - name: detector
@@ -31,7 +32,12 @@ spec:
             - containerPort: 8080
               name: https
               protocol: TCP
+          volumeMounts:
+            - name: delivery
+              mountPath: /var/lib/wolfee-delivery
           env:
+            - name: DELIVERY_SPOOL_DIR
+              value: /var/lib/wolfee-delivery
             - name: DETECTOR_ADDR
               value: "0.0.0.0:8080"
             - name: POSTGRES_DSN
@@ -77,6 +83,10 @@ spec:
             readOnlyRootFilesystem: true
             capabilities:
               drop: ["ALL"]
+      volumes:
+        - name: delivery
+          persistentVolumeClaim:
+            claimName: delivery-anomaly-detector
 ---
 apiVersion: v1
 kind: Service

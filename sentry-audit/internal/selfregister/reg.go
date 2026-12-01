@@ -211,7 +211,7 @@ func generateCertPEM(dnsNames []string) (*CertBundle, []byte, []byte, error) {
 
 func Register(ctx context.Context, client kubernetes.Interface, caBundle []byte) error {
 	ignore := admissionv1.Ignore
-	none := admissionv1.SideEffectClassNone
+	noneOnDryRun := admissionv1.SideEffectClassNoneOnDryRun
 	svcRef := admissionv1.ServiceReference{
 		Namespace: namespace,
 		Name:      serviceName,
@@ -232,7 +232,7 @@ func Register(ctx context.Context, client kubernetes.Interface, caBundle []byte)
 
 				Name:                    "policyeval.wolfee-watcher.io",
 				AdmissionReviewVersions: []string{"v1"},
-				SideEffects:             &none,
+				SideEffects:             &noneOnDryRun,
 				FailurePolicy:           &ignore,
 				TimeoutSeconds:          &timeout,
 				ClientConfig: admissionv1.WebhookClientConfig{
@@ -316,7 +316,7 @@ func Register(ctx context.Context, client kubernetes.Interface, caBundle []byte)
 
 				Name:                    "k8sevents.wolfee-watcher.io",
 				AdmissionReviewVersions: []string{"v1"},
-				SideEffects:             &none,
+				SideEffects:             &noneOnDryRun,
 				FailurePolicy:           &ignore,
 				TimeoutSeconds:          &timeout,
 				ClientConfig: admissionv1.WebhookClientConfig{

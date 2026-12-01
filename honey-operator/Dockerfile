@@ -5,7 +5,7 @@ COPY pkg/ ./pkg/
 COPY honey-operator/go.work.docker ./go.work
 WORKDIR /repo/honey-operator
 RUN rm -rf vendor/
-RUN CGO_ENABLED=0 GOOS=linux go build -o /honey-operator ./cmd/operator
+RUN --mount=type=cache,target=/root/.cache/go-build --mount=type=cache,target=/go/pkg/mod GOMAXPROCS=2 CGO_ENABLED=0 GOOS=linux go build -p 2 -o /honey-operator ./cmd/operator
 
 FROM alpine:3.19
 RUN apk --no-cache add ca-certificates

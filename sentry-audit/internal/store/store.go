@@ -51,6 +51,10 @@ func (s *Store) GetSince(since string) (webhook.EventPage, error) {
 	if lastID == "" {
 		lastID = "0"
 	}
+	if sinceID >= s.nextID {
+		sinceID = 0
+		lastID = "0"
+	}
 	for _, e := range s.events {
 		if e.id <= sinceID || e.ts.Before(cutoff) {
 			continue

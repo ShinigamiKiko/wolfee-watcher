@@ -1,9 +1,10 @@
 package watcher
 
 import (
-	"bufio"
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"log"
 	"strings"
@@ -11,6 +12,7 @@ import (
 	"time"
 
 	k8sclient "github.com/wolfee-watcher/honey-operator/internal/k8s"
+	corev1 "k8s.io/api/core/v1"
 )
 
 type Event struct {
@@ -100,97 +102,186 @@ func (w *Watcher) poll(ctx context.Context) {
 		log.Printf("[watcher] list honeypot pods error: %v", err)
 		return
 	}
+	sem := make(chan struct{}, 2)
+	var wg sync.WaitGroup
 	for _, pod := range pods {
-		userName := pod.Labels["honeypot-name"]
-		if userName == "" {
-
-			userName = strings.TrimPrefix(pod.Name, "h-")
+		select {
+		case sem <- struct{}{}:
+		case <-ctx.Done():
+			wg.Wait()
+			return
 		}
-		ns := pod.Namespace
-		key := ns + "/" + userName
+		wg.Add(1)
+		go func(pod corev1.Pod) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			userName := pod.Labels["honeypot-name"]
+			if userName == "" {
 
-		raw, err := w.manager.Logs(ctx, userName, ns, 500)
-		if err != nil {
-			log.Printf("[watcher] logs error %s/%s: %v", ns, userName, err)
-			continue
-		}
-
-		w.mu.RLock()
-		lastSeen := w.seen[key]
-		w.mu.RUnlock()
-
-		newEvents, latestTS := parseNewEvents(raw, lastSeen)
-		if len(newEvents) == 0 {
-			continue
-		}
-
-		w.mu.Lock()
-		w.seen[key] = latestTS
-		w.mu.Unlock()
-
-		for _, ev := range newEvents {
-
-			log.Printf("[honeypot-hit] %s/%s server=%s action=%s status=%s src=%s:%s dst_port=%s",
-				ns, userName, ev.Server, ev.Action, ev.Status, ev.SrcIP, ev.SrcPort, ev.DestPort)
-			out := Event{
-				HoneypotName: userName,
-				Namespace:    ns,
-				Timestamp:    ev.Timestamp,
-				Server:       ev.Server,
-				SrcIP:        ev.SrcIP,
-				SrcPort:      ev.SrcPort,
-				DestIP:       ev.DestIP,
-				DestPort:     ev.DestPort,
-				Action:       ev.Action,
-				Status:       ev.Status,
-				Data:         ev.Data,
-				Username:     ev.Username,
-				Password:     ev.Password,
+				userName = strings.TrimPrefix(pod.Name, "h-")
 			}
-			b, err := json.Marshal(out)
+			ns := pod.Namespace
+			key := ns + "/" + userName
+			if pod.UID != "" {
+				key += "/" + string(pod.UID)
+			}
+
+			w.mu.RLock()
+			lastSeen := w.seen[key]
+			w.mu.RUnlock()
+			parser := newEventParser(lastSeen)
+			logCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+			err := w.manager.StreamLogs(logCtx, userName, ns, func(line []byte) error {
+				previousCursor := parser.cursor()
+				ev, ok := parser.parse(line)
+				if !ok {
+					return nil
+				}
+
+				log.Printf("[honeypot-hit] %s/%s server=%s action=%s status=%s src=%s:%s dst_port=%s",
+					ns, userName, ev.Server, ev.Action, ev.Status, ev.SrcIP, ev.SrcPort, ev.DestPort)
+				out := Event{
+					HoneypotName: userName,
+					Namespace:    ns,
+					Timestamp:    ev.Timestamp,
+					Server:       ev.Server,
+					SrcIP:        ev.SrcIP,
+					SrcPort:      ev.SrcPort,
+					DestIP:       ev.DestIP,
+					DestPort:     ev.DestPort,
+					Action:       ev.Action,
+					Status:       ev.Status,
+					Data:         ev.Data,
+					Username:     ev.Username,
+					Password:     ev.Password,
+				}
+				b, err := json.Marshal(out)
+				if err != nil {
+					parser = newEventParser(previousCursor)
+					return err
+				}
+				if err := w.broadcast(b); err != nil {
+					parser = newEventParser(previousCursor)
+					log.Printf("[watcher] event retained for retry: %v", err)
+					return err
+				}
+				return nil
+			})
+			cancel()
+			w.mu.Lock()
+			w.seen[key] = parser.cursor()
+			w.mu.Unlock()
 			if err != nil {
-				continue
+				log.Printf("[watcher] logs error %s/%s: %v", ns, userName, err)
+				return
 			}
-			w.broadcast(b)
-		}
+		}(pod)
 	}
+	wg.Wait()
 }
 
-func (w *Watcher) broadcast(payload []byte) {
-	w.fwd.forward(payload)
+func (w *Watcher) broadcast(payload []byte) error {
+	if err := w.fwd.forward(payload); err != nil {
+		return err
+	}
 	w.mu.RLock()
 	defer w.mu.RUnlock()
 	for ch := range w.subs {
 		select {
 		case ch <- payload:
 		default:
+			log.Printf("[watcher] dropped live SSE event: slow subscriber")
 		}
 	}
+	return nil
+}
+
+type eventCursor struct {
+	Timestamp string         `json:"timestamp"`
+	Counts    map[string]int `json:"counts"`
+}
+type eventParser struct {
+	old, latest eventCursor
+	observed    map[string]int
+	valid       bool
+}
+
+func newEventParser(lastSeen string) *eventParser {
+	old := eventCursor{Timestamp: lastSeen, Counts: map[string]int{}}
+	if strings.HasPrefix(lastSeen, "v1:") {
+		if err := json.Unmarshal([]byte(strings.TrimPrefix(lastSeen, "v1:")), &old); err != nil {
+			return &eventParser{}
+		}
+	}
+	latest := eventCursor{Timestamp: old.Timestamp, Counts: map[string]int{}}
+	for id, n := range old.Counts {
+		latest.Counts[id] = n
+	}
+	return &eventParser{old: old, latest: latest, observed: map[string]int{}, valid: true}
+}
+
+func (p *eventParser) parse(rawLine []byte) (rawEvent, bool) {
+	var ev rawEvent
+	if !p.valid {
+		return ev, false
+	}
+	line := strings.TrimSpace(string(rawLine))
+	if !strings.HasPrefix(line, "{") {
+		return ev, false
+	}
+	if err := json.Unmarshal([]byte(line), &ev); err != nil {
+		return ev, false
+	}
+	if ev.Action == "process" && ev.SrcIP == "0.0.0.0" {
+		return ev, false
+	}
+	if ev.Timestamp == "" || ev.Timestamp < p.old.Timestamp {
+		return ev, false
+	}
+	canonical, err := json.Marshal(ev)
+	if err != nil {
+		return ev, false
+	}
+	sum := sha256.Sum256(canonical)
+	id := hex.EncodeToString(sum[:])
+	if ev.Timestamp == p.old.Timestamp {
+		p.observed[id]++
+		if p.observed[id] <= p.old.Counts[id] {
+			return ev, false
+		}
+	}
+	if ev.Timestamp > p.latest.Timestamp {
+		p.latest.Timestamp = ev.Timestamp
+		p.latest.Counts = map[string]int{}
+	}
+	if ev.Timestamp == p.latest.Timestamp {
+		p.latest.Counts[id]++
+	}
+	return ev, true
+}
+
+func (p *eventParser) cursor() string {
+	b, err := json.Marshal(p.latest)
+	if err != nil {
+		return ""
+	}
+	return "v1:" + string(b)
 }
 
 func parseNewEvents(raw []byte, lastSeen string) ([]rawEvent, string) {
 	var events []rawEvent
-	latestTS := lastSeen
-
-	scanner := bufio.NewScanner(bytes.NewReader(raw))
-	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
-		if !strings.HasPrefix(line, "{") {
+	p := newEventParser(lastSeen)
+	if !p.valid {
+		return nil, lastSeen
+	}
+	for _, rawLine := range bytes.Split(raw, []byte{'\n'}) {
+		if len(rawLine) > 16<<20 {
+			log.Printf("[watcher] skipped oversized log record: %d bytes", len(rawLine))
 			continue
 		}
-		var ev rawEvent
-		if err := json.Unmarshal([]byte(line), &ev); err != nil {
-			continue
-		}
-		if ev.Action == "process" && ev.SrcIP == "0.0.0.0" {
-			continue
-		}
-		if lastSeen == "" || ev.Timestamp > lastSeen {
+		if ev, ok := p.parse(rawLine); ok {
 			events = append(events, ev)
-			if ev.Timestamp > latestTS {
-				latestTS = ev.Timestamp
-			}
 		}
 	}
-	return events, latestTS
+	return events, p.cursor()
 }

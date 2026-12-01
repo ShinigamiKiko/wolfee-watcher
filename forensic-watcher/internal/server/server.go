@@ -4,6 +4,7 @@ import (
 	"archive/tar"
 	"compress/gzip"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -11,10 +12,13 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync/atomic"
 	"syscall"
 	"time"
+
+	"golang.org/x/sys/unix"
 
 	"github.com/wolfee-watcher/forensic-watcher/internal/fswatch"
 	"github.com/wolfee-watcher/pkg/mtls"
@@ -90,7 +94,10 @@ func (s *Server) Run(ctx context.Context) error {
 			http.Error(w, "use /unwatch/{ns}/{pod}", http.StatusBadRequest)
 			return
 		}
-		s.watcher.StopWatch(r.Context(), ns, pod)
+		if err := s.watcher.StopWatch(r.Context(), ns, pod); err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
 		json.NewEncoder(w).Encode(map[string]any{"ok": true})
 	})
 
@@ -123,13 +130,13 @@ func (s *Server) Run(ctx context.Context) error {
 			return
 		}
 
-		var upperDir string
+		var upperDirs map[string]string
 		var err error
 		log.Printf("[forensic] TAR request ns=%s pod=%s watching=%v", ns, pod, s.watcher.IsWatching(ns, pod))
 		if s.watcher.IsWatching(ns, pod) {
-			upperDir, err = s.watcher.GetUpperDir(ns, pod)
+			upperDirs, err = s.watcher.GetUpperDirs(ns, pod)
 		} else {
-			upperDir, err = s.watcher.FindUpperDir(r.Context(), ns, pod)
+			upperDirs, err = s.watcher.FindAllUpperDirs(r.Context(), ns, pod)
 		}
 		if err != nil {
 			log.Printf("[forensic] TAR upperDir error ns=%s pod=%s: %v", ns, pod, err)
@@ -137,13 +144,13 @@ func (s *Server) Run(ctx context.Context) error {
 			json.NewEncoder(w).Encode(map[string]any{"error": err.Error()})
 			return
 		}
-		log.Printf("[forensic] TAR streaming upperDir=%s", upperDir)
+		log.Printf("[forensic] TAR streaming containers=%d", len(upperDirs))
 
 		filename := fmt.Sprintf("fs-diff-%s-%s-%d.tar.gz", ns, pod, time.Now().Unix())
 		w.Header().Set("Content-Type", "application/gzip")
 		w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, filename))
 
-		if err := streamTar(r.Context(), w, upperDir); err != nil {
+		if err := streamTarRoots(r.Context(), w, upperDirs); err != nil {
 			log.Printf("[forensic] TAR stream error ns=%s pod=%s: %v", ns, pod, err)
 		} else {
 			log.Printf("[forensic] TAR done ns=%s pod=%s", ns, pod)
@@ -227,82 +234,190 @@ var skipDirs = []string{
 const maxTarFileBytes = 128 << 20
 
 func streamTar(ctx context.Context, w io.Writer, upperDir string) error {
+	return streamTarRoots(ctx, w, map[string]string{"": upperDir})
+}
+
+func streamTarRoots(ctx context.Context, w io.Writer, roots map[string]string) error {
 	gz := gzip.NewWriter(w)
 	tw := tar.NewWriter(gz)
-	walkErr := filepath.Walk(upperDir, func(path string, info os.FileInfo, err error) error {
+	skipped := []string{}
+	addSkipped := func(path, reason string) { skipped = append(skipped, path+": "+reason) }
+	addXattrs := func(h *tar.Header, path, rel string) {
+		sz, err := unix.Llistxattr(path, nil)
+		if err == unix.ENOTSUP {
+			return
+		}
+		if err != nil || sz > 1<<20 {
+			addSkipped(rel, "xattr list unavailable or too large")
+			return
+		}
+		if sz == 0 {
+			return
+		}
+		buf := make([]byte, sz)
+		n, err := unix.Llistxattr(path, buf)
 		if err != nil {
-			return nil
+			addSkipped(rel, "xattr list changed: "+err.Error())
+			return
 		}
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		default:
-		}
-
-		rel := strings.TrimPrefix(path, upperDir)
-		if rel == "" {
-			rel = "/"
-		}
-
-		if info.IsDir() {
-			for _, skip := range skipDirs {
-				if rel == skip || strings.HasPrefix(rel, skip+"/") {
-					return filepath.SkipDir
-				}
+		for _, name := range strings.Split(strings.TrimRight(string(buf[:n]), "\x00"), "\x00") {
+			if name == "" {
+				continue
 			}
-			return tw.WriteHeader(&tar.Header{
-				Name:     rel + "/",
-				Typeflag: tar.TypeDir,
-				Mode:     int64(info.Mode()),
-				ModTime:  info.ModTime(),
-			})
+			length, err := unix.Lgetxattr(path, name, nil)
+			if err != nil || length > 1<<20 {
+				addSkipped(rel, "xattr unavailable or too large: "+name)
+				continue
+			}
+			value := make([]byte, length)
+			if length > 0 {
+				n, err := unix.Lgetxattr(path, name, value)
+				if err != nil {
+					addSkipped(rel, "xattr read failed: "+name)
+					continue
+				}
+				value = value[:n]
+			}
+			if h.PAXRecords == nil {
+				h.PAXRecords = map[string]string{}
+			}
+			h.PAXRecords["WOLFE.xattr."+base64.RawURLEncoding.EncodeToString([]byte(name))] = base64.StdEncoding.EncodeToString(value)
 		}
-
-		if info.Mode()&os.ModeSymlink != 0 {
-			target, lerr := os.Readlink(path)
-			if lerr != nil {
+	}
+	names := make([]string, 0, len(roots))
+	for name := range roots {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	var walkErr error
+	for _, container := range names {
+		upperDir := roots[container]
+		prefix := "files/"
+		if container != "" {
+			prefix += "containers/" + container + "/"
+		}
+		note := func(path, reason string) { addSkipped(prefix+path, reason) }
+		walkErr = filepath.Walk(upperDir, func(path string, info os.FileInfo, err error) error {
+			if err != nil {
+				note(path, err.Error())
 				return nil
 			}
-			return tw.WriteHeader(&tar.Header{
-				Name:     rel,
-				Typeflag: tar.TypeSymlink,
-				Linkname: target,
-				Mode:     int64(info.Mode().Perm()),
-				ModTime:  info.ModTime(),
-			})
-		}
-		if !info.Mode().IsRegular() {
-			return nil
-		}
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			default:
+			}
 
-		f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
-		if err != nil {
-			return nil
-		}
+			rel, err := filepath.Rel(upperDir, path)
+			if err != nil {
+				return err
+			}
+			if rel == "." {
+				return nil
+			}
+			rel = filepath.ToSlash(rel)
 
-		data, readErr := io.ReadAll(io.LimitReader(f, maxTarFileBytes+1))
-		f.Close()
-		if readErr != nil {
-			log.Printf("[streamTar] read %s: %v", path, readErr)
-			return nil
-		}
-		if int64(len(data)) > maxTarFileBytes {
-			log.Printf("[streamTar] skip oversized %s (> %d bytes)", rel, maxTarFileBytes)
-			return nil
-		}
+			if info.IsDir() {
+				for _, skip := range skipDirs {
+					if "/"+rel == skip || strings.HasPrefix("/"+rel, skip+"/") {
+						note(rel, "excluded directory")
+						return filepath.SkipDir
+					}
+				}
+				hdr, err := tar.FileInfoHeader(info, "")
+				if err != nil {
+					return err
+				}
+				hdr.Name = prefix + rel + "/"
+				addXattrs(hdr, path, prefix+rel)
+				return tw.WriteHeader(hdr)
+			}
 
-		hdr := &tar.Header{
-			Name:    rel,
-			Size:    int64(len(data)),
-			Mode:    int64(info.Mode().Perm()),
-			ModTime: info.ModTime(),
-		}
-		if err := tw.WriteHeader(hdr); err != nil {
+			if info.Mode()&os.ModeSymlink != 0 {
+				target, lerr := os.Readlink(path)
+				if lerr != nil {
+					note(rel, lerr.Error())
+					return nil
+				}
+				hdr, err := tar.FileInfoHeader(info, target)
+				if err != nil {
+					return err
+				}
+				hdr.Name = prefix + rel
+				addXattrs(hdr, path, prefix+rel)
+				return tw.WriteHeader(hdr)
+			}
+			if !info.Mode().IsRegular() {
+				if info.Mode()&os.ModeSocket != 0 {
+					note(rel, "socket cannot be archived")
+					return nil
+				}
+				hdr, err := tar.FileInfoHeader(info, "")
+				if err != nil {
+					note(rel, "special file: "+err.Error())
+					return nil
+				}
+				hdr.Name = prefix + rel
+				addXattrs(hdr, path, prefix+rel)
+				return tw.WriteHeader(hdr)
+			}
+
+			f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+			if err != nil {
+				note(rel, err.Error())
+				return nil
+			}
+			opened, err := f.Stat()
+			if err != nil || !opened.Mode().IsRegular() || !os.SameFile(info, opened) {
+				f.Close()
+				note(rel, "file changed before reading")
+				return nil
+			}
+
+			data, readErr := io.ReadAll(io.LimitReader(f, maxTarFileBytes+1))
+			after, statErr := f.Stat()
+			f.Close()
+			if readErr != nil {
+				note(rel, readErr.Error())
+				log.Printf("[streamTar] read %s: %v", path, readErr)
+				return nil
+			}
+			if int64(len(data)) > maxTarFileBytes {
+				note(rel, "file exceeds 128 MiB")
+				log.Printf("[streamTar] skip oversized %s (> %d bytes)", rel, maxTarFileBytes)
+				return nil
+			}
+			if statErr != nil || int64(len(data)) != opened.Size() || after.Size() != opened.Size() || !after.ModTime().Equal(opened.ModTime()) {
+				note(rel, "file changed during reading")
+				return nil
+			}
+
+			hdr, err := tar.FileInfoHeader(info, "")
+			if err != nil {
+				return err
+			}
+			hdr.Name, hdr.Size = prefix+rel, int64(len(data))
+			addXattrs(hdr, path, prefix+rel)
+			if err := tw.WriteHeader(hdr); err != nil {
+				return err
+			}
+			_, err = tw.Write(data)
 			return err
+		})
+		if walkErr != nil {
+			break
 		}
-		_, err = tw.Write(data)
+	}
+	manifest, err := json.MarshalIndent(map[string]any{"format": "upperdir-export-v2", "containers": names, "atomic": false, "complete_rootfs": false, "xattrs_format": "PAX WOLFE.xattr.<base64url-name>=base64-value; custom restoration required", "warning": "Archive may contain symbolic links and special files. Extract only in an isolated directory with a safe extractor.", "skipped": skipped}, "", "  ")
+	if err != nil {
 		return err
-	})
+	}
+	if err := tw.WriteHeader(&tar.Header{Name: "FORENSIC-MANIFEST.json", Mode: 0600, Size: int64(len(manifest))}); err != nil {
+		return err
+	}
+	if _, err := tw.Write(manifest); err != nil {
+		return err
+	}
 
 	if err := tw.Close(); err != nil {
 		return fmt.Errorf("tar close: %w", err)

@@ -139,6 +139,7 @@ to Postgres only as a fallback when Central is down.
 
 ## Docs
 
+- [`docs/event-delivery.md`](docs/event-delivery.md) — durable queues, retry guarantees, history and recovery
 - [`DEPLOY.md`](DEPLOY.md) — full deployment reference
 - [`helm/UPGRADE.md`](helm/UPGRADE.md) — upgrade notes
 - [`CONTRIBUTING.md`](CONTRIBUTING.md) — build, layout, conventions

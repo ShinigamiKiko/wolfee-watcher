@@ -1,13 +1,13 @@
 package hub
 
 import (
+	"context"
 	"encoding/json"
 	"log"
 	"net/http"
 	"time"
 
 	"github.com/twmb/franz-go/pkg/kgo"
-	"github.com/wolfee-watcher/tracee-bridge/internal/mapper"
 )
 
 func (h *Hub) sseFanOutLoop() {
@@ -35,13 +35,6 @@ func (h *Hub) sseFanOutLoop() {
 				h.memHistory = trimmed
 			}
 			h.mu.Unlock()
-
-			if h.alerter != nil && h.alerter.RuleCount() > 0 {
-				var ev mapper.UIEvent
-				if err := json.Unmarshal(data, &ev); err == nil {
-					h.alerter.Evaluate(&ev)
-				}
-			}
 
 			h.mu.RLock()
 			clients := make([]*client, 0, len(h.clients))
@@ -129,7 +122,7 @@ func (h *Hub) GetEventsSince(_ string) ([]StreamEvent, error) {
 	return out, nil
 }
 
-func (h *Hub) GetWindowHistory(hours int, limit int64) ([][]byte, bool, error) {
+func (h *Hub) GetWindowHistory(ctx context.Context, hours int, limit int64, namespace, pod, container string) ([][]byte, bool, error) {
 	if hours <= 0 {
 		hours = 6
 	}
@@ -140,6 +133,36 @@ func (h *Hub) GetWindowHistory(hours int, limit int64) ([][]byte, bool, error) {
 		limit = historyReplayCap
 	}
 	cutoff := time.Now().Add(-time.Duration(hours) * time.Hour)
+	if h.pool != nil {
+		rows, err := h.pool.Query(ctx, `SELECT data FROM runtime_events
+			WHERE ts >= $1 AND ($2 = '' OR data->>'namespace' = $2)
+			  AND ($3 = '' OR data->>'pod' = $3)
+			  AND ($4 = '' OR data->>'container' = $4)
+			ORDER BY id DESC LIMIT $5`, cutoff, namespace, pod, container, limit+1)
+		if err != nil {
+			return nil, false, err
+		}
+		defer rows.Close()
+		var out [][]byte
+		for rows.Next() {
+			var data []byte
+			if err := rows.Scan(&data); err != nil {
+				return nil, false, err
+			}
+			out = append(out, data)
+		}
+		if err := rows.Err(); err != nil {
+			return nil, false, err
+		}
+		truncated := int64(len(out)) > limit
+		if truncated {
+			out = out[:limit]
+		}
+		for i, j := 0, len(out)-1; i < j; i, j = i+1, j-1 {
+			out[i], out[j] = out[j], out[i]
+		}
+		return out, truncated, nil
+	}
 	h.mu.RLock()
 	defer h.mu.RUnlock()
 	type eventTs struct {
@@ -153,6 +176,16 @@ func (h *Hub) GetWindowHistory(hours int, limit int64) ([][]byte, bool, error) {
 		}
 		if !e.Ts.IsZero() && e.Ts.Before(cutoff) {
 			continue
+		}
+		if namespace != "" || pod != "" || container != "" {
+			var fields struct {
+				Namespace string `json:"namespace"`
+				Pod       string `json:"pod"`
+				Container string `json:"container"`
+			}
+			if json.Unmarshal(raw, &fields) != nil || (namespace != "" && namespace != fields.Namespace) || (pod != "" && pod != fields.Pod) || (container != "" && container != fields.Container) {
+				continue
+			}
 		}
 		out = append(out, raw)
 	}

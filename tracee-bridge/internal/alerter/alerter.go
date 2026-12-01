@@ -2,7 +2,9 @@ package alerter
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
+	"fmt"
 	"log"
 	"strings"
 	"sync"
@@ -25,9 +27,11 @@ const sourceTag = "tracee-bridge"
 type Alerter struct {
 	pool *pgxpool.Pool
 	fwd  *alertspkg.Forwarder
+	send func(alertspkg.AlertLog) error
 
 	mu    sync.RWMutex
 	rules []matcher.Rule
+	ready bool
 
 	dedupMu sync.Mutex
 	dedup   map[string]time.Time
@@ -41,15 +45,17 @@ func New(ctx context.Context, pool *pgxpool.Pool) *Alerter {
 	}
 
 	a.fwd.OnDeliveryFailed(a.persistBatch)
+	a.send = a.fwd.Send
 	if pool == nil {
 		return a
 	}
-	if err := a.refresh(ctx); err != nil {
-		log.Printf("[alerter] initial rule load failed: %v", err)
-	} else {
-		log.Printf("[alerter] loaded %d alertOnly rule(s)", a.RuleCount())
-	}
-	go a.refreshLoop(ctx)
+	go func() {
+		if err := a.refresh(ctx); err != nil {
+			log.Printf("[alerter] initial rule load failed: %v", err)
+		}
+		a.refreshLoop(ctx)
+	}()
+
 	go a.dedupSweepLoop(ctx)
 	return a
 }
@@ -60,12 +66,18 @@ func (a *Alerter) RuleCount() int {
 	return len(a.rules)
 }
 
-func (a *Alerter) Evaluate(ev *mapper.UIEvent) {
+func (a *Alerter) Ready() bool {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	return a.ready
+}
+
+func (a *Alerter) Evaluate(ev *mapper.UIEvent) error {
 	a.mu.RLock()
 	rules := a.rules
 	a.mu.RUnlock()
 	if len(rules) == 0 || ev == nil {
-		return
+		return nil
 	}
 	me := matcher.Event{
 		Syscall:   ev.Syscall,
@@ -81,8 +93,10 @@ func (a *Alerter) Evaluate(ev *mapper.UIEvent) {
 		if !matcher.Matches(me, r) {
 			continue
 		}
-		fp := strings.Join([]string{"rt", r.ID, ev.Namespace, ev.Pod, ev.Syscall}, "|")
-		if !a.markFresh(fp) {
+		fp := strings.Join([]string{"rt", r.ID, ev.Node, ev.Namespace, ev.Pod, ev.Syscall}, "|")
+		a.dedupMu.Lock()
+		if last, ok := a.dedup[fp]; ok && time.Since(last) < dedupTTL {
+			a.dedupMu.Unlock()
 			continue
 		}
 		name := r.ID
@@ -109,8 +123,14 @@ func (a *Alerter) Evaluate(ev *mapper.UIEvent) {
 			detType = "Syscall"
 		}
 
-		payload, _ := json.Marshal(ev)
+		payload, err := json.Marshal(ev)
+		if err != nil {
+			a.dedupMu.Unlock()
+			return err
+		}
+		id := sha256.Sum256(append([]byte(r.ID+"\x00"), payload...))
 		al := alertspkg.AlertLog{
+			DeliveryID:  fmt.Sprintf("%x", id[:]),
 			DetType:     detType,
 			Source:      sourceTag,
 			RuleID:      r.ID,
@@ -124,8 +144,14 @@ func (a *Alerter) Evaluate(ev *mapper.UIEvent) {
 			Fingerprint: fp,
 			Data:        payload,
 		}
-		a.fwd.Send(al)
+		if err := a.send(al); err != nil {
+			a.dedupMu.Unlock()
+			return err
+		}
+		a.dedup[fp] = time.Now()
+		a.dedupMu.Unlock()
 	}
+	return nil
 }
 
 func (a *Alerter) persistBatch(batch []alertspkg.AlertLog) {
@@ -150,17 +176,6 @@ func (a *Alerter) persist(al alertspkg.AlertLog) {
 	if err != nil {
 		log.Printf("[alerter] fallback persist error: %v", err)
 	}
-}
-
-func (a *Alerter) markFresh(fp string) bool {
-	a.dedupMu.Lock()
-	defer a.dedupMu.Unlock()
-	now := time.Now()
-	if last, ok := a.dedup[fp]; ok && now.Sub(last) < dedupTTL {
-		return false
-	}
-	a.dedup[fp] = now
-	return true
 }
 
 func (a *Alerter) refreshLoop(ctx context.Context) {
@@ -208,6 +223,7 @@ func (a *Alerter) refresh(ctx context.Context) error {
 	a.mu.Lock()
 	prevCount := len(a.rules)
 	a.rules = fresh
+	a.ready = true
 	a.mu.Unlock()
 	if prevCount != len(fresh) {
 		log.Printf("[alerter] rule set changed: %d → %d alertOnly rule(s)", prevCount, len(fresh))

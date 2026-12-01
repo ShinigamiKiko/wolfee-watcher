@@ -35,7 +35,9 @@ spec:
           args:
             - "-addr=0.0.0.0:9090"
             - "-containerd-root=/host-containerd"
+            {{- if .Values.forensicWatcher.archiveContainerLogs }}
             - "-pod-logs-root=/host-pod-logs"
+            {{- end }}
           ports:
             - name: api
               containerPort: 9090
@@ -55,6 +57,8 @@ spec:
               value: {{ .Values.global.internalPushSecret | quote }}
             - name: LOG_EXCLUDE_NAMESPACES
               value: {{ .Values.forensicWatcher.logExcludeNamespaces | default "" | quote }}
+            - name: FORENSIC_STATE_DIR
+              value: /var/lib/forensic-watcher
           volumeMounts:
             - name: containerd-root
               mountPath: /host-containerd
@@ -66,6 +70,8 @@ spec:
             - name: pod-logs
               mountPath: /host-pod-logs
               readOnly: true
+            - name: forensic-state
+              mountPath: /var/lib/forensic-watcher
           readinessProbe:
             httpGet:
               path: /health
@@ -89,6 +95,7 @@ spec:
             readOnlyRootFilesystem: true
             capabilities:
               drop: ["ALL"]
+              add: ["DAC_READ_SEARCH"]
       volumes:
         - name: containerd-root
           hostPath:
@@ -102,6 +109,10 @@ spec:
           hostPath:
             path: /var/log/pods
             type: Directory
+        - name: forensic-state
+          hostPath:
+            path: /var/lib/wolfee-watcher/forensic
+            type: DirectoryOrCreate
 ---
 apiVersion: v1
 kind: Service

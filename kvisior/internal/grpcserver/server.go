@@ -52,7 +52,7 @@ func newPushServer(pub, local hub.Publisher, m *rules.Matcher, am *rules.AuditMa
 
 func (s *PushServer) syncWrite(ctx context.Context, what string, fn func(context.Context) error) error {
 	if s.store == nil {
-		return nil
+		return fmt.Errorf("persistent storage unavailable")
 	}
 	select {
 	case s.writeSem <- struct{}{}:
@@ -97,13 +97,17 @@ func (s *PushServer) PushEvents(stream pb.PushService_PushEventsServer) error {
 		for _, raw := range req.Events {
 			var ev map[string]interface{}
 			if json.Unmarshal(raw, &ev) == nil {
-				if sc, _ := ev["syscall"].(string); s.matcher.AllowsLiveStream(sc) {
-					s.hub.Publish(hub.Event{Type: "tracee_event", Data: raw})
+				if err := s.syncWrite(stream.Context(), "runtime event", func(ctx context.Context) error { return s.store.InsertRuntimeEvent(ctx, raw) }); err != nil {
+					return err
+				}
+				if err := s.hub.Publish(hub.Event{Type: "tracee_event", Data: raw}); err != nil {
+					return err
 				}
 				for _, v := range s.matcher.Match(ev) {
 					ns, _ := ev["namespace"].(string)
 					pod, _ := ev["pod"].(string)
-					fp := store.Fingerprint(v.RuleID, ns, pod, time.Now())
+					node, _ := ev["node"].(string)
+					fp := store.FingerprintOnNode(v.RuleID, ns, pod, node, time.Now())
 					ruleID, ruleName, sev := v.RuleID, v.Rule, v.Sev
 					rawCopy := append(json.RawMessage(nil), raw...)
 					if err := s.syncWrite(stream.Context(), "syscall violation", func(ctx context.Context) error {
@@ -112,7 +116,9 @@ func (s *PushServer) PushEvents(stream pb.PushService_PushEventsServer) error {
 						return err
 					}
 					sseData, _ := json.Marshal(sysViolSSE{Violation: v, Fingerprint: fp})
-					s.hub.Publish(hub.Event{Type: "violation", Data: sseData})
+					if err := s.hub.Publish(hub.Event{Type: "violation", Data: sseData}); err != nil {
+						return err
+					}
 				}
 			}
 			accepted++
@@ -151,17 +157,23 @@ func (s *PushServer) PushAuditEvents(stream pb.PushService_PushAuditEventsServer
 						return err
 					}
 					sseData, _ := json.Marshal(auditViolSSE{AuditViolation: v, Fingerprint: fp})
-					s.hub.Publish(hub.Event{Type: "audit_violation", Data: sseData})
+					if err := s.hub.Publish(hub.Event{Type: "audit_violation", Data: sseData}); err != nil {
+						return err
+					}
 				}
 			}
-			s.hub.Publish(hub.Event{Type: "audit_event", Data: raw})
+			if err := s.hub.Publish(hub.Event{Type: "audit_event", Data: raw}); err != nil {
+				return err
+			}
 			accepted++
 		}
 	}
 }
 
 func (s *PushServer) PushSensorSnapshot(_ context.Context, req *pb.SensorSnapshotRequest) (*pb.PushAck, error) {
-	s.localHub.Publish(hub.Event{Type: "sensor_snapshot", Data: req.Snapshot})
+	if err := s.localHub.Publish(hub.Event{Type: "sensor_snapshot", Data: req.Snapshot}); err != nil {
+		return nil, err
+	}
 	slog.Info("grpc_sensor_snapshot_received",
 		"component", "kvisior/grpc-push",
 		"bytes", len(req.Snapshot))
@@ -183,7 +195,9 @@ func (s *PushServer) PushAnomalyEvents(stream pb.PushService_PushAnomalyEventsSe
 			return err
 		}
 		for _, raw := range req.Events {
-			s.hub.Publish(hub.Event{Type: "anomaly_event", Data: raw})
+			if err := s.hub.Publish(hub.Event{Type: "anomaly_event", Data: raw}); err != nil {
+				return err
+			}
 			accepted++
 		}
 	}

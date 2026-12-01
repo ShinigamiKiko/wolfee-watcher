@@ -9,6 +9,11 @@ metadata:
     app.kubernetes.io/name: tracee-bridge
 spec:
   replicas: {{ .Values.traceeBridge.replicaCount }}
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 0
+      maxUnavailable: 1
   selector:
     matchLabels:
       app.kubernetes.io/name: tracee-bridge
@@ -22,8 +27,7 @@ spec:
         runAsNonRoot: true
         runAsUser: 65534
       initContainers:
-        {{- include "kvisior.waitForDeps" . | nindent 8 }}
-        {{- include "kvisior.waitForSchema" (dict "ctx" . "creds" .Values.postgres.serviceCredentials.traceeBridge) | nindent 8 }}
+        {{- include "kvisior.deliveryInit" . | nindent 8 }}
       containers:
         - name: bridge
           image: "{{ include "kvisior.image" .Values.traceeBridge.image }}"
@@ -35,7 +39,12 @@ spec:
             - containerPort: 8081
               name: api
               protocol: TCP
+          volumeMounts:
+            - name: delivery
+              mountPath: /var/lib/wolfee-delivery
           env:
+            - name: DELIVERY_SPOOL_DIR
+              value: /var/lib/wolfee-delivery
             - name: BRIDGE_ADDR
               value: "0.0.0.0:8080"
             - name: POSTGRES_DSN
@@ -69,11 +78,12 @@ spec:
           readinessProbe:
             httpGet:
               path: /health
-              port: 8081
-              scheme: HTTPS
+              port: 8080
+              scheme: HTTP
             initialDelaySeconds: 5
             periodSeconds: 10
             failureThreshold: 6
+            timeoutSeconds: 5
           livenessProbe:
             httpGet:
               path: /health
@@ -81,7 +91,8 @@ spec:
               scheme: HTTPS
             initialDelaySeconds: 15
             periodSeconds: 20
-            failureThreshold: 3
+            failureThreshold: 6
+            timeoutSeconds: 5
           resources:
             {{- toYaml .Values.traceeBridge.resources | nindent 12 }}
           securityContext:
@@ -89,6 +100,10 @@ spec:
             readOnlyRootFilesystem: true
             capabilities:
               drop: ["ALL"]
+      volumes:
+        - name: delivery
+          persistentVolumeClaim:
+            claimName: delivery-tracee-bridge
 ---
 apiVersion: v1
 kind: Service

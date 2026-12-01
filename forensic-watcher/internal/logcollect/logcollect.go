@@ -1,7 +1,9 @@
 package logcollect
 
 import (
+	"compress/gzip"
 	"context"
+	"fmt"
 	"io"
 	"log"
 	"os"
@@ -30,6 +32,7 @@ const (
 type fileState struct {
 	offset int64
 	size   int64
+	info   os.FileInfo
 }
 
 type Collector struct {
@@ -66,6 +69,15 @@ func New(root, node string, central *fswatch.CentralClient, excludeNamespaces []
 func (c *Collector) Run(ctx context.Context) {
 	if _, err := os.Stat(c.root); err != nil {
 		log.Printf("[logcollect] %s not readable (%v) — log collection disabled on node %s", c.root, err, c.node)
+		return
+	}
+	if stateDir := os.Getenv("FORENSIC_STATE_DIR"); stateDir != "" {
+		for ctx.Err() == nil {
+			if err := c.runDurable(ctx, stateDir); err != nil && ctx.Err() == nil {
+				log.Printf("[logcollect] durable collector unavailable: %v; retrying", err)
+				select { case <-ctx.Done(): return; case <-time.After(seedRetry): }
+			}
+		}
 		return
 	}
 
@@ -181,7 +193,7 @@ func (c *Collector) collectContainer(ctx context.Context, ct container) error {
 	cursor := c.cursors[key]
 	c.mu.Unlock()
 
-	files, err := filepath.Glob(filepath.Join(ct.dir, "*.log"))
+	files, err := filepath.Glob(filepath.Join(ct.dir, "*.log*"))
 	if err != nil || len(files) == 0 {
 		return nil
 	}
@@ -191,10 +203,12 @@ func (c *Collector) collectContainer(ctx context.Context, ct container) error {
 	for _, path := range files {
 		fe, _, err := c.readFile(path, cursor)
 		if err != nil {
-			continue
+			c.rollbackFiles(files)
+			return fmt.Errorf("read %s: %w", path, err)
 		}
 		entries = append(entries, fe...)
 	}
+	sort.SliceStable(entries, func(i, j int) bool { return entries[i].Ts.Before(entries[j].Ts) })
 	if len(entries) == 0 {
 
 		c.commitFiles(files)
@@ -239,6 +253,7 @@ func (c *Collector) collectContainer(ctx context.Context, ct container) error {
 
 func (c *Collector) readFile(path string, cursor time.Time) ([]fswatch.LogEntry, time.Time, error) {
 	var maxTs time.Time
+	compressed := strings.HasSuffix(path, ".gz")
 	info, err := os.Stat(path)
 	if err != nil {
 		return nil, maxTs, err
@@ -250,11 +265,14 @@ func (c *Collector) readFile(path string, cursor time.Time) ([]fswatch.LogEntry,
 		c.files[path] = st
 	}
 	start := st.offset
-	if info.Size() < st.offset {
+	if (st.info != nil && !os.SameFile(st.info, info)) || (!compressed && info.Size() < st.offset) {
 		start = 0
+		st.offset = 0
+		st.size = 0
 	}
+	st.info = info
 	c.mu.Unlock()
-	if info.Size() == start {
+	if !compressed && info.Size() == start {
 		return nil, maxTs, nil
 	}
 
@@ -263,17 +281,27 @@ func (c *Collector) readFile(path string, cursor time.Time) ([]fswatch.LogEntry,
 		return nil, maxTs, err
 	}
 	defer f.Close()
-	if _, err := f.Seek(start, io.SeekStart); err != nil {
+	var reader io.Reader = f
+	if compressed {
+		zr, err := gzip.NewReader(f)
+		if err != nil { return nil, maxTs, err }
+		defer zr.Close()
+		if _, err = io.CopyN(io.Discard, zr, start); err != nil { return nil, maxTs, err }
+		reader = zr
+	} else if _, err := f.Seek(start, io.SeekStart); err != nil {
 		return nil, maxTs, err
 	}
 
-	buf, err := io.ReadAll(io.LimitReader(f, maxReadPerPoll))
+	buf, err := io.ReadAll(io.LimitReader(reader, maxReadPerPoll))
 	if err != nil {
 		return nil, maxTs, err
 	}
 
 	end := lastNewline(buf)
 	if end < 0 {
+		if len(buf) == maxReadPerPoll {
+			return nil, maxTs, fmt.Errorf("log line exceeds %d bytes; cannot advance safely", maxReadPerPoll)
+		}
 		return nil, maxTs, nil
 	}
 	var entries []fswatch.LogEntry

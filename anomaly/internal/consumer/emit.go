@@ -12,14 +12,19 @@ import (
 	alertspkg "github.com/wolfee-watcher/pkg/alerts"
 )
 
-func (c *Consumer) emit(ctx context.Context, a *AnomalyEvent, extID string) {
+func (c *Consumer) emit(ctx context.Context, a *AnomalyEvent, extID string) error {
 	data, marshalErr := json.Marshal(a)
 	if marshalErr != nil {
 		log.Printf("[consumer] marshal anomaly event: %v", marshalErr)
-		return
+		return marshalErr
 	}
 	var id int64
-	err := c.pool.QueryRow(ctx,
+	tx, err := c.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+	err = tx.QueryRow(ctx,
 		`INSERT INTO anomaly_events (ts, kind, data, ext_id)
 		 VALUES ($1,$2,$3,$4)
 		 ON CONFLICT (ext_id) DO NOTHING
@@ -29,10 +34,10 @@ func (c *Consumer) emit(ctx context.Context, a *AnomalyEvent, extID string) {
 	if err != nil {
 
 		if errors.Is(err, pgx.ErrNoRows) {
-			return
+			return nil
 		}
 		log.Printf("[consumer] INSERT anomaly_events error: %v", err)
-		return
+		return err
 	}
 	a.ID = strconv.FormatInt(id, 10)
 
@@ -60,7 +65,8 @@ func (c *Consumer) emit(ctx context.Context, a *AnomalyEvent, extID string) {
 		payload = data
 	}
 
-	c.fwd.Send(alertspkg.AlertLog{
+	alert := alertspkg.AlertLog{
+		DeliveryID:  extID,
 		DetType:     "Anomaly",
 		Source:      "anomaly-detector",
 		RuleName:    string(a.Kind),
@@ -71,17 +77,28 @@ func (c *Consumer) emit(ctx context.Context, a *AnomalyEvent, extID string) {
 		Persist:     true,
 		Fingerprint: a.SrcNamespace + "/" + a.SrcPod + "/" + string(a.Kind) + "/" + a.DstIP + a.dedupExtra(),
 		Data:        payload,
-	})
+	}
+	outboxData, err := json.Marshal(alert)
+	if err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, `INSERT INTO anomaly_delivery_outbox(event_id,data) VALUES($1,$2) ON CONFLICT(event_id) DO NOTHING`, extID, outboxData); err != nil {
+		return err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return err
+	}
 
 	rawWithID, marshalErr := json.Marshal(a)
 	if marshalErr != nil {
 		log.Printf("[consumer] marshal broadcast event: %v", marshalErr)
-		return
+		return marshalErr
 	}
 	c.bcast.Broadcast(rawWithID)
 	if c.notifier != nil {
 		c.notifier.Notify(a)
 	}
+	return nil
 }
 
 const dedupWindow = 5 * time.Minute

@@ -1,0 +1,55 @@
+package main
+
+import (
+    "context"
+    "encoding/json"
+    "errors"
+
+    "github.com/jackc/pgx/v5"
+    "github.com/jackc/pgx/v5/pgxpool"
+    "github.com/wolfee-watcher/kvisior/internal/events"
+    "github.com/wolfee-watcher/kvisior/internal/podwatch"
+    "github.com/wolfee-watcher/kvisior/internal/store"
+)
+
+// This edge serves exactly one processing cluster. Its Kafka consumer reads
+// a flat list of event names from that cluster's database before each batch.
+type sourceWatch struct {
+    *podwatch.Manager
+    pool *pgxpool.Pool
+}
+
+func (w sourceWatch) GetWatch(ctx context.Context, ns, pod string) (store.PodWatchSelection, error) {
+    var result store.PodWatchSelection
+    var raw string
+    err := w.pool.QueryRow(ctx, "SELECT syscalls FROM pod_syscall_watches WHERE pod_key=$1", ns+"/"+pod).Scan(&raw)
+    if errors.Is(err, pgx.ErrNoRows) { return result,nil }
+    if err != nil { return result,err }
+    var names []string
+    if err := json.Unmarshal([]byte(raw), &names); err != nil { return result,err }
+    for _, name := range names {
+        switch events.KindFor(name) {
+        case events.LSMHook: result.LSMHooks = append(result.LSMHooks, name)
+        case events.Tracepoint: result.Tracepoints = append(result.Tracepoints, name)
+        default: result.Syscalls = append(result.Syscalls, name)
+        }
+    }
+    return result,nil
+}
+
+func (w sourceWatch) SetWatch(ctx context.Context, ns, pod string, selection store.PodWatchSelection) error {
+    names := append([]string{}, selection.Syscalls...)
+    names = append(names, selection.LSMHooks...)
+    names = append(names, selection.Tracepoints...)
+    raw,err := json.Marshal(names)
+    if err != nil { return err }
+    _,err = w.pool.Exec(ctx,`INSERT INTO pod_syscall_watches(pod_key,namespace,pod,syscalls,updated_at)
+        VALUES ($1,$2,$3,$4,now()) ON CONFLICT(pod_key) DO UPDATE SET syscalls=excluded.syscalls,updated_at=excluded.updated_at`,
+        ns+"/"+pod,ns,pod,string(raw))
+    return err
+}
+
+func (w sourceWatch) DeleteWatch(ctx context.Context, ns, pod string) error {
+    _,err := w.pool.Exec(ctx,"DELETE FROM pod_syscall_watches WHERE pod_key=$1", ns+"/"+pod)
+    return err
+}

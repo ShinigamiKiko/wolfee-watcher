@@ -4,6 +4,9 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"reflect"
+	"sort"
+	"strings"
 	"sync"
 	"time"
 )
@@ -42,25 +45,106 @@ func (w *Watcher) pollAll(ctx context.Context) {
 }
 
 func (w *Watcher) diffAndStore(ctx context.Context, s *watchState) error {
-	current, err := w.snapDir(s.upperDir)
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+	w.mu.RLock()
+	active := w.watches[s.ns+"/"+s.pod] == s
+	w.mu.RUnlock()
+	if !active { return nil }
+	if len(s.pending) > 0 {
+		if err := w.insertDiffs(ctx, s, s.pending); err != nil { return err }
+		previous, pending, pendingSnap := s.lastSnap, s.pending, s.pendingSnap
+		w.storeLastSnap(s, pendingSnap)
+		s.pending, s.pendingSnap = nil, nil
+		if err := w.saveState(s); err != nil {
+			w.storeLastSnap(s, previous)
+			s.pending, s.pendingSnap = pending, pendingSnap
+			return fmt.Errorf("persist acknowledged snapshot: %w", err)
+		}
+	}
+	if w.client != nil {
+		upper, err := w.findAllUpperDirs(ctx, s.ns, s.pod)
+		if err != nil { return fmt.Errorf("resolve container filesystem: %w", err) }
+		if !reflect.DeepEqual(upper, s.upperDirs) {
+			previous, previousDirs := s.upperDir, s.upperDirs
+			names := make([]string, 0, len(upper))
+			for name := range upper { names = append(names, name) }
+			sort.Strings(names)
+			w.mu.Lock()
+			s.upperDir, s.upperDirs = upper[names[0]], upper
+			w.mu.Unlock()
+			if err := w.saveState(s); err != nil {
+				w.mu.Lock()
+				s.upperDir, s.upperDirs = previous, previousDirs
+				w.mu.Unlock()
+				return fmt.Errorf("persist changed container: %w", err)
+			}
+		}
+	}
+	var current []FileEntry
+	var gaps []string
+	var err error
+	if len(s.upperDirs) > 0 { current, gaps, err = w.snapContainersWithGaps(s.upperDirs) } else { current, gaps, err = w.snapDirWithGaps(s.upperDir) }
 	if err != nil {
 		return err
 	}
 	currentMap := mapEntriesByPath(current)
 	prevSnap := w.copyLastSnap(s)
+	if len(gaps) > 0 {
+		log.Printf("[fswatch] %s/%s: %d inaccessible paths; preserving previous state", s.ns, s.pod, len(gaps))
+		preserveInaccessible(currentMap, prevSnap, gaps)
+	}
+	// A stopped container is not evidence that its files were deleted. Retain
+	// its previous snapshot until that container can be inspected again.
+	if len(s.upperDirs) > 0 {
+		for path, previous := range prevSnap {
+			if !strings.HasPrefix(path, "/containers/") { continue }
+			rest := strings.TrimPrefix(path, "/containers/")
+			name, _, ok := strings.Cut(rest, "/")
+			if ok { if _, running := s.upperDirs[name]; !running { currentMap[path] = previous } }
+		}
+	}
 	diffs := buildDiffs(currentMap, prevSnap)
 	if len(diffs) == 0 {
+		previous := s.lastSnap
 		w.storeLastSnap(s, currentMap)
+		if err := w.saveState(s); err != nil {
+			w.storeLastSnap(s, previous)
+			return fmt.Errorf("persist updated baseline: %w", err)
+		}
 		log.Printf("[fswatch] %s/%s no changes (snap=%d files)", s.ns, s.pod, len(currentMap))
 		return nil
 	}
 	log.Printf("[fswatch] %s/%s diff: %d changes", s.ns, s.pod, len(diffs))
 
-	if err := w.insertDiffs(ctx, s, diffs); err != nil {
+	s.pending, s.pendingSnap = diffs, currentMap
+	if err := w.saveState(s); err != nil {
+		s.pending, s.pendingSnap = nil, nil
+		return fmt.Errorf("persist pending changes: %w", err)
+	}
+	if err := w.insertDiffs(ctx, s, s.pending); err != nil {
 		return err
 	}
-	w.storeLastSnap(s, currentMap)
+	previous, pending, pendingSnap := s.lastSnap, s.pending, s.pendingSnap
+	w.storeLastSnap(s, pendingSnap)
+	s.pending, s.pendingSnap = nil, nil
+	if err := w.saveState(s); err != nil {
+		w.storeLastSnap(s, previous)
+		s.pending, s.pendingSnap = pending, pendingSnap
+		return fmt.Errorf("persist acknowledged snapshot: %w", err)
+	}
 	return nil
+}
+
+func preserveInaccessible(current, previous map[string]FileEntry, gaps []string) {
+	for path, entry := range previous {
+		for _, gap := range gaps {
+			if path == gap || strings.HasPrefix(path, strings.TrimSuffix(gap, "/")+"/") {
+				if _, present := current[path]; !present { current[path] = entry }
+				break
+			}
+		}
+	}
 }
 
 func mapEntriesByPath(entries []FileEntry) map[string]FileEntry {
@@ -82,14 +166,28 @@ func (w *Watcher) copyLastSnap(s *watchState) map[string]FileEntry {
 }
 
 func buildDiffs(currentMap, prevSnap map[string]FileEntry) []FileEntry {
-	now := time.Now().UTC().Format(time.RFC3339)
+	now := time.Now().UTC().Format(time.RFC3339Nano)
 	var diffs []FileEntry
 	for path, cur := range currentMap {
 		cur.SnappedAt = now
+		if cur.Metadata != nil && cur.Metadata.Whiteout {
+			prev, ok := prevSnap[path]
+			if !ok || prev.Metadata == nil || !prev.Metadata.Whiteout {
+				cur.Op = "deleted"
+				diffs = append(diffs, cur)
+			}
+			continue
+		}
+		if cur.Metadata != nil && cur.Metadata.OverlayOpaque {
+			prev, ok := prevSnap[path]
+			if !ok || prev.Metadata == nil || !prev.Metadata.OverlayOpaque {
+				e := cur; e.Op = "opaque"; diffs = append(diffs, e)
+			}
+		}
 		if prev, ok := prevSnap[path]; !ok {
 			cur.Op = "added"
 			diffs = append(diffs, cur)
-		} else if prev.SHA256 != cur.SHA256 || prev.Mtime != cur.Mtime {
+		} else if prev.SHA256 != cur.SHA256 || prev.Mtime != cur.Mtime || prev.Size != cur.Size || (prev.Metadata != nil && !reflect.DeepEqual(prev.Metadata, cur.Metadata)) {
 			cur.Op = "modified"
 			diffs = append(diffs, cur)
 		}
@@ -98,6 +196,7 @@ func buildDiffs(currentMap, prevSnap map[string]FileEntry) []FileEntry {
 		if _, ok := currentMap[path]; ok {
 			continue
 		}
+		if prev.Metadata != nil && prev.Metadata.Whiteout { continue }
 		diffs = append(diffs, FileEntry{
 			Path:      path,
 			Op:        "deleted",

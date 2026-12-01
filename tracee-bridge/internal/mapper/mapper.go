@@ -1,6 +1,8 @@
 package mapper
 
 import (
+	"crypto/sha256"
+	"encoding/json"
 	"fmt"
 	"strings"
 	"sync/atomic"
@@ -8,15 +10,16 @@ import (
 )
 
 type TraceeEvent struct {
-	Timestamp      int64  `json:"timestamp"`
-	ProcessID      int    `json:"processId"`
-	HostProcessID  int    `json:"hostProcessId"`
-	UserID         int    `json:"userId"`
-	ProcessName    string `json:"processName"`
-	HostName       string `json:"hostName"`
-	ContainerID    string `json:"containerId"`
-	ContainerImage string `json:"containerImage"`
-	ContainerName  string `json:"containerName"`
+	Original       json.RawMessage `json:"-"`
+	Timestamp      int64           `json:"timestamp"`
+	ProcessID      int             `json:"processId"`
+	HostProcessID  int             `json:"hostProcessId"`
+	UserID         int             `json:"userId"`
+	ProcessName    string          `json:"processName"`
+	HostName       string          `json:"hostName"`
+	ContainerID    string          `json:"containerId"`
+	ContainerImage string          `json:"containerImage"`
+	ContainerName  string          `json:"containerName"`
 
 	Container *TraceeContainerContext `json:"container"`
 
@@ -49,11 +52,13 @@ type TraceeArg struct {
 }
 
 type UIEvent struct {
-	ID          int64                  `json:"id"`
+	Source      json.RawMessage        `json:"source,omitempty"`
+	ID          string                 `json:"id"`
 	Ts          time.Time              `json:"ts"`
 	Syscall     string                 `json:"syscall"`
 	Namespace   string                 `json:"namespace"`
 	Pod         string                 `json:"pod"`
+	PodUID      string                 `json:"podUID,omitempty"`
 	Node        string                 `json:"node"`
 	Container   string                 `json:"container"`
 	ContainerID string                 `json:"containerId"`
@@ -71,30 +76,20 @@ type UIEvent struct {
 
 var DroppedSysNs atomic.Int64
 
-var systemNamespaces = map[string]bool{
-	"kube-system":      true,
-	"kube-public":      true,
-	"kube-node-lease":  true,
-	"calico-system":    true,
-	"calico-apiserver": true,
-	"cilium":           true,
-	"cert-manager":     true,
-	"monitoring":       true,
-	"ingress-nginx":    true,
-}
-
-var globalID atomic.Int64
-
 func Map(t *TraceeEvent) *UIEvent {
 
 	podName := t.PodName
 	podNS := t.PodNamespace
+	podUID := t.PodUID
 	if t.Kubernetes != nil {
 		if t.Kubernetes.PodName != "" {
 			podName = t.Kubernetes.PodName
 		}
 		if t.Kubernetes.PodNamespace != "" {
 			podNS = t.Kubernetes.PodNamespace
+		}
+		if t.Kubernetes.PodUID != "" {
+			podUID = t.Kubernetes.PodUID
 		}
 	}
 
@@ -113,11 +108,6 @@ func Map(t *TraceeEvent) *UIEvent {
 		}
 	}
 	_ = containerID
-
-	if podNS != "" && systemNamespaces[podNS] {
-		DroppedSysNs.Add(1)
-		return nil
-	}
 
 	args := argsMap(t.Args)
 	process := t.ProcessName
@@ -177,7 +167,7 @@ func Map(t *TraceeEvent) *UIEvent {
 			sa, _ := addr["sa_family"].(string)
 			if sa != "AF_INET" && sa != "AF_INET6" {
 
-				return nil
+				break
 			}
 
 			ip, _ := addr["sin_addr"].(string)
@@ -225,11 +215,13 @@ func Map(t *TraceeEvent) *UIEvent {
 	}
 
 	return &UIEvent{
-		ID:          globalID.Add(1),
+		Source:      sourceJSON(t),
+		ID:          EventID(t),
 		Ts:          time.Unix(0, t.Timestamp),
 		Syscall:     t.EventName,
 		Namespace:   podNS,
 		Pod:         podName,
+		PodUID:      podUID,
 		Node:        t.HostName,
 		Container:   containerName,
 		ContainerID: containerID,
@@ -241,6 +233,20 @@ func Map(t *TraceeEvent) *UIEvent {
 		Cmdline:     cmdline,
 		Args:        args,
 	}
+}
+
+// The same source event keeps its identity across delivery retries and replicas.
+func EventID(t *TraceeEvent) string {
+	sum := sha256.Sum256(append([]byte(t.HostName+"\x00"), sourceJSON(t)...))
+	return fmt.Sprintf("%x", sum[:])
+}
+
+func sourceJSON(t *TraceeEvent) json.RawMessage {
+	if len(t.Original) != 0 {
+		return t.Original
+	}
+	raw, _ := json.Marshal(t)
+	return raw
 }
 
 func argsMap(args []TraceeArg) map[string]interface{} {
