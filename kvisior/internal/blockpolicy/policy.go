@@ -17,6 +17,12 @@ import (
 //go:embed catalog.json
 var catalogJSON []byte
 
+// Old managed policies carry these messages in their validations and audit annotations.
+//go:embed legacy-messages.json
+var legacyJSON []byte
+
+var legacyMessages map[string]string
+
 type rule struct {
 	Name, CIS, Container, Expr, PodGuard string
 	Linux                                bool
@@ -29,6 +35,9 @@ var catalog struct {
 }
 
 func init() {
+	if err := json.Unmarshal(legacyJSON, &legacyMessages); err != nil {
+		panic(err)
+	}
 	if err := json.Unmarshal(catalogJSON, &catalog); err != nil {
 		panic(err)
 	}
@@ -65,22 +74,22 @@ var maskPath = regexp.MustCompile(`^[a-zA-Z0-9_.*:@/-]+$`)
 
 func (f *ImageFilter) expression() (string, error) {
 	if f == nil || len(f.Patterns) == 0 || (f.Mode != "mask" && f.Mode != "regex") {
-		return "", fmt.Errorf("укажите разрешённые маски или Regex")
+		return "", fmt.Errorf("provide allowed wildcards or regular expressions")
 	}
 	var parts []string
 	for _, pattern := range f.Patterns {
 		if pattern == "" || strings.TrimSpace(pattern) != pattern {
-			return "", fmt.Errorf("пустой шаблон или лишние пробелы")
+			return "", fmt.Errorf("patterns must be nonempty and have no leading or trailing spaces")
 		}
 		if f.Mode == "mask" {
 			host, path, ok := strings.Cut(pattern, "/")
 			if !ok || !maskHost.MatchString(host) || (host != "localhost" && !strings.ContainsAny(host, ".:")) || !maskPath.MatchString(path) || strings.HasPrefix(path, "/") || strings.Contains(path, "//") {
-				return "", fmt.Errorf("укажите реестр и путь, например harbor.rabota.ru/*")
+				return "", fmt.Errorf("enter a registry and path, such as harbor.rabota.ru/*")
 			}
 			pattern = strings.ReplaceAll(regexp.QuoteMeta(pattern), `\*`, ".*")
 		}
 		if _, err := regexp.Compile(pattern); err != nil {
-			return "", fmt.Errorf("неверный Regex: %w", err)
+			return "", fmt.Errorf("invalid regular expression: %w", err)
 		}
 		parts = append(parts, "("+pattern+")")
 	}
@@ -92,21 +101,25 @@ func (f *ImageFilter) expression() (string, error) {
 }
 
 func Build(s Selection) (Pair, error) {
+	return build(s, nil)
+}
+
+func build(s Selection, previousMessages map[string]string) (Pair, error) {
 	if len(validation.IsDNS1123Label(s.Name)) > 0 || (s.Namespace != "*" && len(validation.IsDNS1123Label(s.Namespace)) > 0) {
-		return Pair{}, fmt.Errorf("проверьте имя политики и область")
+		return Pair{}, fmt.Errorf("check the policy name and scope")
 	}
 	if s.Mode != "Deny" && s.Mode != "Warn" {
-		return Pair{}, fmt.Errorf("режим должен быть Deny или Warn")
+		return Pair{}, fmt.Errorf("mode must be Deny or Warn")
 	}
 	chosen := map[string]bool{}
 	for _, k := range s.Rules {
 		if _, ok := catalog.Rules[k]; !ok {
-			return Pair{}, fmt.Errorf("неизвестное правило %q", k)
+			return Pair{}, fmt.Errorf("unknown rule %q", k)
 		}
 		chosen[k] = true
 	}
 	if (s.Images != nil) != chosen["onlyimage"] {
-		return Pair{}, fmt.Errorf("для Only image требуется список разрешённых образов")
+		return Pair{}, fmt.Errorf("Only image requires an image allowlist")
 	}
 	var validations []admission.Validation
 	var cis []string
@@ -124,7 +137,10 @@ func Build(s Selection) (Pair, error) {
 				if err != nil {
 					return Pair{}, err
 				}
-				msg = "Имя образа вне разрешённого списка."
+				msg = "Image name is outside the allowlist."
+			}
+			if previous, ok := previousMessages[k]; ok {
+				msg = previous
 			}
 			expr := c.Expr
 			if expr == "" {
@@ -152,7 +168,7 @@ func Build(s Selection) (Pair, error) {
 		}
 	}
 	if len(validations) == 0 {
-		return Pair{}, fmt.Errorf("выберите хотя бы одно правило")
+		return Pair{}, fmt.Errorf("select at least one rule")
 	}
 	intent, err := json.Marshal(s)
 	if err != nil {

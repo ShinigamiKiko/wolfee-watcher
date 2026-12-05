@@ -15,7 +15,7 @@ function imagePattern(mode, s) {
     path.startsWith('/') ||
     path.includes('//')
   )
-    throw Error('Укажите реестр и путь, например harbor.rabota.ru/*.');
+    throw Error('Enter a registry and path, such as harbor.rabota.ru/*.');
   return s
     .split('*')
     .map(part => RE2JS.quote(part))
@@ -30,12 +30,12 @@ export function compileImages(mode, raw) {
         .filter(Boolean),
     ),
   ];
-  if (!patterns.length) throw Error('Введите хотя бы один разрешённый шаблон образа.');
+  if (!patterns.length) throw Error('Enter at least one allowed image pattern.');
   const parts = patterns.map((s, i) => {
     try {
       return '(' + imagePattern(mode, s) + ')';
     } catch (e) {
-      throw Error(`Строка ${i + 1}. ${e.message}`);
+      throw Error(`Line ${i + 1}. ${e.message}`);
     }
   });
   return { images: { mode, patterns }, regex: RE2JS.compile('\\A(' + parts.join('|') + ')\\z') };

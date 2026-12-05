@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { request, root } from './model';
+import { hitMessage, request, root } from './model';
 import { Badge } from './PolicyDetails';
 export function Activity({ policies, filter, setFilter, onSelect }) {
   const [alerts, setAlerts] = useState(false),
@@ -26,17 +26,17 @@ export function Activity({ policies, filter, setFilter, onSelect }) {
   }
   return (
     <section className="bp-panel bp-history">
-      <h2>Журнал срабатываний · 24 ч</h2>
+      <h2>Policy activity · last 24 hours</h2>
       <div className="bp-actions">
         <select
-          aria-label="Политика в журнале"
+          aria-label="Filter activity by policy"
           value={filter}
           onChange={e => {
             setFilter(e.target.value);
             reset();
           }}
         >
-          <option value="">Все политики</option>
+          <option value="">All policies</option>
           {[...new Set([...policies.map(p => p.name), ...(filter ? [filter] : [])])].map(n => (
             <option key={n}>{n}</option>
           ))}
@@ -50,25 +50,25 @@ export function Activity({ policies, filter, setFilter, onSelect }) {
               reset();
             }}
           />
-          Только с алертом
+          With alerts only
         </label>
-        <button onClick={() => setTick(tick + 1)}>Обновить</button>
+        <button onClick={() => setTick(tick + 1)}>Refresh</button>
       </div>
       {error ? (
         <p role="alert" className="bp-error">
           {error}
         </p>
       ) : !page ? (
-        <p>Загрузка…</p>
+        <p>Loading…</p>
       ) : !page.items.length ? (
-        <p className="bp-empty">За этот период записей аудита по выбранным условиям нет.</p>
+        <p className="bp-empty">No policy hits match these filters in the last 24 hours.</p>
       ) : (
         <>
           <div className="bp-scroll">
             <table>
               <thead>
                 <tr>
-                  {['Время', 'Политика / правило', 'Pod / namespace', 'Решение', 'Алерт'].map(s => (
+                  {['Time', 'Policy / rule', 'Pod / namespace', 'Decision', 'Alert'].map(s => (
                     <th key={s}>{s}</th>
                   ))}
                 </tr>
@@ -83,7 +83,7 @@ export function Activity({ policies, filter, setFilter, onSelect }) {
                       ) : (
                         e.policy
                       )}
-                      <small>{e.message}</small>
+                      <small>{hitMessage(e.message)}</small>
                     </td>
                     <td>
                       {e.pod || '—'}
@@ -92,7 +92,7 @@ export function Activity({ policies, filter, setFilter, onSelect }) {
                     <td>
                       <Badge mode={e.mode} />
                     </td>
-                    <td>{e.alert ? 'Да' : '—'}</td>
+                    <td>{e.alert ? 'Yes' : '—'}</td>
                   </tr>
                 ))}
               </tbody>
@@ -106,7 +106,7 @@ export function Activity({ policies, filter, setFilter, onSelect }) {
                 setTrail(trail.slice(0, -1));
               }}
             >
-              Назад
+              Previous
             </button>
             <button
               disabled={!page.next}
@@ -115,9 +115,9 @@ export function Activity({ policies, filter, setFilter, onSelect }) {
                 setCursor(page.next);
               }}
             >
-              Дальше
+              Next
             </button>
-            <small>{page.total} за 24 ч</small>
+            <small>{page.total} in the last 24 hours</small>
           </div>
         </>
       )}

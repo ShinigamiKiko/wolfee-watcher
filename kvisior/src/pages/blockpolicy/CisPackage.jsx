@@ -7,19 +7,24 @@ export function CisPackage({ checked, onChange }) {
       <div className="bp-pack-head">
         <div>
           <strong>CIS Rules</strong>
-          <small>По CIS Kubernetes 1.10 · 12 проверок Pod · по заданным значениям</small>
+          <small>CIS Kubernetes 1.10 · 12 Pod checks on configured values</small>
         </div>
         {onChange && (
           <input
             type="checkbox"
             className="bp-switch"
             role="switch"
-            aria-label="Включить пакет CIS Rules"
+            aria-label="Enable CIS Rules"
             checked={checked}
             onChange={e => onChange(e.target.checked)}
           />
         )}
-        <button type="button" aria-expanded={open} aria-label="Состав пакета CIS Rules" onClick={() => setOpen(!open)}>
+        <button
+          type="button"
+          aria-expanded={open}
+          aria-label="Show rules in the CIS package"
+          onClick={() => setOpen(!open)}
+        >
           …
         </button>
       </div>

@@ -93,7 +93,7 @@ function Workspace({ cluster }) {
     try {
       localStorage.setItem(key, JSON.stringify(merged.map(p => p.docs[0])));
     } catch {
-      setNotice('Импортированные файлы доступны до закрытия страницы.');
+      setNotice('Imported files are available until you close this page.');
     }
     setForm('');
     pick(items[0].id);
@@ -113,18 +113,18 @@ function Workspace({ cluster }) {
     <section className="block-policy">
       <div className="bp-heading">
         <div>
-          <h1>Блок Полиси</h1>
-          <p>Политики допуска Kubernetes и срабатывания по ним.</p>
+          <h1>Block Policies</h1>
+          <p>Manage Kubernetes admission policies and review policy hits.</p>
         </div>
         <div className="bp-actions">
           <button onClick={() => setForm('import')}>
             <Icon name="download" size={16} />
-            Импорт Kyverno
+            Import Kyverno
           </button>
           {isAdmin && (
             <button className="bp-primary" onClick={() => setForm('create')}>
               <Icon name="plus" size={16} />
-              Создать политику
+              Create policy
             </button>
           )}
         </div>
@@ -133,14 +133,14 @@ function Workspace({ cluster }) {
       {notice && (
         <p role="status">
           {notice}{' '}
-          <button aria-label="Скрыть сообщение" onClick={() => setNotice('')}>
+          <button aria-label="Dismiss message" onClick={() => setNotice('')}>
             ×
           </button>
         </p>
       )}
       {error && (
         <p className="bp-error" role="alert">
-          {error} <button onClick={reload}>Повторить</button>
+          {error} <button onClick={reload}>Retry</button>
         </p>
       )}
       {warnings.map(w => (
@@ -149,9 +149,9 @@ function Workspace({ cluster }) {
         </p>
       ))}
       <Metrics list={rows && list} summary={summary} />
-      <nav className="bp-tabs" aria-label="Разделы вкладки">
+      <nav className="bp-tabs" aria-label="Block Policies sections">
         <button aria-pressed={tab === 'list'} onClick={() => setTab('list')}>
-          <Icon name="auditlogs" size={16} /> Политики <span className="bp-count">{rows ? list.length : '—'}</span>
+          <Icon name="auditlogs" size={16} /> Policies <span className="bp-count">{rows ? list.length : '—'}</span>
         </button>
         <button
           aria-pressed={tab === 'events'}
@@ -160,30 +160,30 @@ function Workspace({ cluster }) {
             setTab('events');
           }}
         >
-          <Icon name="syshealth" size={16} /> Срабатывания <span className="bp-count">{summary?.total ?? '—'}</span>
+          <Icon name="syshealth" size={16} /> Policy hits <span className="bp-count">{summary?.total ?? '—'}</span>
         </button>
       </nav>
       {tab === 'list' ? (
         <div className="bp-workspace">
           <section className="bp-panel">
-            <h2>Реестр политик</h2>
+            <h2>Policy registry</h2>
             <div className="bp-filters">
               <input
                 type="search"
-                aria-label="Поиск политик"
-                placeholder="Найти политику или запрет"
+                aria-label="Search policies"
+                placeholder="Search policies or restrictions"
                 value={query}
                 onChange={e => setQuery(e.target.value)}
               />
-              <select aria-label="Источник" value={source} onChange={e => setSource(e.target.value)}>
-                <option value="">Все источники</option>
+              <select aria-label="Source" value={source} onChange={e => setSource(e.target.value)}>
+                <option value="">All sources</option>
                 <option value="vap">Kubernetes</option>
                 <option value="ky">Kyverno</option>
               </select>
             </div>
             <div className="bp-list-head">
-              <span>Политика / источник</span>
-              <span>Режим</span>
+              <span>Policy / source</span>
+              <span>Mode</span>
             </div>
             {filtered.map(p => (
               <button key={p.id} className="bp-row" aria-pressed={p.id === row?.id} onClick={() => setSelected(p.id)}>
@@ -194,7 +194,7 @@ function Workspace({ cluster }) {
                   <b>{p.name}</b>
                   <small>
                     {p.source === 'ky' ? 'Kyverno' : 'Kubernetes'} · {p.scope}
-                    {p.imported ? ' · из файла' : ''}
+                    {p.imported ? ' · from file' : ''}
                   </small>
                 </span>
                 <Badge mode={p.mode} />
@@ -205,11 +205,11 @@ function Workspace({ cluster }) {
               <p className="bp-empty">
                 {!rows
                   ? error
-                    ? 'Не удалось загрузить реестр.'
-                    : 'Загрузка…'
+                    ? 'Could not load the policy registry.'
+                    : 'Loading…'
                   : list.length
-                    ? 'По вашему запросу политик нет.'
-                    : 'Политик пока нет. Создайте политику Kubernetes или импортируйте YAML Kyverno.'}
+                    ? 'No policies match your search.'
+                    : 'No policies yet. Create a Kubernetes policy or import Kyverno YAML.'}
                 {rows && list.length > 0 && (
                   <button
                     onClick={() => {
@@ -217,7 +217,7 @@ function Workspace({ cluster }) {
                       setSource('');
                     }}
                   >
-                    Сбросить фильтры
+                    Clear filters
                   </button>
                 )}
               </p>
@@ -251,7 +251,7 @@ function Workspace({ cluster }) {
           onCreated={name => {
             setForm('');
             pick('vap:' + name);
-            setNotice('Политика и привязка созданы в кластере.');
+            setNotice('Policy and binding created in the cluster.');
             reload();
           }}
         />

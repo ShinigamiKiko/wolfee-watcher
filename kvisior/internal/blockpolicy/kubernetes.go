@@ -85,7 +85,7 @@ func (c *Client) Create(ctx context.Context, p Pair) (Pair, error) {
 			if b.Name == name || b.Spec.PolicyName == name {
 				current, err = ps.Get(ctx, name, meta.GetOptions{})
 				if apierrors.IsNotFound(err) {
-					return Pair{}, conflict(name, "уже существует привязка для этого имени")
+					return Pair{}, conflict(name, "a binding already exists for this name")
 				}
 				break
 			}
@@ -102,19 +102,19 @@ func (c *Client) Create(ctx context.Context, p Pair) (Pair, error) {
 	} else if err != nil {
 		return Pair{}, err
 	}
-	if current.Labels[managedKey] != manager || current.Annotations[intentKey] != p.Policy.Annotations[intentKey] || !equality.Semantic.DeepEqual(policySpec(current), policySpec(p.Policy)) {
-		return Pair{}, conflict(name, "имя уже занято другой политикой")
+	if current.Labels[managedKey] != manager || current.Annotations[intentKey] != p.Policy.Annotations[intentKey] || !sameManagedSpec(current, p.Policy) {
+		return Pair{}, conflict(name, "another policy uses this name")
 	}
 	p.Binding.OwnerReferences = []meta.OwnerReference{{APIVersion: apiVersion, Kind: "ValidatingAdmissionPolicy", Name: name, UID: current.UID}}
 	bound, err := bs.Create(ctx, p.Binding, meta.CreateOptions{FieldManager: manager})
 	if apierrors.IsAlreadyExists(err) {
 		bound, err = bs.Get(ctx, name, meta.GetOptions{})
 		if err == nil && (!ownedBy(bound, current) || !sameBinding(bound, p.Binding)) {
-			return Pair{}, conflict(name, "привязка с таким именем уже отличается")
+			return Pair{}, conflict(name, "the existing binding has a different configuration")
 		}
 	}
 	if err != nil {
-		return Pair{}, fmt.Errorf("политика сохранена, привязка не подтверждена; повторите создание: %w", err)
+		return Pair{}, fmt.Errorf("policy saved but binding not confirmed. Retry creation: %w", err)
 	}
 	return Pair{current, bound}, nil
 }
@@ -160,6 +160,19 @@ func policySpec(p *admission.ValidatingAdmissionPolicy) admission.ValidatingAdmi
 	return s
 }
 
+func sameManagedSpec(current, wanted *admission.ValidatingAdmissionPolicy) bool {
+	existing := policySpec(current)
+	if equality.Semantic.DeepEqual(existing, policySpec(wanted)) {
+		return true
+	}
+	var selection Selection
+	if json.Unmarshal([]byte(wanted.Annotations[intentKey]), &selection) != nil {
+		return false
+	}
+	previous, err := build(selection, legacyMessages)
+	return err == nil && equality.Semantic.DeepEqual(existing, policySpec(previous.Policy))
+}
+
 func sameBinding(a, b *admission.ValidatingAdmissionPolicyBinding) bool {
 	if a.Labels[managedKey] != manager {
 		return false
@@ -177,7 +190,7 @@ func (c *Client) Alerts(ctx context.Context, name string, enabled bool) error {
 	}
 	var s Selection
 	if p.Labels[managedKey] != manager || json.Unmarshal([]byte(p.Annotations[intentKey]), &s) != nil {
-		return conflict(name, "доступна только для чтения")
+		return conflict(name, "this policy is read-only")
 	}
 	s.Alerts = enabled
 	desired, err := Build(s)

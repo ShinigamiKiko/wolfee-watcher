@@ -34,7 +34,7 @@ export const SECTIONS = [
       { id: 'configmgmt', label: 'Configuration Mgmt' },
       { id: 'risk', label: 'Risk' },
       { id: 'policymgmt', label: 'Policy Management' },
-      { id: 'block-policy', label: 'Блок Полиси', icon: 'nav-policymgmt' },
+      { id: 'block-policy', label: 'Block Policies', icon: 'nav-policymgmt' },
     ],
   },
   {

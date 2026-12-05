@@ -2,15 +2,15 @@ import { Icon } from '../../components/Icon';
 
 export function Metrics({ list, summary }) {
   const values = [
-    ['configmgmt', 'Всего политик', list?.length, 'в реестре'],
-    ['vulnmgmt', 'Блокировка', list?.filter(p => p.mode === 'Deny').length, 'Deny'],
-    ['alertlog', 'С алертом', list?.filter(p => p.selection?.alerts).length, ''],
-    ['syshealth', 'Срабатывания', summary?.total, 'за 24 ч'],
+    ['configmgmt', 'Total policies', list?.length, 'in registry'],
+    ['vulnmgmt', 'Blocking', list?.filter(p => p.mode === 'Deny').length, 'Deny'],
+    ['alertlog', 'Alerts enabled', list?.filter(p => p.selection?.alerts).length, ''],
+    ['syshealth', 'Policy hits', summary?.total, 'in the last 24 hours'],
   ];
   const bins = summary?.hours || [];
   const peak = Math.max(1, ...bins);
   return (
-    <section className="bp-metrics" aria-label="Сводка">
+    <section className="bp-metrics" aria-label="Policy summary">
       {values.map(([icon, label, value, note]) => (
         <div key={icon}>
           <div className="bp-mini">

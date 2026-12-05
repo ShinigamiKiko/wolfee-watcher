@@ -43,7 +43,7 @@ func problem(w http.ResponseWriter, code int, msg string) {
 }
 func decode(w http.ResponseWriter, r *http.Request, target any) bool {
 	if strings.Split(r.Header.Get("Content-Type"), ";")[0] != "application/json" {
-		problem(w, 415, "требуется application/json")
+		problem(w, 415, "expected application/json")
 		return false
 	}
 	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 32<<10))
@@ -53,7 +53,7 @@ func decode(w http.ResponseWriter, r *http.Request, target any) bool {
 		return false
 	}
 	if err := dec.Decode(new(any)); err != io.EOF {
-		problem(w, 400, "ожидается один JSON объект")
+		problem(w, 400, "expected a single JSON object")
 		return false
 	}
 	return true
@@ -68,7 +68,7 @@ func kubeError(w http.ResponseWriter, err error) {
 }
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if h.Client == nil {
-		problem(w, 503, "Kubernetes API недоступен на этом экземпляре Kvisior")
+		problem(w, 503, "the Kubernetes API is unavailable on this Kvisior instance")
 		return
 	}
 	switch {
@@ -98,7 +98,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case strings.HasPrefix(r.URL.Path, Path+"/") && r.Method == "PATCH":
 		name := strings.TrimPrefix(r.URL.Path, Path+"/")
 		if len(validation.IsDNS1123Label(name)) != 0 {
-			problem(w, 400, "неверное имя")
+			problem(w, 400, "invalid policy name")
 			return
 		}
 		var body struct {
@@ -108,7 +108,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if body.Alerts == nil {
-			problem(w, 400, "укажите alerts")
+			problem(w, 400, "supply the alerts field")
 			return
 		}
 		if err := h.Client.Alerts(r.Context(), name, *body.Alerts); err != nil {
@@ -117,6 +117,6 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		w.WriteHeader(204)
 	default:
-		problem(w, 405, "метод не поддерживается")
+		problem(w, 405, "method not allowed")
 	}
 }

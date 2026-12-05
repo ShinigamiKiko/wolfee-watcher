@@ -23,6 +23,25 @@ import (
 
 type warningList []string
 
+func TestRetryWithLegacyPolicyMessages(t *testing.T) {
+	s := Selection{Name: "test-legacy", Namespace: "*", Mode: "Deny", CIS: true}
+	pair, err := Build(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	old, err := build(s, legacyMessages)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !sameManagedSpec(old.Policy, pair.Policy) {
+		t.Fatal("an existing policy with the same rules should be reusable")
+	}
+	old.Policy.Spec.Validations[0].Expression = "true"
+	if sameManagedSpec(old.Policy, pair.Policy) {
+		t.Fatal("changed validation must conflict")
+	}
+}
+
 func (w *warningList) HandleWarningHeader(_ int, _ string, text string) { *w = append(*w, text) }
 func TestBuildSelection(t *testing.T) {
 	s := Selection{Name: "example", Namespace: "blue", Mode: "Deny", CIS: true, Rules: []string{"hostpid", "onlyimage"}, Images: &ImageFilter{"mask", []string{"harbor.rabota.ru/*"}}}
@@ -140,7 +159,7 @@ func TestKubernetesAdmission(t *testing.T) {
 	if err = pod(ns, "harbor.rabota.ru/proxy/app:1", false, false); err != nil {
 		t.Fatalf("permitted pod: %v", err)
 	}
-	if err = pod(ns, "docker.io/library/nginx", false, false); err == nil || !strings.Contains(err.Error(), "образа") {
+	if err = pod(ns, "docker.io/library/nginx", false, false); err == nil || !strings.Contains(err.Error(), "allowlist") {
 		t.Fatalf("registry deny: %v", err)
 	}
 	if err = pod(ns+"-outside", "docker.io/library/nginx", true, true); err != nil {

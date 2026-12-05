@@ -9,12 +9,12 @@ export function Badge({ mode }) {
     </span>
   );
 }
-function Pairs({ rows, title = 'Значение' }) {
+function Pairs({ rows, title = 'Value' }) {
   return (
     <table className="bp-pairs">
       <thead>
         <tr>
-          <th>Параметр</th>
+          <th>Field</th>
           <th>{title}</th>
         </tr>
       </thead>
@@ -53,12 +53,12 @@ function KyRules({ doc }) {
       <section key={r.name}>
         <h4>{v?.message || r.name}</h4>
         {v?.pattern ? (
-          <Pairs rows={patternPairs(v.pattern)} title="Требуемый шаблон" />
+          <Pairs rows={patternPairs(v.pattern)} title="Required pattern" />
         ) : v?.anyPattern ? (
           <>
-            <small>Должен совпасть хотя бы один шаблон.</small>
+            <small>At least one pattern must match.</small>
             {v.anyPattern.map((p, i) => (
-              <Pairs key={i} rows={patternPairs(p)} title={'Шаблон ' + (i + 1)} />
+              <Pairs key={i} rows={patternPairs(p)} title={'Pattern ' + (i + 1)} />
             ))}
           </>
         ) : conditions ? (
@@ -68,7 +68,7 @@ function KyRules({ doc }) {
               .map(([g, xs]) => (
                 <Pairs
                   key={g}
-                  title={g === 'any' ? 'Любое условие' : 'Все условия'}
+                  title={g === 'any' ? 'Any condition' : 'All conditions'}
                   rows={xs.map(c => [
                     typeof c.key === 'string' ? c.key : JSON.stringify(c.key),
                     typeof c.value === 'string' ? c.value : JSON.stringify(c.value),
@@ -80,16 +80,16 @@ function KyRules({ doc }) {
         ) : (
           <p>
             {v
-              ? 'Проверка условия'
+              ? 'Validate a condition'
               : r.mutate
-                ? 'Изменение ресурса'
+                ? 'Mutate a resource'
                 : r.generate
-                  ? 'Создание ресурса'
-                  : 'Правило Kyverno'}
+                  ? 'Generate a resource'
+                  : 'Kyverno rule'}
           </p>
         )}
         <details>
-          <summary>Исходное правило с областью применения</summary>
+          <summary>Original rule and scope</summary>
           <pre>{yaml([r])}</pre>
         </details>
       </section>
@@ -98,7 +98,7 @@ function KyRules({ doc }) {
 }
 export function PolicyDetails({ row, isAdmin, onToggle, onActivity, busy }) {
   const [tab, setTab] = useState('overview');
-  if (!row) return <aside className="bp-panel bp-empty">Для просмотра выберите политику в реестре.</aside>;
+  if (!row) return <aside className="bp-panel bp-empty">Select a policy to view its details.</aside>;
   const { selection: s, docs, source, mode } = row;
   const chosen = (s?.rules || []).filter(k => rules[k] && k !== 'onlyimage' && !(s.cis && rules[k].cis));
   const warnings = docs[0].status?.typeChecking?.expressionWarnings || [];
@@ -109,20 +109,20 @@ export function PolicyDetails({ row, isAdmin, onToggle, onActivity, busy }) {
         <h2>{row.name}</h2>
         <p>
           {row.imported
-            ? 'Манифест из файла · только чтение'
+            ? 'Imported manifest · read-only'
             : source === 'ky'
-              ? 'Политика Kyverno. Доступна только для чтения.'
+              ? 'Read-only Kyverno policy.'
               : mode === 'Deny'
-                ? 'Отклоняет запрос, если нарушен хотя бы один запрет.'
+                ? 'Rejects a request that violates any selected restriction.'
                 : mode === 'Warn'
-                  ? 'Разрешает запрос и предупреждает о нарушениях.'
+                  ? 'Allows the request and warns about violations.'
                   : mode}
         </p>
       </div>
       <div className="bp-tabs">
         {[
-          ['overview', 'Обзор'],
-          ['yaml', 'Манифест'],
+          ['overview', 'Overview'],
+          ['yaml', 'Manifest'],
         ].map(([id, label]) => (
           <button key={id} aria-pressed={tab === id} onClick={() => setTab(id)}>
             {label}
@@ -132,23 +132,23 @@ export function PolicyDetails({ row, isAdmin, onToggle, onActivity, busy }) {
       <div className="bp-detail">
         {tab === 'yaml' ? (
           <>
-            <button onClick={() => download(row.name, yaml(docs))}>Скачать YAML</button>
+            <button onClick={() => download(row.name, yaml(docs))}>Download YAML</button>
             <pre>{yaml(docs)}</pre>
           </>
         ) : (
           <>
             <dl>
-              <dt>Режим</dt>
+              <dt>Mode</dt>
               <dd>
                 <Badge mode={mode} />
               </dd>
-              <dt>Область</dt>
+              <dt>Scope</dt>
               <dd>
                 <code>{row.scope}</code>
               </dd>
               {s && (
                 <>
-                  <dt>Ресурс</dt>
+                  <dt>Resource</dt>
                   <dd>Pod · CREATE / UPDATE</dd>
                 </>
               )}
@@ -164,26 +164,26 @@ export function PolicyDetails({ row, isAdmin, onToggle, onActivity, busy }) {
               <>
                 {s.images && (
                   <>
-                    <h3>Разрешённые образы</h3>
+                    <h3>Allowed images</h3>
                     <Pairs
-                      title={s.images.mode === 'mask' ? 'Разрешённая маска' : 'Regex (RE2)'}
+                      title={s.images.mode === 'mask' ? 'Allowed wildcard' : 'Regex (RE2)'}
                       rows={[['image', s.images.patterns.join('\n'), rules.onlyimage.meaning]]}
                     />
                   </>
                 )}
                 {(chosen.length > 0 || s.cis) && (
-                  <h3>{mode === 'Warn' ? 'Когда появится предупреждение' : 'Что запрещено'}</h3>
+                  <h3>{mode === 'Warn' ? 'When a warning appears' : 'Blocked settings'}</h3>
                 )}
                 {chosen.length > 0 && (
                   <Pairs
-                    title={mode === 'Warn' ? 'Значение для предупреждения' : 'Запрещённое значение'}
+                    title={mode === 'Warn' ? 'Value that triggers a warning' : 'Blocked value'}
                     rows={chosen.map(k => [rules[k].field, rules[k].blocked, rules[k].meaning])}
                   />
                 )}
                 {s.cis && <CisPackage />}
                 <label className="bp-notice">
                   <Icon name="alertlog" size={16} />
-                  Алерт при срабатывании
+                  Alert on policy hit
                   <input
                     type="checkbox"
                     className="bp-switch"
@@ -196,8 +196,8 @@ export function PolicyDetails({ row, isAdmin, onToggle, onActivity, busy }) {
               </>
             ) : (
               <Pairs
-                title="Условие допуска (CEL)"
-                rows={(docs[0].spec.validations || []).map(v => [v.message || 'Проверка', v.expression])}
+                title="Admission condition (CEL)"
+                rows={(docs[0].spec.validations || []).map(v => [v.message || 'Validation', v.expression])}
               />
             )}
           </>
@@ -205,7 +205,7 @@ export function PolicyDetails({ row, isAdmin, onToggle, onActivity, busy }) {
       </div>
       {!row.imported && source === 'vap' && (
         <footer>
-          <button onClick={() => onActivity(row.name)}>Срабатывания политики</button>
+          <button onClick={() => onActivity(row.name)}>View policy activity</button>
         </footer>
       )}
     </aside>

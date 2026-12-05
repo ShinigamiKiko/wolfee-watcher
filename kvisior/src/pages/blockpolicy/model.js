@@ -1,8 +1,19 @@
 import catalog from '../../../internal/blockpolicy/catalog.json';
+import legacyMessages from '../../../internal/blockpolicy/legacy-messages.json';
 import { dump, loadAll, JSON_SCHEMA } from 'js-yaml';
 import { apiFetch } from '../../data/cluster';
 
 export const { groups, rules } = catalog;
+const hitMessages = new Map(
+  Object.entries(legacyMessages).map(([key, text]) => [
+    text,
+    key === 'onlyimage' ? 'Image name is outside the allowlist.' : rules[key].name,
+  ]),
+);
+export function hitMessage(message = '') {
+  const [, prefix = '', text] = /^(CIS [\d.]+ · )?([\s\S]*)$/.exec(message);
+  return prefix + (hitMessages.get(text) ?? text);
+}
 export const cisKeys = Object.keys(rules)
   .filter(k => rules[k].cis)
   .sort((a, b) => Number(rules[a].cis.split('.').pop()) - Number(rules[b].cis.split('.').pop()));
@@ -15,7 +26,7 @@ export async function request(url, options = {}) {
   try {
     data = JSON.parse(text);
   } catch {
-    if (res.ok) throw Error('Некорректный ответ Kvisior');
+    if (res.ok) throw Error('Invalid response from Kvisior');
   }
   if (!res.ok) throw Error(data?.error || text || `HTTP ${res.status}`);
   return data;
@@ -62,9 +73,9 @@ function matchScope(m) {
     m.excludeResourceRules?.length ||
     selector.matchExpressions?.length
   )
-    return 'По условиям привязки';
+    return 'Binding selectors';
   if (!Object.keys(labels).length) return 'all(cluster)';
-  return name && Object.keys(labels).length === 1 ? 'ns/' + name : 'По меткам namespace';
+  return name && Object.keys(labels).length === 1 ? 'ns/' + name : 'Namespace labels';
 }
 export function kyRow(doc, imported = false) {
   if (
@@ -76,7 +87,7 @@ export function kyRow(doc, imported = false) {
     !doc.spec.rules.length ||
     doc.spec.rules.some(r => !r || typeof r.name !== 'string')
   )
-    throw Error('Нужен Policy или ClusterPolicy с именованными правилами kyverno.io/v1.');
+    throw Error('Provide a kyverno.io/v1 Policy or ClusterPolicy with named rules.');
   const ns = doc.kind === 'Policy' ? doc.metadata.namespace || 'default' : '*';
   const modes = new Set(
     doc.spec.rules.map(r =>
@@ -100,19 +111,19 @@ export function kyRow(doc, imported = false) {
   };
 }
 export function readImports(text) {
-  if (new Blob([text]).size > 262144) throw Error('Максимальный размер файла — 256 КиБ.');
+  if (new Blob([text]).size > 262144) throw Error('The maximum file size is 256 KiB.');
   const docs = loadAll(text, undefined, { schema: JSON_SCHEMA }).filter(Boolean);
-  if (!docs.length || docs.length > 30) throw Error('Укажите от 1 до 30 политик.');
+  if (!docs.length || docs.length > 30) throw Error('Provide between 1 and 30 policies.');
   let nodes = 0;
   function inspect(v, depth) {
-    if (++nodes > 16000 || depth > 64) throw Error('Слишком сложная структура YAML.');
+    if (++nodes > 16000 || depth > 64) throw Error('The YAML has too many elements or nesting levels.');
     if (v && typeof v === 'object') Object.values(v).forEach(item => inspect(item, depth + 1));
   }
   const ids = new Set();
   return docs.map(doc => {
     inspect(doc, 0);
     const row = kyRow(doc, true);
-    if (ids.has(row.id)) throw Error('Файл содержит две политики с одним именем и областью.');
+    if (ids.has(row.id)) throw Error('Two policies in this file have the same name and scope.');
     ids.add(row.id);
     return row;
   });
@@ -153,7 +164,7 @@ export function registry(raw) {
         id: 'vap:' + name,
         name,
         source: 'vap',
-        mode: !linked.length ? 'Без привязки' : modes.size === 1 ? [...modes][0] : 'Mixed',
+        mode: !linked.length ? 'Unbound' : modes.size === 1 ? [...modes][0] : 'Mixed',
         scope: [...scopes].join(', ') || '—',
         selection,
         docs: [

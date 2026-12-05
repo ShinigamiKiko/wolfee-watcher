@@ -44,7 +44,7 @@ export function PolicyForm({ kind, onClose, onCreated, onImport }) {
         onImport(readImports(text));
         return;
       }
-      if (!selected.length && !cis) throw Error('Выберите хотя бы один запрет или включите пакет CIS Rules.');
+      if (!selected.length && !cis) throw Error('Select at least one restriction or enable CIS Rules.');
       if (only && !compiled) throw Error(imageError);
       const result = await send(root, 'POST', {
         name: name.trim(),
@@ -62,7 +62,7 @@ export function PolicyForm({ kind, onClose, onCreated, onImport }) {
       setBusy(false);
     }
   }
-  const title = kind === 'import' ? 'Импорт Kyverno' : 'Создать политику';
+  const title = kind === 'import' ? 'Import Kyverno' : 'Create policy';
   return (
     <dialog
       ref={dialog}
@@ -75,23 +75,23 @@ export function PolicyForm({ kind, onClose, onCreated, onImport }) {
       <form onSubmit={submit}>
         <header>
           <h2>{title}</h2>
-          <button type="button" disabled={busy} onClick={onClose} aria-label="Закрыть">
+          <button type="button" disabled={busy} onClick={onClose} aria-label="Close">
             ×
           </button>
         </header>
         <div className="bp-fields">
           {kind === 'import' ? (
             <>
-              <p>Загрузите YAML или вставьте Policy / ClusterPolicy для чтения в этой вкладке.</p>
+              <p>Upload YAML or paste a Kyverno Policy or ClusterPolicy to view it here.</p>
               <input
                 type="file"
-                aria-label="Загрузить YAML"
+                aria-label="Upload YAML"
                 accept=".yaml,.yml,.json"
                 onChange={async e => {
                   const f = e.target.files[0];
                   if (!f) return;
                   try {
-                    if (f.size > 262144) throw Error('Максимальный размер файла — 256 КиБ.');
+                    if (f.size > 262144) throw Error('The maximum file size is 256 KiB.');
                     setText(await f.text());
                     setErr('');
                   } catch (e) {
@@ -100,7 +100,7 @@ export function PolicyForm({ kind, onClose, onCreated, onImport }) {
                 }}
               />
               <label>
-                Манифест
+                Manifest
                 <textarea required value={text} onChange={e => setText(e.target.value)} />
               </label>
             </>
@@ -108,7 +108,7 @@ export function PolicyForm({ kind, onClose, onCreated, onImport }) {
             <>
               <small>ValidatingAdmissionPolicy</small>
               <label>
-                Имя политики
+                Policy name
                 <input
                   required
                   maxLength={63}
@@ -120,7 +120,7 @@ export function PolicyForm({ kind, onClose, onCreated, onImport }) {
               </label>
               <div className="bp-pair">
                 <fieldset>
-                  <legend>Область</legend>
+                  <legend>Scope</legend>
                   <div className="bp-segment">
                     {['All', 'NS'].map(v => (
                       <label key={v}>
@@ -131,16 +131,16 @@ export function PolicyForm({ kind, onClose, onCreated, onImport }) {
                   </div>
                 </fieldset>
                 <label>
-                  Режим
+                  Mode
                   <select value={mode} onChange={e => setMode(e.target.value)}>
-                    <option value="Deny">Deny · блокировать</option>
-                    <option value="Warn">Warn · предупреждать</option>
+                    <option value="Deny">Deny · reject the request</option>
+                    <option value="Warn">Warn · allow with a warning</option>
                   </select>
                 </label>
               </div>
               {scope === 'NS' && (
                 <label>
-                  Имя namespace
+                  Namespace name
                   <input
                     required
                     maxLength={63}
@@ -148,14 +148,12 @@ export function PolicyForm({ kind, onClose, onCreated, onImport }) {
                     onChange={e => setNs(e.target.value)}
                     placeholder="payments"
                   />
-                  <small>Можно указать namespace до его создания.</small>
+                  <small>You can enter a namespace before it exists.</small>
                 </label>
               )}
               <fieldset>
-                <legend>Что запретить</legend>
-                <small>
-                  Пропущенные поля разрешены. Правила проверяют значения в Pod после подстановок Kubernetes.
-                </small>
+                <legend>What to block</legend>
+                <small>Omitted fields are allowed. Rules evaluate the Pod after Kubernetes applies defaults.</small>
                 {groups.map(g => (
                   <section key={g.title}>
                     <h4>{g.title}</h4>
@@ -179,24 +177,24 @@ export function PolicyForm({ kind, onClose, onCreated, onImport }) {
                           {k === 'onlyimage' && only && (
                             <div className="bp-images">
                               <label>
-                                Формат шаблона
+                                Pattern format
                                 <select value={format} onChange={e => setFormat(e.target.value)}>
-                                  <option value="mask">Маска (*)</option>
+                                  <option value="mask">Wildcard (*)</option>
                                   <option value="regex">Regex (RE2)</option>
                                 </select>
                               </label>
                               <label>
-                                {format === 'mask' ? 'Разрешённые маски' : 'Разрешённые Regex'}
+                                {format === 'mask' ? 'Allowed wildcards' : 'Allowed regular expressions'}
                                 <textarea
                                   value={raw}
                                   onChange={e => (format === 'mask' ? setMasks : setRegex)(e.target.value)}
                                   maxLength={4096}
                                   placeholder={format === 'mask' ? 'harbor.rabota.ru/*' : 'harbor\\.rabota\\.ru/.+'}
                                 />
-                                <small>По одному шаблону на строку. Проверяется полное имя образа.</small>
+                                <small>Enter one pattern per line. Each pattern matches the full image name.</small>
                               </label>
                               <label>
-                                Проверить имя образа
+                                Test an image name
                                 <input
                                   value={probe}
                                   onChange={e => setProbe(e.target.value)}
@@ -208,8 +206,8 @@ export function PolicyForm({ kind, onClose, onCreated, onImport }) {
                                   (probe &&
                                     compiled &&
                                     (compiled.regex.testExact(probe.trim())
-                                      ? 'Совпадает с разрешённым списком'
-                                      : 'Вне разрешённого списка'))}
+                                      ? 'Matches the allowlist'
+                                      : 'Outside the allowlist'))}
                               </small>
                             </div>
                           )}
@@ -222,7 +220,7 @@ export function PolicyForm({ kind, onClose, onCreated, onImport }) {
               <CisPackage checked={cis} onChange={setCis} />
               <label className="bp-choice">
                 <input type="checkbox" checked={alerts} onChange={e => setAlerts(e.target.checked)} />
-                Создавать алерт при срабатывании
+                Create an alert for each policy hit
               </label>
             </>
           )}
@@ -234,10 +232,10 @@ export function PolicyForm({ kind, onClose, onCreated, onImport }) {
         )}
         <footer>
           <button type="button" disabled={busy} onClick={onClose}>
-            Отмена
+            Cancel
           </button>
           <button className="bp-primary" disabled={busy}>
-            {busy ? 'Сохранение…' : kind === 'import' ? 'Импортировать' : 'Создать политику'}
+            {busy ? 'Saving…' : kind === 'import' ? 'Import' : 'Create policy'}
           </button>
         </footer>
       </form>

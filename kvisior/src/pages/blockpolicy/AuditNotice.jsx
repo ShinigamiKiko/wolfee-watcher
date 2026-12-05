@@ -3,18 +3,18 @@ import { request, root } from './model';
 
 const messages = {
   disconnected: [
-    'Журнал аудита не подключён',
-    'Без audit.log новые срабатывания и алерты в этом кластере не появятся. Политики продолжают действовать.',
+    'Audit log is not connected',
+    'Connect the audit log to see new policy hits and alerts in this cluster. Policies still apply.',
   ],
   partial: [
-    'Журнал аудита доступен не на всех узлах',
-    'Срабатывания и алерты с части узлов могут отсутствовать. Политики продолжают действовать.',
+    'Audit log is unavailable on some nodes',
+    'Policy hits and alerts from those nodes may be missing. Policies still apply.',
   ],
   unconfirmed: [
-    'Нет подтверждения от сборщика аудита',
-    'Новые срабатывания и алерты могут появляться с задержкой. Политики продолжают действовать.',
+    'Audit reader has not reported its status',
+    'New policy hits and alerts may be delayed. Policies still apply.',
   ],
-  unknown: ['Не удалось проверить журнал аудита', 'Статус подключения обновится при следующей проверке.'],
+  unknown: ['Could not check the audit log', 'The connection status will refresh automatically.'],
 };
 
 export function AuditNotice({ cluster, tick }) {
@@ -59,12 +59,12 @@ export function AuditNotice({ cluster, tick }) {
     }
   }
   return (
-    <aside className="bp-audit-notice" aria-label="Состояние журнала аудита">
+    <aside className="bp-audit-notice" aria-label="Audit log status">
       <div role="status">
         <strong>{title}</strong>
         <p>{detail}</p>
       </div>
-      <button type="button" onClick={dismiss} aria-label="Закрыть предупреждение о журнале аудита">
+      <button type="button" onClick={dismiss} aria-label="Dismiss audit log warning">
         ×
       </button>
     </aside>
