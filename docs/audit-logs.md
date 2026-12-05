@@ -291,6 +291,38 @@ Schema `0020-audit-rollup-marks`.
 
 ## Delivery and upgrades
 
+### Reserve channel for Block Policy
+
+The dedicated `sentry-audit/cmd/block-policy-log` reader accepts audit webhook batches in addition to following
+the node's audit file. Both Kubernetes backends must be enabled before the request occurs. The audit policy
+must include the affected resources at `Metadata` or higher and retain `ResponseComplete`. This webhook
+receives audit records after admission. The API server continues to enforce ValidatingAdmissionPolicy locally.
+
+1. Build the reader from the repository root with `podman build -f deploy/go-service.Dockerfile --target scratch --build-arg SERVICE=sentry-audit --build-arg MAIN=./cmd/block-policy-log -t block-policy-log:local .`.
+2. Deploy one reader per API-server node with its existing read-only audit mount, persistent
+   `AUDIT_LOG_STATE_DIR`, HTTPS `KVISIOR_PUSH_URL` and internal push credential. Provide a dedicated
+   TLS Secret named `block-policy-audit-tls` containing `tls.crt`, `tls.key` and `client-ca.crt`.
+   Use a server certificate for `block-policy-audit.wolfee-watcher.svc` and a dedicated client CA that
+   issues only API-server audit client certificates. Restart readers after rotating the mounted certificates.
+3. Use the rebuilt image, apply [the Service](../deploy/block-policy-log/webhook-service.yaml) and
+   patch the reader using `kubectl -n wolfee-watcher patch ds block-policy-log --type strategic --patch-file deploy/block-policy-log/webhook-reader-patch.yaml`.
+   The ClusterIP uses node-local endpoints. Check each API-server host can POST an empty
+   `{"apiVersion":"audit.k8s.io/v1","kind":"EventList","items":[]}` with mutual TLS and receive HTTP 200.
+4. Configure the API-server audit webhook kubeconfig with server `https://<service-cluster-ip>:9443/audit`,
+   `tls-server-name: block-policy-audit.wolfee-watcher.svc`, the server CA, and the dedicated client
+   certificate/key. Mount this kubeconfig read-only and add `--audit-webhook-config-file=<mounted-path>`,
+   `--audit-webhook-mode=batch`, `--audit-webhook-batch-max-size=4` and `--audit-webhook-batch-max-wait=1s`
+   to each API server. Keep the existing file backend. Schedule the API-server restart and check readiness afterwards.
+
+Only normalized policy hits enter the local reserve database. A successful webhook response acknowledges
+its disk transaction. Every five seconds an outstanding hit is checked for file delivery to the edge.
+After three missed confirmations the reader forwards the reserve copy and retries failed sends.
+Restarting the reader preserves the payload and count. Successful deliveries leave a 24-hour local receipt.
+The edge enforces uniqueness per cluster, audit ID, policy, binding, and rule index, including late file replay.
+The reader logs `block_policy_reserve_delivered` with the audit ID when it uses the reserve channel.
+Both backends depend on the API server producing an audit record. Kubernetes' batch webhook buffer
+is finite and lives in memory until delivery. Monitor API-server audit errors and collector storage.
+
 Migration `0014-audit-delivery` adds a shared ingestion ledger, pending enrichment, per-event rule
 claims, and threshold state. Deploy the rebuilt central-migrate image with the matching
 `centralMigrate.schemaVersion` before the rebuilt kvisior image. The migration job keeps the

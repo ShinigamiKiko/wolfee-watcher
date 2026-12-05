@@ -8,14 +8,17 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"net/url"
 	"os"
 	"os/signal"
 	"syscall"
+	"time"
 
 	"github.com/wolfee-watcher/pkg/logging"
 	"github.com/wolfee-watcher/sentry-audit/internal/logtail"
 	"github.com/wolfee-watcher/sentry-audit/internal/webhook"
+	"golang.org/x/sync/errgroup"
 )
 
 func run(ctx context.Context) error {
@@ -33,10 +36,38 @@ func run(ctx context.Context) error {
 	}
 	forwarder := webhook.NewLogForwarder(endpoint, secret, nil)
 	defer forwarder.Close()
-	tailer := logtail.New(path, state, logtail.DefaultFilter(), policySink(forwarder.Send))
+	sink := policySink(forwarder.Send)
+	group, ctx := errgroup.WithContext(ctx)
+	if addr := os.Getenv("AUDIT_WEBHOOK_ADDR"); addr != "" {
+		reserve, err := openReserve(state, sink)
+		if err != nil {
+			return err
+		}
+		defer reserve.db.Close()
+		server, err := auditServer(addr, os.Getenv("AUDIT_WEBHOOK_TLS_DIR"), reserve)
+		if err != nil {
+			return err
+		}
+		sink = reserve.primary
+		group.Go(func() error { reserve.run(ctx); return nil })
+		group.Go(func() error {
+			err := server.ListenAndServeTLS("", "")
+			if errors.Is(err, http.ErrServerClosed) {
+				return nil
+			}
+			return err
+		})
+		group.Go(func() error {
+			<-ctx.Done()
+			stop, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			defer cancel()
+			return server.Shutdown(stop)
+		})
+	}
+	tailer := logtail.New(path, state, logtail.DefaultFilter(), sink)
 	tailer.Probe = forwarder.Reachable
-	tailer.Run(ctx)
-	return nil
+	group.Go(func() error { tailer.Run(ctx); return nil })
+	return group.Wait()
 }
 
 func policySink(send func(context.Context, []json.RawMessage) error) logtail.Sink {
