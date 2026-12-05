@@ -1,0 +1,204 @@
+package blockpolicy
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"time"
+
+	admission "k8s.io/api/admissionregistration/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	meta "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/dynamic"
+	typed "k8s.io/client-go/kubernetes/typed/admissionregistration/v1"
+	"k8s.io/client-go/rest"
+)
+
+type Client struct {
+	admissions typed.AdmissionregistrationV1Interface
+	extensions dynamic.Interface
+}
+
+func NewClient(cfg *rest.Config) (*Client, error) {
+	cfg = rest.CopyConfig(cfg)
+	cfg.Timeout = 15 * time.Second
+	a, err := typed.NewForConfig(cfg)
+	if err != nil {
+		return nil, err
+	}
+	d, err := dynamic.NewForConfig(cfg)
+	if err != nil {
+		return nil, err
+	}
+	return &Client{a, d}, nil
+}
+
+type Registry struct {
+	Policies []admission.ValidatingAdmissionPolicy        `json:"policies"`
+	Bindings []admission.ValidatingAdmissionPolicyBinding `json:"bindings"`
+	Kyverno  []unstructured.Unstructured                  `json:"kyverno"`
+	Warnings []string                                     `json:"warnings,omitempty"`
+}
+
+func (c *Client) List(ctx context.Context) (Registry, error) {
+	var out Registry
+	policies, err := c.admissions.ValidatingAdmissionPolicies().List(ctx, meta.ListOptions{})
+	if err != nil {
+		return out, err
+	}
+	bindings, err := c.admissions.ValidatingAdmissionPolicyBindings().List(ctx, meta.ListOptions{})
+	if err != nil {
+		return out, err
+	}
+	out.Policies = policies.Items
+	out.Bindings = bindings.Items
+	for _, res := range []string{"clusterpolicies", "policies"} {
+		items, err := c.extensions.Resource(schema.GroupVersionResource{Group: "kyverno.io", Version: "v1", Resource: res}).List(ctx, meta.ListOptions{})
+		if apierrors.IsNotFound(err) {
+			continue
+		}
+		if err != nil {
+			out.Warnings = append(out.Warnings, "Kyverno "+res+": "+err.Error())
+			continue
+		}
+		out.Kyverno = append(out.Kyverno, items.Items...)
+	}
+	return out, nil
+}
+func conflict(name, reason string) error {
+	return apierrors.NewConflict(schema.GroupResource{Group: "admissionregistration.k8s.io", Resource: "validatingadmissionpolicies"}, name, fmt.Errorf("%s", reason))
+}
+func (c *Client) Create(ctx context.Context, p Pair) (Pair, error) {
+	ps, bs := c.admissions.ValidatingAdmissionPolicies(), c.admissions.ValidatingAdmissionPolicyBindings()
+	name := p.Policy.Name
+	current, err := ps.Get(ctx, name, meta.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		existing, listErr := bs.List(ctx, meta.ListOptions{})
+		if listErr != nil {
+			return Pair{}, listErr
+		}
+		for _, b := range existing.Items {
+			if b.Name == name || b.Spec.PolicyName == name {
+				current, err = ps.Get(ctx, name, meta.GetOptions{})
+				if apierrors.IsNotFound(err) {
+					return Pair{}, conflict(name, "уже существует привязка для этого имени")
+				}
+				break
+			}
+		}
+		if apierrors.IsNotFound(err) {
+			current, err = ps.Create(ctx, p.Policy, meta.CreateOptions{FieldManager: manager})
+		}
+		if apierrors.IsAlreadyExists(err) {
+			current, err = ps.Get(ctx, name, meta.GetOptions{})
+		}
+		if err != nil {
+			return Pair{}, err
+		}
+	} else if err != nil {
+		return Pair{}, err
+	}
+	if current.Labels[managedKey] != manager || current.Annotations[intentKey] != p.Policy.Annotations[intentKey] || !equality.Semantic.DeepEqual(policySpec(current), policySpec(p.Policy)) {
+		return Pair{}, conflict(name, "имя уже занято другой политикой")
+	}
+	p.Binding.OwnerReferences = []meta.OwnerReference{{APIVersion: apiVersion, Kind: "ValidatingAdmissionPolicy", Name: name, UID: current.UID}}
+	bound, err := bs.Create(ctx, p.Binding, meta.CreateOptions{FieldManager: manager})
+	if apierrors.IsAlreadyExists(err) {
+		bound, err = bs.Get(ctx, name, meta.GetOptions{})
+		if err == nil && (!ownedBy(bound, current) || !sameBinding(bound, p.Binding)) {
+			return Pair{}, conflict(name, "привязка с таким именем уже отличается")
+		}
+	}
+	if err != nil {
+		return Pair{}, fmt.Errorf("политика сохранена, привязка не подтверждена; повторите создание: %w", err)
+	}
+	return Pair{current, bound}, nil
+}
+func ownedBy(b *admission.ValidatingAdmissionPolicyBinding, p *admission.ValidatingAdmissionPolicy) bool {
+	for _, ref := range b.OwnerReferences {
+		if ref.UID == p.UID && ref.Name == p.Name && ref.Kind == "ValidatingAdmissionPolicy" && ref.APIVersion == apiVersion {
+			return true
+		}
+	}
+	return false
+}
+
+// Compare the effective match including API-server defaults.
+func normalizeMatch(m *admission.MatchResources) *admission.MatchResources {
+	if m == nil {
+		return nil
+	}
+	for _, list := range [][]admission.NamedRuleWithOperations{m.ResourceRules, m.ExcludeResourceRules} {
+		for i := range list {
+			if scope := list[i].Scope; scope != nil && *scope == admission.AllScopes {
+				list[i].Scope = nil
+			}
+		}
+	}
+	if m.MatchPolicy != nil && *m.MatchPolicy == admission.Equivalent {
+		m.MatchPolicy = nil
+	}
+	if m.NamespaceSelector != nil && len(m.NamespaceSelector.MatchLabels)+len(m.NamespaceSelector.MatchExpressions) == 0 {
+		m.NamespaceSelector = nil
+	}
+	if m.ObjectSelector != nil && len(m.ObjectSelector.MatchLabels)+len(m.ObjectSelector.MatchExpressions) == 0 {
+		m.ObjectSelector = nil
+	}
+	if equality.Semantic.DeepEqual(*m, admission.MatchResources{}) {
+		return nil
+	}
+	return m
+}
+
+func policySpec(p *admission.ValidatingAdmissionPolicy) admission.ValidatingAdmissionPolicySpec {
+	s := p.DeepCopy().Spec
+	s.MatchConstraints = normalizeMatch(s.MatchConstraints)
+	return s
+}
+
+func sameBinding(a, b *admission.ValidatingAdmissionPolicyBinding) bool {
+	if a.Labels[managedKey] != manager {
+		return false
+	}
+	first, second := a.DeepCopy().Spec, b.DeepCopy().Spec
+	first.MatchResources = normalizeMatch(first.MatchResources)
+	second.MatchResources = normalizeMatch(second.MatchResources)
+	return equality.Semantic.DeepEqual(first, second)
+}
+func (c *Client) Alerts(ctx context.Context, name string, enabled bool) error {
+	ps := c.admissions.ValidatingAdmissionPolicies()
+	p, err := ps.Get(ctx, name, meta.GetOptions{})
+	if err != nil {
+		return err
+	}
+	var s Selection
+	if p.Labels[managedKey] != manager || json.Unmarshal([]byte(p.Annotations[intentKey]), &s) != nil {
+		return conflict(name, "доступна только для чтения")
+	}
+	s.Alerts = enabled
+	desired, err := Build(s)
+	if err != nil {
+		return err
+	}
+	annotations := append([]admission.AuditAnnotation(nil), p.Spec.AuditAnnotations...)
+	found := false
+	for i := range annotations {
+		if annotations[i].Key == alertKey {
+			annotations[i] = desired.Policy.Spec.AuditAnnotations[0]
+			found = true
+		}
+	}
+	if !found {
+		annotations = append(annotations, desired.Policy.Spec.AuditAnnotations[0])
+	}
+	patch, err := json.Marshal(map[string]any{"metadata": map[string]any{"resourceVersion": p.ResourceVersion, "annotations": map[string]string{intentKey: desired.Policy.Annotations[intentKey]}}, "spec": map[string]any{"auditAnnotations": annotations}})
+	if err != nil {
+		return err
+	}
+	_, err = ps.Patch(ctx, name, types.MergePatchType, patch, meta.PatchOptions{FieldManager: manager})
+	return err
+}

@@ -298,6 +298,11 @@ func (e *Engine) IngestLog(ctx context.Context, cluster string, records []LogRec
 			continue
 		}
 		sanitize(ev)
+		if len(rec.PolicyHits) > 0 {
+			if err := scope.RecordPolicyHits(ctx, ev, rec.PolicyHits); err != nil {
+				return err
+			}
+		}
 		ev.ClientIP = auditrules.ClientIP(ev.SourceIPs, trusted)
 		rec.EventUID = clean(rec.EventUID)
 		it := item{rec: rec, key: "admission:" + rec.EventUID}

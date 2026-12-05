@@ -47,6 +47,7 @@ const VulnMgmt = page(() => import('./pages/vuln/VulnMgmt'), 'VulnMgmt');
 const ConfigMgmt = page(() => import('./pages/ConfigMgmt'), 'ConfigMgmt');
 const Risk = page(() => import('./pages/risk'), 'Risk');
 const PolicyMgmt = page(() => import('./pages/PolicyMgmt'), 'PolicyMgmt');
+const BlockPolicy = page(() => import('./pages/blockpolicy'), 'BlockPolicy');
 const SystemHealth = page(() => import('./pages/SystemHealth'), 'SystemHealth');
 const NetworkRuntime = page(() => import('./pages/network/NetworkPolicy'), 'NetworkRuntime');
 const MyProfile = page(() => import('./pages/MyProfile'), 'MyProfile');
@@ -94,6 +95,7 @@ function ClusteredShell() {
                         <Route path="/configmgmt" element={<ConfigMgmt />} />
                         <Route path="/risk" element={<Risk />} />
                         <Route path="/policymgmt" element={<PolicyMgmt />} />
+                        <Route path="/block-policy" element={<BlockPolicy />} />
                         <Route path="/syshealth" element={<SystemHealth />} />
                         <Route path="/net-runtime" element={<NetworkRuntime />} />
                         <Route path="/alerts" element={<Alerts />} />

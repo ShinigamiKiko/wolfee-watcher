@@ -1,0 +1,187 @@
+{
+  "groups": [
+    {
+      "title": "Образы",
+      "keys": ["onlyimage", "localimage"]
+    },
+    {
+      "title": "Привилегии контейнеров",
+      "keys": ["privileged", "nonroot", "escalate"]
+    },
+    {
+      "title": "Файловая система и тома",
+      "keys": ["hostpath", "writable", "emptylimit"]
+    },
+    {
+      "title": "Процессы и IPC",
+      "keys": ["hostpid", "hostipc", "sharedpid", "hostprocess"]
+    },
+    {
+      "title": "Сеть",
+      "keys": ["hostnet", "hostport"]
+    },
+    {
+      "title": "Linux capabilities",
+      "keys": ["netraw", "capadd", "capdrop"]
+    },
+    {
+      "title": "Ресурсы",
+      "keys": ["requests", "memlimit"]
+    }
+  ],
+  "rules": {
+    "onlyimage": {
+      "name": "Только разрешённые образы (Only image)",
+      "field": "image",
+      "blocked": "вне разрешённого списка",
+      "meaning": "Полное имя образа должно совпасть хотя бы с одним разрешённым шаблоном."
+    },
+    "localimage": {
+      "name": "Образы только с диска узла",
+      "field": "imagePullPolicy",
+      "blocked": "Never",
+      "meaning": "Контейнеру запрещено полагаться только на локальную копию образа.",
+      "container": "!has(c.imagePullPolicy) || c.imagePullPolicy != \"Never\""
+    },
+    "privileged": {
+      "name": "Привилегированные контейнеры",
+      "field": "securityContext.privileged",
+      "blocked": "true",
+      "meaning": "Контейнер запускается в привилегированном режиме.",
+      "cis": "5.2.2",
+      "container": "!has(c.securityContext) || !has(c.securityContext.privileged) || !c.securityContext.privileged"
+    },
+    "nonroot": {
+      "name": "Запуск от root",
+      "field": "runAsUser / runAsNonRoot",
+      "blocked": "UID 0 или runAsNonRoot=false без положительного UID",
+      "meaning": "Настройка контейнера имеет приоритет над одноимённой настройкой Pod.",
+      "cis": "5.2.7",
+      "container": "(has(c.securityContext) && has(c.securityContext.runAsUser) ? c.securityContext.runAsUser : (has(object.spec.securityContext) && has(object.spec.securityContext.runAsUser) ? object.spec.securityContext.runAsUser : -1)) != 0 && ((has(c.securityContext) && has(c.securityContext.runAsUser) ? c.securityContext.runAsUser : (has(object.spec.securityContext) && has(object.spec.securityContext.runAsUser) ? object.spec.securityContext.runAsUser : -1)) > 0 || (has(c.securityContext) && has(c.securityContext.runAsNonRoot) ? c.securityContext.runAsNonRoot : (has(object.spec.securityContext) && has(object.spec.securityContext.runAsNonRoot) ? object.spec.securityContext.runAsNonRoot : true)))",
+      "linux": true
+    },
+    "escalate": {
+      "name": "Повышение привилегий",
+      "field": "securityContext.allowPrivilegeEscalation",
+      "blocked": "true",
+      "meaning": "Контейнер явно разрешает повышение привилегий.",
+      "cis": "5.2.6",
+      "container": "!has(c.securityContext) || !has(c.securityContext.allowPrivilegeEscalation) || !c.securityContext.allowPrivilegeEscalation",
+      "linux": true
+    },
+    "hostpath": {
+      "name": "Тома с файловой системой узла",
+      "field": "spec.volumes[].hostPath",
+      "blocked": "поле задано",
+      "meaning": "В pod подключается файл или каталог с узла.",
+      "cis": "5.2.12",
+      "expr": "!has(object.spec.volumes) || object.spec.volumes.all(v, !has(v.hostPath))"
+    },
+    "writable": {
+      "name": "Запись в корневую ФС контейнера",
+      "field": "securityContext.readOnlyRootFilesystem",
+      "blocked": "false",
+      "meaning": "В манифесте Linux-контейнера явно разрешена запись в корневую файловую систему.",
+      "container": "!has(c.securityContext) || !has(c.securityContext.readOnlyRootFilesystem) || c.securityContext.readOnlyRootFilesystem",
+      "linux": true
+    },
+    "emptylimit": {
+      "name": "Нулевой или отрицательный лимит emptyDir",
+      "field": "spec.volumes[].emptyDir.sizeLimit",
+      "blocked": "≤ 0",
+      "meaning": "Проверяется размер, указанный для тома emptyDir.",
+      "expr": "!has(object.spec.volumes) || object.spec.volumes.all(v, !has(v.emptyDir) || !has(v.emptyDir.sizeLimit) || quantity(string(v.emptyDir.sizeLimit)).isGreaterThan(quantity(\"0\")))"
+    },
+    "hostpid": {
+      "name": "PID-пространство узла",
+      "field": "spec.hostPID",
+      "blocked": "true",
+      "meaning": "Pod видит процессы узла.",
+      "cis": "5.2.3",
+      "expr": "!has(object.spec.hostPID) || !object.spec.hostPID"
+    },
+    "hostipc": {
+      "name": "IPC-пространство узла",
+      "field": "spec.hostIPC",
+      "blocked": "true",
+      "meaning": "Pod использует общее с узлом пространство IPC.",
+      "cis": "5.2.4",
+      "expr": "!has(object.spec.hostIPC) || !object.spec.hostIPC"
+    },
+    "sharedpid": {
+      "name": "Общие процессы между контейнерами Pod",
+      "field": "spec.shareProcessNamespace",
+      "blocked": "true",
+      "meaning": "Контейнеры одного Pod видят процессы друг друга.",
+      "expr": "!has(object.spec.shareProcessNamespace) || !object.spec.shareProcessNamespace"
+    },
+    "hostprocess": {
+      "name": "Windows HostProcess",
+      "field": "securityContext.windowsOptions.hostProcess",
+      "blocked": "true",
+      "meaning": "Значение true запрещено и у pod, и у его контейнеров.",
+      "cis": "5.2.11",
+      "container": "!has(c.securityContext) || !has(c.securityContext.windowsOptions) || !has(c.securityContext.windowsOptions.hostProcess) || !c.securityContext.windowsOptions.hostProcess",
+      "podGuard": "!has(object.spec.securityContext) || !has(object.spec.securityContext.windowsOptions) || !has(object.spec.securityContext.windowsOptions.hostProcess) || !object.spec.securityContext.windowsOptions.hostProcess"
+    },
+    "hostnet": {
+      "name": "Сеть узла",
+      "field": "spec.hostNetwork",
+      "blocked": "true",
+      "meaning": "Pod использует сеть узла.",
+      "cis": "5.2.5",
+      "expr": "!has(object.spec.hostNetwork) || !object.spec.hostNetwork"
+    },
+    "hostport": {
+      "name": "Привязка порта узла",
+      "field": "ports[].hostPort",
+      "blocked": "больше 0",
+      "meaning": "Контейнер резервирует сетевой порт на узле.",
+      "cis": "5.2.13",
+      "container": "!has(c.ports) || c.ports.all(port, !has(port.hostPort) || port.hostPort == 0)"
+    },
+    "netraw": {
+      "name": "Доступ к сырым сетевым сокетам",
+      "field": "securityContext.capabilities.add",
+      "blocked": "NET_RAW или ALL",
+      "meaning": "Контейнер явно добавляет NET_RAW или все Linux capabilities.",
+      "cis": "5.2.8",
+      "container": "!(has(c.securityContext) && has(c.securityContext.capabilities)) || !has(c.securityContext.capabilities.add) || !c.securityContext.capabilities.add.exists(x, x in [\"NET_RAW\",\"ALL\"])",
+      "linux": true
+    },
+    "capadd": {
+      "name": "Добавление Linux capabilities",
+      "field": "securityContext.capabilities.add",
+      "blocked": "непустой список",
+      "meaning": "Контейнер запрашивает дополнительные Linux capabilities.",
+      "cis": "5.2.9",
+      "container": "!(has(c.securityContext) && has(c.securityContext.capabilities)) || !has(c.securityContext.capabilities.add) || size(c.securityContext.capabilities.add) == 0",
+      "linux": true
+    },
+    "capdrop": {
+      "name": "Сохранение Linux capabilities",
+      "field": "securityContext.capabilities",
+      "blocked": "указан drop без ALL или непустой add",
+      "meaning": "Если список drop задан, он должен включать ALL. Добавление capabilities вызывает срабатывание.",
+      "cis": "5.2.10",
+      "container": "!(has(c.securityContext) && has(c.securityContext.capabilities)) || ((!has(c.securityContext.capabilities.drop) || \"ALL\" in c.securityContext.capabilities.drop) && (!has(c.securityContext.capabilities.add) || size(c.securityContext.capabilities.add) == 0))",
+      "linux": true
+    },
+    "requests": {
+      "name": "Нулевой или отрицательный запрос CPU или памяти",
+      "field": "resources.requests",
+      "blocked": "cpu ≤ 0 или memory ≤ 0",
+      "meaning": "Указанные запросы CPU и памяти проверяются независимо у рабочих и init-контейнеров.",
+      "container": "!has(c.resources) || !has(c.resources.requests) || ((!(\"cpu\" in c.resources.requests) || quantity(string(c.resources.requests[\"cpu\"])).isGreaterThan(quantity(\"0\"))) && (!(\"memory\" in c.resources.requests) || quantity(string(c.resources.requests[\"memory\"])).isGreaterThan(quantity(\"0\"))))",
+      "lists": ["containers", "initContainers"]
+    },
+    "memlimit": {
+      "name": "Нулевой или отрицательный лимит памяти",
+      "field": "resources.limits.memory",
+      "blocked": "≤ 0",
+      "meaning": "Проверяется значение лимита памяти у рабочих и init-контейнеров.",
+      "container": "!has(c.resources) || !has(c.resources.limits) || ((!(\"memory\" in c.resources.limits) || quantity(string(c.resources.limits[\"memory\"])).isGreaterThan(quantity(\"0\"))))",
+      "lists": ["containers", "initContainers"]
+    }
+  }
+}

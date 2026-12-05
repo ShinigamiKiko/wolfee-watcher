@@ -54,8 +54,9 @@ type apiEvent struct {
 }
 
 type Record struct {
-	EventUID string             `json:"eventUid,omitempty"`
-	Event    webhook.AuditEvent `json:"event"`
+	PolicyHits []policyHit        `json:"blockPolicyHits,omitempty"`
+	EventUID   string             `json:"eventUid,omitempty"`
+	Event      webhook.AuditEvent `json:"event"`
 }
 
 type Filter struct {
@@ -250,12 +251,16 @@ func (f Filter) Parse(line []byte) (Record, bool) {
 		ev.ImpersonatedGroups = a.ImpersonatedUser.Groups
 	}
 
+	hits := policyHits(a.Annotations)
 	for key, uid := range a.Annotations {
 		if strings.HasSuffix(key, eventIDAnnotation) && uid != "" {
-			return Record{EventUID: uid, Event: ev}, true
+			return Record{EventUID: uid, Event: ev, PolicyHits: hits}, true
 		}
 	}
 
+	if len(hits) > 0 {
+		return Record{Event: ev, PolicyHits: hits}, true
+	}
 	if code >= 400 && code != 401 && code != 403 {
 		return Record{}, false
 	}

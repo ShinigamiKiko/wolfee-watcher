@@ -34,6 +34,7 @@ export const SECTIONS = [
       { id: 'configmgmt', label: 'Configuration Mgmt' },
       { id: 'risk', label: 'Risk' },
       { id: 'policymgmt', label: 'Policy Management' },
+      { id: 'block-policy', label: 'Блок Полиси', icon: 'nav-policymgmt' },
     ],
   },
   {
@@ -121,7 +122,7 @@ export function Sidebar() {
                     className={`nav-item${isActive(item.id) ? ' active' : ''}`}
                     aria-current={isActive(item.id) ? 'page' : undefined}
                   >
-                    <Icon name={`nav-${item.id}`} size={18} />
+                    <Icon name={item.icon || `nav-${item.id}`} size={18} />
                     <span className="nav-label">{item.label}</span>
                   </Link>
                 </li>
