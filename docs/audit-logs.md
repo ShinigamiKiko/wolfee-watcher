@@ -311,8 +311,11 @@ receives audit records after admission. The API server continues to enforce Vali
 4. Configure the API-server audit webhook kubeconfig with server `https://<service-cluster-ip>:9443/audit`,
    `tls-server-name: block-policy-audit.wolfee-watcher.svc`, the server CA, and the dedicated client
    certificate/key. Mount this kubeconfig read-only and add `--audit-webhook-config-file=<mounted-path>`,
-   `--audit-webhook-mode=batch`, `--audit-webhook-batch-max-size=4` and `--audit-webhook-batch-max-wait=1s`
-   to each API server. Keep the existing file backend. Schedule the API-server restart and check readiness afterwards.
+   `--audit-webhook-mode=batch`, `--audit-webhook-batch-max-size=128` and `--audit-webhook-batch-max-wait=1s`
+   to each API server. Use `--audit-webhook-truncate-enabled=true`, `--audit-webhook-truncate-max-event-size=6291456`
+   and `--audit-webhook-truncate-max-batch-size=6291456` to fit requests within the receiver's 8 MiB limit.
+   Keep the existing file backend. Schedule the API-server restart and check readiness afterwards.
+   Monitor `apiserver_audit_error_total` against the cluster's actual request rate, particularly at startup.
 
 Only normalized policy hits enter the local reserve database. A successful webhook response acknowledges
 its disk transaction. Every five seconds an outstanding hit is checked for file delivery to the edge.
