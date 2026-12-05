@@ -268,6 +268,9 @@
   .bp-detail-head p {
     margin-top: 4px;
   }
+  .bp-detail-head h2 {
+    overflow-wrap: anywhere;
+  }
   .bp-detail-head small {
     color: var(--bp-blue);
     margin-bottom: 6px;
@@ -365,8 +368,6 @@
     white-space: pre-wrap;
   }
   pre {
-    max-height: 420px;
-    overflow: auto;
     background: var(--bp-bg);
     padding: 12px;
     border-radius: 5px;
@@ -380,8 +381,36 @@
   .bp-history h2 {
     margin-bottom: 12px;
   }
-  .bp-scroll {
-    overflow: auto;
+  .bp-window {
+    // Keep the surrounding policy panel as the visible frame.
+    border: 0;
+    border-radius: 0;
+    background: transparent;
+  }
+  .bp-history .bp-window {
+    margin-top: 10px;
+  }
+  .bp-panel > .dw-foot {
+    padding: 10px 14px;
+    border-top: 1px solid var(--bp-line);
+    footer {
+      padding: 0;
+      border: 0;
+    }
+  }
+  .bp-history > .dw-foot {
+    padding-inline: 0;
+    padding-bottom: 0;
+  }
+  .pager__controls {
+    flex-wrap: wrap;
+  }
+  .pager__sizes button {
+    padding: 0 9px;
+  }
+  .pager__sizes button[aria-pressed='true'] {
+    background: var(--accent-tint);
+    border-color: var(--border-active);
   }
   dialog {
     position: fixed;
@@ -569,6 +598,20 @@
     }
   }
   @media (max-width: 500px) {
+    .bp-tabs,
+    .bp-metric-data {
+      flex-wrap: wrap;
+    }
+    .bp-bars {
+      flex-basis: 100%;
+      min-width: 0;
+    }
+    .bp-history table {
+      min-width: 32rem;
+    }
+    .bp-history select {
+      max-width: 100%;
+    }
     .bp-pair {
       grid-template-columns: 1fr;
     }
@@ -578,5 +621,10 @@
     .bp-heading {
       align-items: flex-start;
     }
+  }
+}
+@media (max-width: 500px) {
+  .bp-page {
+    padding: 16px 12px 24px;
   }
 }

@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import { Icon } from '../../components/Icon';
+import { DataWindow } from '../../components/DataWindow';
 import { CisPackage } from './CisPackage';
 import { rules, download, yaml } from './model';
 export function Badge({ mode }) {
@@ -129,7 +130,19 @@ export function PolicyDetails({ row, isAdmin, onToggle, onActivity, busy }) {
           </button>
         ))}
       </div>
-      <div className="bp-detail">
+      <DataWindow
+        key={tab}
+        label={tab === 'yaml' ? 'Policy manifest' : 'Policy overview'}
+        className="bp-window bp-detail"
+        footer={
+          !row.imported &&
+          source === 'vap' && (
+            <footer>
+              <button onClick={() => onActivity(row.name)}>View policy activity</button>
+            </footer>
+          )
+        }
+      >
         {tab === 'yaml' ? (
           <>
             <button onClick={() => download(row.name, yaml(docs))}>Download YAML</button>
@@ -202,12 +215,7 @@ export function PolicyDetails({ row, isAdmin, onToggle, onActivity, busy }) {
             )}
           </>
         )}
-      </div>
-      {!row.imported && source === 'vap' && (
-        <footer>
-          <button onClick={() => onActivity(row.name)}>View policy activity</button>
-        </footer>
-      )}
+      </DataWindow>
     </aside>
   );
 }

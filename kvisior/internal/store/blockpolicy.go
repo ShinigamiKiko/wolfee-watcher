@@ -45,14 +45,14 @@ func (c *Scoped) RecordPolicyHits(ctx context.Context, ev *auditrules.Event, hit
 	}
 	return tx.Commit(ctx)
 }
-func (c *Scoped) PolicyActivity(ctx context.Context, policy string, alerts bool, before int64) (activity.Page, error) {
+func (c *Scoped) PolicyActivity(ctx context.Context, policy string, alerts bool, before int64, limit int) (activity.Page, error) {
 	page := activity.Page{Items: []activity.Entry{}}
 	since := time.Now().UTC().Add(-24 * time.Hour)
 	const where = ` FROM kvisior_violations WHERE cluster_id=$1 AND vtype='block-policy' AND ts >= $2 AND ($3='' OR rule_id=$3) AND (NOT $4 OR data->>'alert'='true')`
 	if err := c.s.pool.QueryRow(ctx, "SELECT count(*)"+where, c.id, since, policy, alerts).Scan(&page.Total); err != nil {
 		return page, err
 	}
-	rows, err := c.s.pool.Query(ctx, "SELECT id,data"+where+" AND ($5::bigint=0 OR id<$5) ORDER BY id DESC LIMIT 101", c.id, since, policy, alerts, before)
+	rows, err := c.s.pool.Query(ctx, "SELECT id,data"+where+" AND ($5::bigint=0 OR id<$5) ORDER BY id DESC LIMIT $6", c.id, since, policy, alerts, before, limit+1)
 	if err != nil {
 		return page, err
 	}
@@ -63,8 +63,8 @@ func (c *Scoped) PolicyActivity(ctx context.Context, policy string, alerts bool,
 		if err := rows.Scan(&id, &raw); err != nil {
 			return page, err
 		}
-		if len(page.Items) == 100 {
-			page.Next = page.Items[99].ID
+		if len(page.Items) == limit {
+			page.Next = page.Items[limit-1].ID
 			break
 		}
 		var e activity.Entry

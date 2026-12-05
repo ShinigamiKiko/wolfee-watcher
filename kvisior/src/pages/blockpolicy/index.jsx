@@ -1,7 +1,10 @@
-import { useState, useEffect, useCallback } from 'react';
+import { useState, useEffect, useLayoutEffect, useRef, useCallback } from 'react';
 import { usePerms } from '../../context/PermissionsContext';
 import { useClusters } from '../../context/ClusterContext';
 import { Icon } from '../../components/Icon';
+import { DataWindow } from '../../components/DataWindow';
+import { Pager, PAGE_SIZES } from '../../components/Pager';
+import { usePageSize } from '../../hooks/usePaged';
 import { PolicyDetails, Badge } from './PolicyDetails';
 import { PolicyForm } from './PolicyForm';
 import { Activity } from './Activity';
@@ -18,7 +21,11 @@ function loadImports(key) {
 }
 export function BlockPolicy() {
   const { current } = useClusters();
-  return <Workspace key={current} cluster={current} />;
+  return (
+    <div className="page active bp-page">
+      <Workspace key={current} cluster={current} />
+    </div>
+  );
 }
 function Workspace({ cluster }) {
   const { isAdmin } = usePerms();
@@ -80,7 +87,24 @@ function Workspace({ cluster }) {
         .toLowerCase()
         .includes(query.trim().toLowerCase()),
   );
-  const row = filtered.find(p => p.id === selected) || filtered[0];
+  const [pageSize, setPageSize] = usePageSize('block-policies');
+  const selectedIndex = Math.max(
+    0,
+    filtered.findIndex(p => p.id === selected),
+  );
+  const row = filtered[selectedIndex];
+  const page = Math.floor(selectedIndex / pageSize) + 1;
+  const offset = (page - 1) * pageSize;
+  const selectedButton = useRef(null);
+  useLayoutEffect(() => {
+    const button = selectedButton.current;
+    if (!button) return;
+    const container = button.parentElement;
+    const bounds = container.getBoundingClientRect();
+    const item = button.getBoundingClientRect();
+    if (item.top < bounds.top) container.scrollTop += item.top - bounds.top;
+    else if (item.bottom > bounds.bottom) container.scrollTop += item.bottom - bounds.bottom;
+  }, [row?.id, page, pageSize, tab]);
   function pick(id) {
     setQuery('');
     setSource('');
@@ -185,43 +209,68 @@ function Workspace({ cluster }) {
               <span>Policy / source</span>
               <span>Mode</span>
             </div>
-            {filtered.map(p => (
-              <button key={p.id} className="bp-row" aria-pressed={p.id === row?.id} onClick={() => setSelected(p.id)}>
-                <span className={'bp-tile bp-' + p.source}>
-                  <Icon name={p.source === 'ky' ? 'configmgmt' : 'vulnmgmt'} size={18} />
-                </span>
-                <span className="bp-identity">
-                  <b>{p.name}</b>
-                  <small>
-                    {p.source === 'ky' ? 'Kyverno' : 'Kubernetes'} · {p.scope}
-                    {p.imported ? ' · from file' : ''}
-                  </small>
-                </span>
-                <Badge mode={p.mode} />
-                <Icon name="chevron-right" size={16} />
-              </button>
-            ))}
-            {!filtered.length && (
-              <p className="bp-empty">
-                {!rows
-                  ? error
-                    ? 'Could not load the policy registry.'
-                    : 'Loading…'
-                  : list.length
-                    ? 'No policies match your search.'
-                    : 'No policies yet. Create a Kubernetes policy or import Kyverno YAML.'}
-                {rows && list.length > 0 && (
-                  <button
-                    onClick={() => {
-                      setQuery('');
-                      setSource('');
-                    }}
-                  >
-                    Clear filters
-                  </button>
-                )}
-              </p>
-            )}
+            <DataWindow
+              key={page}
+              label="Policy registry"
+              className="bp-window"
+              deps={[filtered.length > PAGE_SIZES[0]]}
+              footer={
+                filtered.length > PAGE_SIZES[0] && (
+                  <Pager
+                    total={filtered.length}
+                    page={page}
+                    pageSize={pageSize}
+                    noun="policies"
+                    onPage={n => setSelected(filtered[(n - 1) * pageSize].id)}
+                    onPageSize={setPageSize}
+                  />
+                )
+              }
+            >
+              {filtered.slice(offset, offset + pageSize).map(p => (
+                <button
+                  key={p.id}
+                  ref={p.id === row?.id ? selectedButton : null}
+                  className="bp-row"
+                  aria-pressed={p.id === row?.id}
+                  onClick={() => setSelected(p.id)}
+                >
+                  <span className={'bp-tile bp-' + p.source}>
+                    <Icon name={p.source === 'ky' ? 'configmgmt' : 'vulnmgmt'} size={18} />
+                  </span>
+                  <span className="bp-identity">
+                    <b>{p.name}</b>
+                    <small>
+                      {p.source === 'ky' ? 'Kyverno' : 'Kubernetes'} · {p.scope}
+                      {p.imported ? ' · from file' : ''}
+                    </small>
+                  </span>
+                  <Badge mode={p.mode} />
+                  <Icon name="chevron-right" size={16} />
+                </button>
+              ))}
+              {!filtered.length && (
+                <p className="bp-empty">
+                  {!rows
+                    ? error
+                      ? 'Could not load the policy registry.'
+                      : 'Loading…'
+                    : list.length
+                      ? 'No policies match your search.'
+                      : 'No policies yet. Create a Kubernetes policy or import Kyverno YAML.'}
+                  {rows && list.length > 0 && (
+                    <button
+                      onClick={() => {
+                        setQuery('');
+                        setSource('');
+                      }}
+                    >
+                      Clear filters
+                    </button>
+                  )}
+                </p>
+              )}
+            </DataWindow>
           </section>
           <PolicyDetails
             key={row?.id}

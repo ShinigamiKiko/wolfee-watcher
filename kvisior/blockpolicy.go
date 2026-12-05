@@ -97,7 +97,15 @@ func registerBlockPolicies(mux *http.ServeMux, st *store.Store, authed func(http
 				return
 			}
 		}
-		page, err := st.Cluster(clusterctx.Local()).PolicyActivity(r.Context(), q.Get("policy"), q.Get("alerts") == "true", before)
+		limit := 100
+		if raw := q.Get("limit"); raw != "" {
+			limit, err = strconv.Atoi(raw)
+			if err != nil || limit < 1 || limit > 150 {
+				http.Error(w, "invalid page size", http.StatusBadRequest)
+				return
+			}
+		}
+		page, err := st.Cluster(clusterctx.Local()).PolicyActivity(r.Context(), q.Get("policy"), q.Get("alerts") == "true", before, limit)
 		if err != nil {
 			http.Error(w, "audit storage unavailable", 503)
 			return
