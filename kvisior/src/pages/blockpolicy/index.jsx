@@ -6,6 +6,7 @@ import { PolicyDetails, Badge } from './PolicyDetails';
 import { PolicyForm } from './PolicyForm';
 import { Activity } from './Activity';
 import { Metrics } from './Metrics';
+import { AuditNotice } from './AuditNotice';
 import { root, registry, request, send, rules, kyRow } from './model';
 import './blockpolicy.scss';
 function loadImports(key) {
@@ -128,6 +129,7 @@ function Workspace({ cluster }) {
           )}
         </div>
       </div>
+      <AuditNotice cluster={cluster} tick={tick} />
       {notice && (
         <p role="status">
           {notice}{' '}

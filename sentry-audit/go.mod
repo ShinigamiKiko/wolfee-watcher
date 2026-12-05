@@ -6,8 +6,6 @@ require (
 	github.com/wolfee-watcher/pkg/alerts v0.0.0
 	github.com/wolfee-watcher/pkg/logging v0.0.0
 	github.com/wolfee-watcher/pkg/mtls v0.0.0
-	go.etcd.io/bbolt v1.4.3
-	golang.org/x/sync v0.10.0
 	k8s.io/api v0.29.2
 	k8s.io/apimachinery v0.29.2
 	k8s.io/client-go v0.29.2
@@ -42,7 +40,8 @@ require (
 	golang.org/x/crypto v0.17.0 // indirect
 	golang.org/x/net v0.19.0 // indirect
 	golang.org/x/oauth2 v0.10.0 // indirect
-	golang.org/x/sys v0.29.0 // indirect
+	golang.org/x/sync v0.1.0 // indirect
+	golang.org/x/sys v0.15.0 // indirect
 	golang.org/x/term v0.15.0 // indirect
 	golang.org/x/text v0.14.0 // indirect
 	golang.org/x/time v0.3.0 // indirect

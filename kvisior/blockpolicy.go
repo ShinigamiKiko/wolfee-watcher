@@ -4,11 +4,40 @@ import (
 	"encoding/json"
 	"net/http"
 	"strconv"
+	"time"
 
 	"github.com/wolfee-watcher/kvisior/internal/blockpolicy"
 	"github.com/wolfee-watcher/kvisior/internal/clusterctx"
 	"github.com/wolfee-watcher/kvisior/internal/store"
 )
+
+func blockPolicySource(nodes []store.AuditLogNode, now time.Time) string {
+	var reading, missing, uncertain int
+	for _, n := range nodes {
+		detected := n.APIServer && n.DetectedAt != nil && now.Sub(*n.DetectedAt) <= 2*time.Minute
+		reported := n.TailSeenAt != nil && now.Sub(*n.TailSeenAt) <= store.AuditLogTailFresh
+		switch {
+		case detected && !n.AuditEnabled:
+			missing++
+		case reported && n.TailState == "no-file":
+			missing++
+		case reported && n.TailState == "reading":
+			reading++
+		case detected || (n.TailSeenAt != nil && now.Sub(*n.TailSeenAt) <= 24*time.Hour):
+			uncertain++
+		}
+	}
+	switch {
+	case reading > 0 && missing+uncertain > 0:
+		return "partial"
+	case reading > 0:
+		return "connected"
+	case uncertain > 0:
+		return "unconfirmed"
+	default:
+		return "disconnected"
+	}
+}
 
 func registerBlockPolicies(mux *http.ServeMux, st *store.Store, authed func(http.Handler) http.Handler, fed *federation) {
 	api := blockpolicy.InCluster()
@@ -23,6 +52,19 @@ func registerBlockPolicies(mux *http.ServeMux, st *store.Store, authed func(http
 	}
 	mux.Handle(blockpolicy.Path, local(api))
 	mux.Handle(blockpolicy.Path+"/", local(api))
+	mux.Handle("GET "+blockpolicy.Path+"/audit-source", local(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		if st == nil {
+			http.Error(w, "audit status unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		nodes, err := st.Cluster(clusterctx.Local()).ListAuditLogNodes(r.Context())
+		if err != nil {
+			http.Error(w, "audit status unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]string{"state": blockPolicySource(nodes, time.Now())})
+	})))
 	mux.Handle("GET "+blockpolicy.Path+"/summary", local(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if st == nil {
 			http.Error(w, "audit storage unavailable", http.StatusServiceUnavailable)

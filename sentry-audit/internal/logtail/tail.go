@@ -132,6 +132,15 @@ func (t *Tailer) Status() Status {
 		Path: t.path, State: s.name, Error: s.err,
 		Lines: t.Stats.Lines.Load(), Sent: t.Stats.Sent.Load(), Rejected: t.Stats.Rejected.Load(),
 	}
+	// A descriptor can remain readable after its path has disappeared.
+	if out.State == StateReading {
+		info, err := os.Stat(t.path)
+		if err != nil {
+			out.State, out.Error = StateNoFile, err.Error()
+		} else if !info.Mode().IsRegular() {
+			out.State, out.Error = StateNoFile, "audit path is not a regular file"
+		}
+	}
 	if ns := t.Stats.LastSentAt.Load(); ns > 0 {
 		at := time.Unix(0, ns).UTC()
 		out.LastRecordAt = &at

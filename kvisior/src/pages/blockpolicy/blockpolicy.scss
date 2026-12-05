@@ -117,6 +117,33 @@
   .bp-heading p {
     margin-top: 5px;
   }
+  .bp-audit-notice {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 16px;
+    padding: 12px 14px;
+    margin-bottom: 16px;
+    border: 1px solid #625037;
+    border-radius: 6px;
+    background: #251f17;
+    color: #ffdda4;
+  }
+  .bp-audit-notice p {
+    color: #e6d9c7;
+    margin-top: 3px;
+  }
+  .bp-audit-notice button {
+    flex-shrink: 0;
+    background: transparent;
+    border-color: transparent;
+    font-size: 20px;
+    line-height: 1;
+    padding: 5px 8px;
+  }
+  .bp-audit-notice button:hover {
+    border-color: currentColor;
+  }
   .bp-actions {
     flex-wrap: wrap;
   }
