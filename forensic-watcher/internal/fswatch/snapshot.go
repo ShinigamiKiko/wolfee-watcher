@@ -14,10 +14,9 @@ import (
 )
 
 const (
-	maxHashBytes  = 10 << 20
-	aufsWhiteout  = ".wh."
-	aufsOpaque    = ".wh..wh..opq"
-	overlayOpaque = "trusted.overlay.opaque"
+	maxHashBytes = 10 << 20
+	aufsWhiteout = ".wh."
+	aufsOpaque   = ".wh..wh..opq"
 )
 
 const (
@@ -27,23 +26,23 @@ const (
 )
 
 func (w *Watcher) snapDir(dir string, prev map[string]FileEntry) (map[string]FileEntry, error) {
-	if _, err := os.Stat(dir); err != nil {
-		return nil, fmt.Errorf("upperdir not found: %s: %w", dir, err)
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return nil, fmt.Errorf("open upperdir: %w", err)
 	}
+	defer root.Close()
 	out := make(map[string]FileEntry)
-	err := filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
-		if err != nil || path == dir {
+	err = fs.WalkDir(root.FS(), ".", func(name string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if name == "." {
 			return nil
 		}
 		if len(out) >= maxFilesPerDiff {
-			return filepath.SkipAll
+			return fmt.Errorf("snapshot exceeds %d entries", maxFilesPerDiff)
 		}
-		rel := "/" + strings.TrimPrefix(strings.TrimPrefix(path, dir), "/")
-		if d.IsDir() {
-			if isOpaqueDir(path) {
-				out[rel+"/"] = FileEntry{Path: rel + "/", kind: kindOpaqueDir}
-			}
-		}
+		rel := "/" + name
 		base := filepath.Base(rel)
 		if base == aufsOpaque {
 			parent := filepath.Dir(rel)
@@ -55,9 +54,9 @@ func (w *Watcher) snapDir(dir string, prev map[string]FileEntry) (map[string]Fil
 			out[target] = FileEntry{Path: target, kind: kindWhiteout}
 			return nil
 		}
-		info, err := d.Info()
+		info, err := root.Lstat(name)
 		if err != nil {
-			return nil
+			return err
 		}
 		if isOverlayWhiteout(info) {
 			out[rel] = FileEntry{Path: rel, kind: kindWhiteout}
@@ -68,22 +67,37 @@ func (w *Watcher) snapDir(dir string, prev map[string]FileEntry) (map[string]Fil
 			Size:  info.Size(),
 			Mtime: info.ModTime().UTC().Format(time.RFC3339Nano),
 		}
-		metadata, err := readMetadata(path, info)
+		metadata, err := readMetadata(root, name, info)
 		if err != nil {
-			return fmt.Errorf("read metadata for %s: %w", path, err)
+			return fmt.Errorf("read metadata for %s: %w", name, err)
 		}
 		e.Metadata = metadata
+		if info.IsDir() && metadata.OverlayOpaque {
+			out[rel+"/"] = FileEntry{Path: rel + "/", kind: kindOpaqueDir}
+		}
+		if metadata.Whiteout {
+			e.kind = kindWhiteout
+		}
 		if info.Mode().IsRegular() && info.Size() > 0 && info.Size() <= maxHashBytes {
-			if p, ok := prev[rel]; ok && p.kind == kindFile && p.Size == e.Size && p.Mtime == e.Mtime && p.SHA256 != "" {
+			if p, ok := prev[rel]; ok && p.kind == kindFile && p.Size == e.Size && p.Mtime == e.Mtime && p.Metadata != nil && p.Metadata.Ctime == metadata.Ctime && p.Metadata.Inode == metadata.Inode && p.Metadata.Device == metadata.Device && p.SHA256 != "" {
 				e.SHA256 = p.SHA256
 			} else {
-				e.SHA256 = hashFile(path)
+				e.SHA256, err = hashFile(root, name, info)
+				if err != nil {
+					return err
+				}
 			}
 		}
 		out[rel] = e
 		return nil
 	})
-	return out, err
+	if err != nil {
+		return nil, err
+	}
+	if len(out) > maxFilesPerDiff {
+		return nil, fmt.Errorf("snapshot exceeds %d entries", maxFilesPerDiff)
+	}
+	return out, nil
 }
 
 func isOverlayWhiteout(info fs.FileInfo) bool {
@@ -94,21 +108,26 @@ func isOverlayWhiteout(info fs.FileInfo) bool {
 	return ok && st.Rdev == 0
 }
 
-func isOpaqueDir(path string) bool {
-	buf := make([]byte, 4)
-	n, err := syscall.Getxattr(path, overlayOpaque, buf)
-	return err == nil && n > 0 && buf[0] == 'y'
-}
-
-func hashFile(path string) string {
-	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+func hashFile(root *os.Root, name string, expected os.FileInfo) (string, error) {
+	f, err := root.OpenFile(name, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	if err != nil {
-		return ""
+		return "", err
 	}
 	defer f.Close()
-	h := sha256.New()
-	if _, err := io.Copy(h, f); err != nil {
-		return ""
+	info, err := f.Stat()
+	if err != nil {
+		return "", err
 	}
-	return hex.EncodeToString(h.Sum(nil))
+	if !info.Mode().IsRegular() || !os.SameFile(info, expected) || info.Size() != expected.Size() {
+		return "", fmt.Errorf("file changed before hashing %s", name)
+	}
+	h := sha256.New()
+	n, err := io.Copy(h, io.LimitReader(f, info.Size()+1))
+	if err != nil {
+		return "", err
+	}
+	if n != info.Size() {
+		return "", fmt.Errorf("file size changed while hashing %s", name)
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
 }

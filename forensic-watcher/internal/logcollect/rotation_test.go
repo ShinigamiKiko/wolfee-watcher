@@ -1,10 +1,13 @@
 package logcollect
 
 import (
+	"context"
+	"fmt"
+	"github.com/wolfee-watcher/forensic-watcher/internal/fswatch"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
-	"time"
 )
 
 func TestReadsRotatedFilesAndSkipsCompressed(t *testing.T) {
@@ -18,40 +21,82 @@ func TestReadsRotatedFilesAndSkipsCompressed(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	files := logFiles(dir)
-	if len(files) != 2 {
-		t.Fatalf("files = %v", files)
+	files, err := logFiles(dir)
+	if err != nil || len(files) != 2 {
+		t.Fatalf("files %v: %v", files, err)
 	}
-	c := &Collector{files: map[string]*fileState{}, cursors: map[string]time.Time{}}
-	var all []string
-	for _, f := range files {
-		entries, _, err := c.readFile(f, time.Time{})
-		if err != nil {
-			t.Fatal(err)
-		}
-		for _, e := range entries {
-			all = append(all, e.Log)
-		}
+	batches, _ := startCentral(t, nil)
+	c := New(dir, "node-test", fswatch.NewCentralClient(), nil)
+	ct := container{ns: "ns", pod: "pod", name: "app", dir: dir}
+	if err := c.collectContainer(context.Background(), ct); err != nil {
+		t.Fatal(err)
 	}
-	if len(all) != 3 {
-		t.Fatalf("lines = %v", all)
+	if got := len(flatten(*batches)); got != 3 {
+		t.Fatalf("got %d lines", got)
 	}
 }
 
-func TestCursorSkipsAlreadyStoredLines(t *testing.T) {
-	dir := t.TempDir()
-	p := filepath.Join(dir, "0.log")
-	body := "2026-10-10T08:00:01.000000000Z stdout F old\n2026-10-10T08:00:05.000000000Z stdout F new\n"
-	if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+func TestRotationAndPodNameReuse(t *testing.T) {
+	batches, _ := startCentral(t, nil)
+	root := t.TempDir()
+	c := New(root, "node-test", fswatch.NewCentralClient(), nil)
+	write := func(uid, body string) string {
+		dir := filepath.Join(root, "ns_pod_"+uid, "app")
+		if err := os.MkdirAll(dir, 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "0.log"), []byte(body), 0644); err != nil {
+			t.Fatal(err)
+		}
+		return dir
+	}
+	dir := write("old", "2026-10-10T08:00:02Z stdout F original\n")
+	c.poll(context.Background())
+	if err := os.Rename(filepath.Join(dir, "0.log"), filepath.Join(dir, "0.log.rotated")); err != nil {
 		t.Fatal(err)
 	}
-	c := &Collector{files: map[string]*fileState{}, cursors: map[string]time.Time{}}
-	cursor, _ := time.Parse(time.RFC3339Nano, "2026-10-10T08:00:01.000000000Z")
-	entries, _, err := c.readFile(p, cursor)
-	if err != nil {
+	write("old", "2026-10-10T08:00:02Z stdout F new-file-with-a-longer-line\n")
+	write("new", "2026-10-10T08:00:01Z stdout F another-pod\n")
+	c.poll(context.Background())
+	c.poll(context.Background())
+	lines := flatten(*batches)
+	if len(lines) != 3 {
+		t.Fatalf("delivered lines: %v", lines)
+	}
+	got := map[string]bool{}
+	for _, line := range lines {
+		got[line] = true
+	}
+	if !got["original"] || !got["new-file-with-a-longer-line"] || !got["another-pod"] {
+		t.Fatal(lines)
+	}
+}
+
+func TestEqualTimestampsResumeAcrossChunksAndRestart(t *testing.T) {
+	batches, _ := startCentral(t, func(n int) bool { return n == 2 })
+	root := t.TempDir()
+	dir := filepath.Join(root, "ns_pod_uid", "app")
+	if err := os.MkdirAll(dir, 0755); err != nil {
 		t.Fatal(err)
 	}
-	if len(entries) != 1 || entries[0].Log != "new" {
-		t.Fatalf("entries = %+v", entries)
+	var lines strings.Builder
+	const total = maxLinesPerBatch + 2
+	for i := 0; i < total; i++ {
+		fmt.Fprintf(&lines, "2026-10-10T08:00:01Z stdout F line-%d\n", i)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "0.log"), []byte(lines.String()), 0644); err != nil {
+		t.Fatal(err)
+	}
+	ct := container{ns: "ns", pod: "pod", name: "app", dir: dir}
+	c := New(root, "node-test", fswatch.NewCentralClient(), nil)
+	if err := c.collectContainer(context.Background(), ct); err == nil {
+		t.Fatal("expected second request to fail")
+	}
+	c = New(root, "node-test", fswatch.NewCentralClient(), nil)
+	if err := c.collectContainer(context.Background(), ct); err != nil {
+		t.Fatal(err)
+	}
+	if len(*batches) != 2 || len((*batches)[0]) != maxLinesPerBatch || len((*batches)[1]) != 2 {
+		t.Fatal("incorrect batches")
 	}
 }

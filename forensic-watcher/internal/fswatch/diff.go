@@ -32,22 +32,43 @@ func (w *Watcher) GetDiff(ctx context.Context, ns, pod string) ([]FileEntry, err
 
 func (w *Watcher) pollAll(ctx context.Context) {
 	w.mu.RLock()
-	states := make([]*watchState, 0, len(w.watches))
-	for _, s := range w.watches {
-		states = append(states, s)
+	keys := make(map[string]bool, len(w.watches)+len(w.final))
+	for key := range w.watches {
+		keys[key] = true
+	}
+	for key := range w.final {
+		keys[key] = true
 	}
 	w.mu.RUnlock()
-
 	sem := make(chan struct{}, 4)
 	var wg sync.WaitGroup
-	for _, s := range states {
+	for key := range keys {
+		select {
+		case <-ctx.Done():
+			wg.Wait()
+			return
+		case sem <- struct{}{}:
+		}
 		wg.Add(1)
-		sem <- struct{}{}
-		go func(s *watchState) {
+		go func() {
 			defer wg.Done()
 			defer func() { <-sem }()
-			w.pollWatch(ctx, s)
-		}(s)
+			lock := w.podLock(key)
+			lock.Lock()
+			defer lock.Unlock()
+			w.mu.RLock()
+			s := w.watches[key]
+			w.mu.RUnlock()
+			delivered := w.flushFinal(ctx, key)
+			if s != nil {
+				if err := w.persistWatch(ctx, s); err != nil {
+					slog.Warn("watch_register_failed", "key", key, "error", err)
+				}
+				if delivered {
+					w.pollWatch(ctx, s)
+				}
+			}
+		}()
 	}
 	wg.Wait()
 }
@@ -67,17 +88,21 @@ func (w *Watcher) pollWatch(ctx context.Context, s *watchState) {
 			slog.Error("restarted_layer_unreadable", "component", "forensic-watcher/fswatch", "key", key, "container", short(l.containerID), "error", err)
 			return
 		}
+		next.source, next.registerPending = s.source, s.registerPending
 		w.mu.Lock()
 		if w.watches[key] == s {
 			w.watches[key] = next
 		}
 		w.mu.Unlock()
 		slog.Info("container_restarted", "component", "forensic-watcher/fswatch", "key", key, "old_container", short(s.containerID), "new_container", short(l.containerID), "baseline_files", len(next.lastSnap))
-		w.flushPending(ctx, next)
+		if w.flushFinal(ctx, key) {
+			w.flushPending(ctx, next)
+		}
 	case errors.Is(err, errPodGone), errors.Is(err, errNotRunning):
 		w.finalDiff(ctx, s)
 		w.retire(ctx, s, err)
 	case errors.Is(err, errOtherNode):
+		w.finalDiff(ctx, s)
 		w.mu.Lock()
 		if w.watches[key] == s {
 			delete(w.watches, key)
@@ -92,14 +117,46 @@ func (w *Watcher) pollWatch(ctx context.Context, s *watchState) {
 }
 
 func (w *Watcher) finalDiff(ctx context.Context, s *watchState) {
-	if _, err := os.Stat(s.upperDir); err != nil {
-		return
+	current, err := w.snapDir(s.upperDir, s.lastSnap)
+	if err == nil {
+		diffs := buildDiffs(current, s.lastSnap, lowerLookup(s.lowerDirs), time.Now().UTC().Format(time.RFC3339))
+		for i := range diffs {
+			diffs[i].ContainerID = s.containerID
+		}
+		s.pending = append(s.pending, diffs...)
+		w.storeLastSnap(s, current)
+	} else if !errors.Is(err, os.ErrNotExist) {
+		slog.Warn("final_snapshot_failed", "ns", s.ns, "pod", s.pod, "error", err)
 	}
-	if err := w.diffAndStore(ctx, s); err != nil {
-		slog.Error("final_diff_failed", "component", "forensic-watcher/fswatch", "ns", s.ns, "pod", s.pod, "error", err)
+	if len(s.pending) > 0 && !w.flushPending(ctx, s) {
+		key := s.ns + "/" + s.pod
+		w.mu.Lock()
+		// Keep only the captured events after the container's upperdir goes away.
+		w.final[key] = append(w.final[key], &watchState{ns: s.ns, pod: s.pod, pending: s.pending})
+		s.pending = nil
+		w.mu.Unlock()
 	}
 }
 
+func (w *Watcher) flushFinal(ctx context.Context, key string) bool {
+	w.mu.RLock()
+	queue := w.final[key]
+	w.mu.RUnlock()
+	for len(queue) > 0 {
+		if !w.flushPending(ctx, queue[0]) {
+			return false
+		}
+		queue = queue[1:]
+		w.mu.Lock()
+		if len(queue) == 0 {
+			delete(w.final, key)
+		} else {
+			w.final[key] = queue
+		}
+		w.mu.Unlock()
+	}
+	return true
+}
 func (w *Watcher) retire(ctx context.Context, s *watchState, reason error) {
 	key := s.ns + "/" + s.pod
 	w.mu.Lock()
@@ -118,7 +175,9 @@ func (w *Watcher) retire(ctx context.Context, s *watchState, reason error) {
 }
 
 func (w *Watcher) diffAndStore(ctx context.Context, s *watchState) error {
-	w.flushPending(ctx, s)
+	if !w.flushPending(ctx, s) {
+		return fmt.Errorf("previous events awaiting delivery")
+	}
 	prev := w.copyLastSnap(s)
 	current, err := w.snapDir(s.upperDir, prev)
 	if err != nil {
@@ -133,27 +192,25 @@ func (w *Watcher) diffAndStore(ctx context.Context, s *watchState) error {
 		diffs[i].ContainerID = s.containerID
 	}
 	slog.Info("diff_found", "component", "forensic-watcher/fswatch", "ns", s.ns, "pod", s.pod, "changes", len(diffs))
-	if err := w.insertDiffs(ctx, s, diffs); err != nil {
-		return err
-	}
+	s.pending = diffs
 	w.storeLastSnap(s, current)
+	if !w.flushPending(ctx, s) {
+		return errors.New("captured events awaiting delivery")
+	}
 	return nil
 }
 
-func (w *Watcher) flushPending(ctx context.Context, s *watchState) {
-	w.mu.RLock()
-	pending := s.pending
-	w.mu.RUnlock()
-	if len(pending) == 0 {
-		return
+func (w *Watcher) flushPending(ctx context.Context, s *watchState) bool {
+	for len(s.pending) > 0 {
+		n := min(len(s.pending), maxFilesPerDiff)
+		if err := w.insertDiffs(ctx, s, s.pending[:n]); err != nil {
+			slog.Warn("event_store_failed", "ns", s.ns, "pod", s.pod, "error", err)
+			return false
+		}
+		s.pending = s.pending[n:]
 	}
-	if err := w.insertDiffs(ctx, s, pending); err != nil {
-		slog.Warn("baseline_store_failed", "component", "forensic-watcher/fswatch", "ns", s.ns, "pod", s.pod, "files", len(pending), "error", err)
-		return
-	}
-	w.mu.Lock()
 	s.pending = nil
-	w.mu.Unlock()
+	return true
 }
 
 func lowerLookup(lowers []string) func(string) bool {

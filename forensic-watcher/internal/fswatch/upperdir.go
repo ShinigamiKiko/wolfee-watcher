@@ -63,9 +63,6 @@ func (w *Watcher) resolveLayer(ctx context.Context, ns, pod string, runningOnly 
 	}
 	l, err := findLayerFromHostMounts(id, w.containerdRoot, snapshotsBase)
 	if err != nil {
-		if runningOnly {
-			return layer{}, fmt.Errorf("layer lookup for %s/%s (id=%s): %v: %w", ns, pod, id[:12], err, errNotRunning)
-		}
 		return layer{}, fmt.Errorf("upperdir lookup failed for %s/%s (id=%s): %w", ns, pod, id[:12], err)
 	}
 	l.containerID = id

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"hash/crc32"
 	"log/slog"
 	"sync"
 	"time"
@@ -60,20 +61,23 @@ type Watcher struct {
 	central        *CentralClient
 	client         kubernetes.Interface
 
-	mu       sync.RWMutex
-	watches  map[string]*watchState
-	starting map[string]bool
+	mu        sync.RWMutex
+	watches   map[string]*watchState
+	lifecycle [64]sync.Mutex
+	final     map[string][]*watchState
 }
 
 type watchState struct {
-	ns          string
-	pod         string
-	containerID string
-	upperDir    string
-	lowerDirs   []string
-	startedAt   time.Time
-	lastSnap    map[string]FileEntry
-	pending     []FileEntry
+	ns              string
+	pod             string
+	containerID     string
+	upperDir        string
+	lowerDirs       []string
+	startedAt       time.Time
+	lastSnap        map[string]FileEntry
+	pending         []FileEntry
+	source          string
+	registerPending bool
 }
 
 func New(nodeName, containerdRoot string, central *CentralClient, client kubernetes.Interface) *Watcher {
@@ -83,7 +87,7 @@ func New(nodeName, containerdRoot string, central *CentralClient, client kuberne
 		central:        central,
 		client:         client,
 		watches:        make(map[string]*watchState),
-		starting:       make(map[string]bool),
+		final:          make(map[string][]*watchState),
 	}
 }
 
@@ -105,46 +109,62 @@ func (w *Watcher) RestoreWatches(ctx context.Context) {
 	if w.central == nil {
 		return
 	}
-	opCtx, cancel := context.WithTimeout(ctx, pgOpTimeout)
-	watches, err := w.central.PullActiveWatches(opCtx)
-	cancel()
-	if err != nil {
-		slog.Error("watch_restore_failed", "component", "forensic-watcher/fswatch", "error", err)
-		return
-	}
-	for _, watch := range watches {
-		err := w.StartWatch(ctx, watch.Namespace, watch.Pod, watch.Source)
-		switch {
-		case err == nil, errors.Is(err, errOtherNode):
-		case errors.Is(err, errPodGone), errors.Is(err, errNotRunning):
-			opCtx, cancel := context.WithTimeout(ctx, pgOpTimeout)
-			if derr := w.central.DeleteWatch(opCtx, watch.Namespace, watch.Pod); derr != nil {
-				slog.Error("watch_unregister_failed", "component", "forensic-watcher/fswatch", "namespace", watch.Namespace, "pod", watch.Pod, "error", derr)
-			} else {
-				slog.Warn("watch_restore_closed", "component", "forensic-watcher/fswatch", "namespace", watch.Namespace, "pod", watch.Pod, "error", err)
+	for delay := time.Second; ctx.Err() == nil; delay = min(2*delay, time.Minute) {
+		opCtx, cancel := context.WithTimeout(ctx, pgOpTimeout)
+		watches, err := w.central.PullActiveWatches(opCtx)
+		cancel()
+		retry := err != nil
+		if err != nil {
+			slog.Warn("watch_restore_failed", "error", err)
+		}
+		for _, watch := range watches {
+			if ctx.Err() != nil {
+				return
 			}
-			cancel()
-		default:
-			slog.Warn("watch_restore_skipped", "component", "forensic-watcher/fswatch", "namespace", watch.Namespace, "pod", watch.Pod, "error", err)
+			err := w.StartWatch(ctx, watch.Namespace, watch.Pod, watch.Source)
+			switch {
+			case err == nil, errors.Is(err, errOtherNode):
+			case errors.Is(err, errPodGone), errors.Is(err, errNotRunning):
+				opCtx, cancel := context.WithTimeout(ctx, pgOpTimeout)
+				err = w.central.DeleteWatch(opCtx, watch.Namespace, watch.Pod)
+				cancel()
+				if err != nil {
+					retry = true
+					slog.Warn("watch_unregister_failed", "namespace", watch.Namespace, "pod", watch.Pod, "error", err)
+				}
+			default:
+				retry = true
+				slog.Warn("watch_restore_skipped", "namespace", watch.Namespace, "pod", watch.Pod, "error", err)
+			}
+		}
+		if !retry {
+			return
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(delay):
 		}
 	}
+}
+
+// Serialize lifecycle transitions for the same pod without holding the map lock during I/O.
+func (w *Watcher) podLock(key string) *sync.Mutex {
+	return &w.lifecycle[crc32.ChecksumIEEE([]byte(key))%uint32(len(w.lifecycle))]
 }
 
 func (w *Watcher) StartWatch(ctx context.Context, ns, pod, source string) error {
 	key := ns + "/" + pod
 
-	w.mu.Lock()
-	if _, ok := w.watches[key]; ok || w.starting[key] {
-		w.mu.Unlock()
-		return nil
+	lock := w.podLock(key)
+	lock.Lock()
+	defer lock.Unlock()
+	w.mu.RLock()
+	current := w.watches[key]
+	w.mu.RUnlock()
+	if current != nil {
+		return w.persistWatch(ctx, current)
 	}
-	w.starting[key] = true
-	w.mu.Unlock()
-	defer func() {
-		w.mu.Lock()
-		delete(w.starting, key)
-		w.mu.Unlock()
-	}()
 
 	l, err := w.resolveLayer(ctx, ns, pod, true)
 	if err != nil {
@@ -156,13 +176,17 @@ func (w *Watcher) StartWatch(ctx context.Context, ns, pod, source string) error 
 	}
 
 	w.mu.Lock()
+	state.source = source
+	state.registerPending = w.central != nil
 	w.watches[key] = state
 	w.mu.Unlock()
 
-	w.persistWatch(ctx, key, ns, pod, source)
-	w.flushPending(ctx, state)
+	err = w.persistWatch(ctx, state)
+	if w.flushFinal(ctx, key) {
+		w.flushPending(ctx, state)
+	}
 	slog.Info("watch_started", "component", "forensic-watcher/fswatch", "key", key, "container", short(l.containerID), "upper_dir", l.upperDir, "baseline_files", len(state.lastSnap))
-	return nil
+	return err
 }
 
 func (w *Watcher) newWatchState(ns, pod string, l layer) (*watchState, error) {
@@ -183,22 +207,31 @@ func (w *Watcher) newWatchState(ns, pod string, l layer) (*watchState, error) {
 	}, nil
 }
 
-func (w *Watcher) persistWatch(ctx context.Context, key, ns, pod, source string) {
-	if w.central == nil {
-		return
+func (w *Watcher) persistWatch(ctx context.Context, s *watchState) error {
+	if !s.registerPending {
+		return nil
 	}
 	opCtx, cancel := context.WithTimeout(ctx, pgOpTimeout)
 	defer cancel()
-	if err := w.central.UpsertWatch(opCtx, ns, pod, source); err != nil {
-		slog.Error("watch_register_failed", "component", "forensic-watcher/fswatch", "key", key, "error", err)
+	if err := w.central.UpsertWatch(opCtx, s.ns, s.pod, s.source); err != nil {
+		return fmt.Errorf("register watch %s/%s: %w", s.ns, s.pod, err)
 	}
+	s.registerPending = false
+	return nil
 }
 
 func (w *Watcher) StopWatch(ctx context.Context, ns, pod string) {
 	key := ns + "/" + pod
+	lock := w.podLock(key)
+	lock.Lock()
+	defer lock.Unlock()
 	w.mu.Lock()
+	state := w.watches[key]
 	delete(w.watches, key)
 	w.mu.Unlock()
+	if state != nil {
+		w.finalDiff(ctx, state)
+	}
 	if w.central != nil {
 		opCtx, cancel := context.WithTimeout(ctx, pgOpTimeout)
 		defer cancel()

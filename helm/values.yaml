@@ -108,7 +108,7 @@ centralMigrate:
     repository: localhost/wolfee-watcher/central-migrate
     tag: latest
     pullPolicy: Never
-  schemaVersion: "0024-runtime-delivery"
+  schemaVersion: "0025-log-file-offsets"
   adminBootstrapPassword: ""
   resources:
     requests:
