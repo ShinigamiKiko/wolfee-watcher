@@ -5,6 +5,15 @@ metadata:
   name: {{ .Release.Name }}-block-policy
 rules:
   - apiGroups: ["admissionregistration.k8s.io"]
+    resources: ["validatingwebhookconfigurations"]
+    verbs: ["list"]
+  {{- with .Values.ui.blockPolicyDeleteNames }}
+  - apiGroups: ["admissionregistration.k8s.io"]
+    resources: ["validatingadmissionpolicies"]
+    resourceNames: {{ . | toJson }}
+    verbs: ["delete"]
+  {{- end }}
+  - apiGroups: ["admissionregistration.k8s.io"]
     resources: ["validatingadmissionpolicies"]
     verbs: ["get", "list", "create", "patch"]
   - apiGroups: ["admissionregistration.k8s.io"]

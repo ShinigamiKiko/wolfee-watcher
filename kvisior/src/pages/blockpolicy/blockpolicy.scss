@@ -381,6 +381,29 @@
   .bp-history h2 {
     margin-bottom: 12px;
   }
+  .bp-hook-config {
+    padding: 8px 12px 16px;
+    overflow-wrap: anywhere;
+    border-bottom: 1px solid var(--bp-line);
+  }
+  .bp-hook {
+    padding-block: 4px 8px;
+    dl {
+      display: grid;
+      grid-template-columns: auto minmax(0, 1fr);
+      gap: 4px 12px;
+    }
+    dd {
+      margin: 0;
+    }
+    ul {
+      padding-inline-start: 20px;
+    }
+  }
+  button.bp-delete {
+    color: #ffa89e;
+    margin-right: auto;
+  }
   .bp-window {
     // Keep the surrounding policy panel as the visible frame.
     border: 0;

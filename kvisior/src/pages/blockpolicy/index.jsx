@@ -10,6 +10,7 @@ import { PolicyForm } from './PolicyForm';
 import { Activity } from './Activity';
 import { Metrics } from './Metrics';
 import { AuditNotice } from './AuditNotice';
+import { AdmissionWebhooks } from './AdmissionWebhooks';
 import { root, registry, request, send, rules, kyRow } from './model';
 import './blockpolicy.scss';
 function loadImports(key) {
@@ -45,7 +46,9 @@ function Workspace({ cluster }) {
     [busy, setBusy] = useState(false),
     [notice, setNotice] = useState('');
   const reload = useCallback(() => setTick(x => x + 1), []);
+  const showingWebhooks = tab === 'webhooks';
   useEffect(() => {
+    if (showingWebhooks) return;
     const a = new AbortController();
     setError('');
     request(root, { signal: a.signal })
@@ -62,7 +65,7 @@ function Workspace({ cluster }) {
         if (!a.signal.aborted) setSummary(null);
       });
     return () => a.abort();
-  }, [tick]);
+  }, [tick, showingWebhooks]);
   useEffect(() => {
     const timer = setInterval(reload, 30000);
     return () => clearInterval(timer);
@@ -138,22 +141,28 @@ function Workspace({ cluster }) {
       <div className="bp-heading">
         <div>
           <h1>Block Policies</h1>
-          <p>Manage Kubernetes admission policies and review policy hits.</p>
+          <p>
+            {tab === 'webhooks'
+              ? 'Inspect the services that validate Kubernetes API requests.'
+              : 'Manage Kubernetes admission policies and review policy hits.'}
+          </p>
         </div>
-        <div className="bp-actions">
-          <button onClick={() => setForm('import')}>
-            <Icon name="download" size={16} />
-            Import Kyverno
-          </button>
-          {isAdmin && (
-            <button className="bp-primary" onClick={() => setForm('create')}>
-              <Icon name="plus" size={16} />
-              Create policy
+        {tab !== 'webhooks' && (
+          <div className="bp-actions">
+            <button onClick={() => setForm('import')}>
+              <Icon name="download" size={16} />
+              Import Kyverno
             </button>
-          )}
-        </div>
+            {isAdmin && (
+              <button className="bp-primary" onClick={() => setForm('create')}>
+                <Icon name="plus" size={16} />
+                Create policy
+              </button>
+            )}
+          </div>
+        )}
       </div>
-      <AuditNotice cluster={cluster} tick={tick} />
+      {tab !== 'webhooks' && <AuditNotice cluster={cluster} tick={tick} />}
       {notice && (
         <p role="status">
           {notice}{' '}
@@ -162,17 +171,18 @@ function Workspace({ cluster }) {
           </button>
         </p>
       )}
-      {error && (
+      {!showingWebhooks && error && (
         <p className="bp-error" role="alert">
           {error} <button onClick={reload}>Retry</button>
         </p>
       )}
-      {warnings.map(w => (
-        <p key={w} className="bp-error">
-          {w}
-        </p>
-      ))}
-      <Metrics list={rows && list} summary={summary} />
+      {!showingWebhooks &&
+        warnings.map(w => (
+          <p key={w} className="bp-error">
+            {w}
+          </p>
+        ))}
+      {tab !== 'webhooks' && <Metrics list={rows && list} summary={summary} />}
       <nav className="bp-tabs" aria-label="Block Policies sections">
         <button aria-pressed={tab === 'list'} onClick={() => setTab('list')}>
           <Icon name="auditlogs" size={16} /> Policies <span className="bp-count">{rows ? list.length : '—'}</span>
@@ -185,6 +195,9 @@ function Workspace({ cluster }) {
           }}
         >
           <Icon name="syshealth" size={16} /> Policy hits <span className="bp-count">{summary?.total ?? '—'}</span>
+        </button>
+        <button aria-pressed={tab === 'webhooks'} onClick={() => setTab('webhooks')}>
+          Admission webhooks
         </button>
       </nav>
       {tab === 'list' ? (
@@ -277,6 +290,9 @@ function Workspace({ cluster }) {
             row={row}
             isAdmin={isAdmin}
             onToggle={toggle}
+            cluster={cluster}
+            onChange={reload}
+            onNotice={setNotice}
             busy={busy}
             onActivity={name => {
               setEventFilter(name);
@@ -284,6 +300,8 @@ function Workspace({ cluster }) {
             }}
           />
         </div>
+      ) : tab === 'webhooks' ? (
+        <AdmissionWebhooks tick={tick} onRetry={reload} />
       ) : (
         <Activity
           policies={list.filter(p => p.source === 'vap')}

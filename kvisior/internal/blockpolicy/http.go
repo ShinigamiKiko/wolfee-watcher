@@ -72,6 +72,44 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	switch {
+	case r.URL.Path == Path+"/inventory/webhooks" && r.Method == http.MethodGet:
+		items, err := h.Client.webhooks(r.Context())
+		if err != nil {
+			kubeError(w, err)
+			return
+		}
+		response(w, http.StatusOK, items)
+	case strings.HasPrefix(r.URL.Path, Path+"/managed/"):
+		name := strings.TrimPrefix(r.URL.Path, Path+"/managed/")
+		if len(validation.IsDNS1123Label(name)) != 0 {
+			problem(w, 400, "invalid policy name")
+			return
+		}
+		switch r.Method {
+		case http.MethodGet:
+			allowed, err := h.Client.canDelete(r.Context(), name)
+			if err != nil {
+				kubeError(w, err)
+				return
+			}
+			response(w, http.StatusOK, map[string]bool{"canDelete": allowed})
+		case http.MethodDelete:
+			var seen deletion
+			if !decode(w, r, &seen) {
+				return
+			}
+			if seen.UID == "" || seen.ResourceVersion == "" {
+				problem(w, 400, "policy UID and resourceVersion are required")
+				return
+			}
+			if err := h.Client.deleteManaged(r.Context(), name, seen); err != nil {
+				kubeError(w, err)
+				return
+			}
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			problem(w, 405, "method not allowed")
+		}
 	case r.URL.Path == Path && r.Method == "GET":
 		data, err := h.Client.List(r.Context())
 		if err != nil {

@@ -15,12 +15,14 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/dynamic"
 	typed "k8s.io/client-go/kubernetes/typed/admissionregistration/v1"
+	authclient "k8s.io/client-go/kubernetes/typed/authorization/v1"
 	"k8s.io/client-go/rest"
 )
 
 type Client struct {
-	admissions typed.AdmissionregistrationV1Interface
-	extensions dynamic.Interface
+	admissions    typed.AdmissionregistrationV1Interface
+	extensions    dynamic.Interface
+	authorization authclient.AuthorizationV1Interface
 }
 
 func NewClient(cfg *rest.Config) (*Client, error) {
@@ -34,7 +36,11 @@ func NewClient(cfg *rest.Config) (*Client, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Client{a, d}, nil
+	auth, err := authclient.NewForConfig(cfg)
+	if err != nil {
+		return nil, err
+	}
+	return &Client{admissions: a, extensions: d, authorization: auth}, nil
 }
 
 type Registry struct {

@@ -2,6 +2,7 @@ import { useState } from 'react';
 import { Icon } from '../../components/Icon';
 import { DataWindow } from '../../components/DataWindow';
 import { CisPackage } from './CisPackage';
+import { DeletePolicyAction } from './DeletePolicyAction';
 import { rules, download, yaml } from './model';
 export function Badge({ mode }) {
   return (
@@ -97,7 +98,7 @@ function KyRules({ doc }) {
     );
   });
 }
-export function PolicyDetails({ row, isAdmin, onToggle, onActivity, busy }) {
+export function PolicyDetails({ row, isAdmin, onToggle, onActivity, busy, cluster, onChange, onNotice }) {
   const [tab, setTab] = useState('overview');
   if (!row) return <aside className="bp-panel bp-empty">Select a policy to view its details.</aside>;
   const { selection: s, docs, source, mode } = row;
@@ -138,6 +139,15 @@ export function PolicyDetails({ row, isAdmin, onToggle, onActivity, busy }) {
           !row.imported &&
           source === 'vap' && (
             <footer>
+              {s && isAdmin && (
+                <DeletePolicyAction
+                  policy={docs[0]}
+                  cluster={cluster}
+                  onChange={onChange}
+                  onNotice={onNotice}
+                  busy={busy}
+                />
+              )}
               <button onClick={() => onActivity(row.name)}>View policy activity</button>
             </footer>
           )
