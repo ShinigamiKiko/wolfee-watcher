@@ -135,7 +135,7 @@ spec:
       ports:
         - protocol: TCP
           port: 8443
-    {{- if and .Values.auditDelivery.ingest.tlsSecret $np.ingressControllerNamespace }}
+    {{- if and $np.ingressControllerNamespace (or .Values.auditDelivery.ingest.allowIngressController .Values.auditDelivery.ingest.tlsSecret) }}
     - from:
         - namespaceSelector:
             matchLabels:

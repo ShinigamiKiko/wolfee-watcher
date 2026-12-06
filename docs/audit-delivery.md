@@ -118,7 +118,7 @@ another network set `auditDelivery.receiverURL` to its HTTPS origin. With separa
 use the existing shared INTERNAL_PUSH_SECRET and enable
 KVISIOR_TRUST_CLUSTER_HEADER=true. Provide a server TLS certificate with
 `auditDelivery.ingest.tlsSecret` and expose the HTTPS service through your
-existing TLS passthrough ingress.
+existing TLS passthrough ingress. For an ingress targeting the generated service certificate, set `auditDelivery.ingest.allowIngressController=true` and `networkPolicy.ingressControllerNamespace`. The receiver URL must match a DNS name in its certificate.
 
 The processor publishes live audit updates over the existing Kafka UI bus when
 KAFKA_BROKERS is configured. Without a shared bus, separate processes still

@@ -453,6 +453,8 @@ auditDelivery:
     tlsSecret: ""
     # Optional ca.crt ConfigMap containing the CA(s) of trusted sending Kvisior services.
     clientCAConfigMap: ""
+    # Allow the configured ingress-controller namespace to reach a generated-cert receiver on 8443.
+    allowIngressController: false
     resources:
       requests:
         cpu: 50m
