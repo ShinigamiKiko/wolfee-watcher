@@ -20,7 +20,7 @@ func kyvernoSummary(src unstructured.Unstructured) unstructured.Unstructured {
 	spec, _, _ := unstructured.NestedMap(src.Object, "spec")
 	dstSpec := map[string]any{}
 	projectAction(spec, dstSpec, "validationFailureAction", "validationFailureActionOverrides")
-	var rules []any
+	rules := []any{}
 	entries, _ := spec["rules"].([]any)
 	for _, entry := range entries {
 		rule, _ := entry.(map[string]any)

@@ -298,6 +298,10 @@ func (e *Engine) IngestLog(ctx context.Context, cluster string, records []LogRec
 			continue
 		}
 		sanitize(ev)
+		rec.EventUID = clean(rec.EventUID)
+		if rec.EventUID == "" && ev.AuditID == "" {
+			ev.AuditID = ev.ID
+		}
 		if len(rec.PolicyHits) > 0 {
 			for j := range rec.PolicyHits {
 				h := &rec.PolicyHits[j]
@@ -316,14 +320,10 @@ func (e *Engine) IngestLog(ctx context.Context, cluster string, records []LogRec
 			}
 		}
 		ev.ClientIP = auditrules.ClientIP(ev.SourceIPs, trusted)
-		rec.EventUID = clean(rec.EventUID)
 		it := item{rec: rec, key: "admission:" + rec.EventUID}
 		if rec.EventUID == "" {
 			it.watched = ev.IsAllowed() && !ev.Unchanged && store.AuditInformerResource(ev.Resource)
 			ev.Source = SourceAPILog
-			if ev.AuditID == "" {
-				ev.AuditID = ev.ID
-			}
 			if ev.AuditID != "" && ev.Timestamp.Before(e.started) {
 				it.legacy = "apilog:" + ev.AuditID
 			}

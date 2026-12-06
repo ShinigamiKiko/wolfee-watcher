@@ -78,13 +78,14 @@ function matchScope(m) {
   return name && Object.keys(labels).length === 1 ? 'ns/' + name : 'Namespace labels';
 }
 export function kyRow(doc, imported = false) {
+  if (!imported && doc?.spec && doc.spec.rules == null) doc = { ...doc, spec: { ...doc.spec, rules: [] } };
   if (
     doc?.apiVersion !== 'kyverno.io/v1' ||
     !['Policy', 'ClusterPolicy'].includes(doc.kind) ||
     typeof doc.metadata?.name !== 'string' ||
     !doc.metadata.name ||
     !Array.isArray(doc.spec?.rules) ||
-    !doc.spec.rules.length ||
+    (imported && !doc.spec.rules.length) ||
     doc.spec.rules.some(r => !r || typeof r.name !== 'string')
   )
     throw Error('Provide a kyverno.io/v1 Policy or ClusterPolicy with named rules.');
@@ -122,7 +123,8 @@ export function kyRow(doc, imported = false) {
         modes.add('Mixed');
       } else {
         const action = check?.failureAction || doc.spec.validationFailureAction || 'Audit';
-        modes.add(action === 'Enforce' ? 'Deny' : action === 'Audit' ? 'Audit' : 'Unknown');
+        const normalized = typeof action === 'string' ? action.toLowerCase() : '';
+        modes.add(normalized === 'enforce' ? 'Deny' : normalized === 'audit' ? 'Audit' : 'Unknown');
       }
     }
   }
@@ -131,7 +133,8 @@ export function kyRow(doc, imported = false) {
     name: doc.metadata.name,
     source: 'ky',
     scope: ns === '*' ? 'all(cluster)' : 'ns/' + ns,
-    mode: modes.size === 1 ? [...modes][0] : 'Mixed',
+    mode: !modes.size ? 'Observe' : modes.size === 1 ? [...modes][0] : 'Mixed',
+    blocking: modes.has('Deny'),
     docs: [doc],
     imported,
   };
@@ -184,6 +187,7 @@ export function registry(raw) {
         id: 'vap:' + name,
         name,
         source: 'vap',
+        blocking: modes.has('Deny'),
         mode: !linked.length ? 'Unbound' : modes.size === 1 ? [...modes][0] : 'Mixed',
         scope: [...scopes].join(', ') || '—',
         selection,

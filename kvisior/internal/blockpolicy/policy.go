@@ -18,6 +18,7 @@ import (
 var catalogJSON []byte
 
 // Old managed policies carry these messages in their validations and audit annotations.
+//
 //go:embed legacy-messages.json
 var legacyJSON []byte
 
@@ -46,6 +47,7 @@ func init() {
 const (
 	managedKey = "app.kubernetes.io/managed-by"
 	manager    = "wolfee-block-policy"
+	scopeKey   = "wolfee-watcher.io/policy-namespace"
 	intentKey  = "wolfee-watcher.io/block-policy"
 	alertKey   = "block-policy-alert"
 	apiVersion = "admissionregistration.k8s.io/v1"
@@ -220,7 +222,10 @@ func build(s Selection, previousMessages map[string]string) (Pair, error) {
 		},
 	}
 	if s.Namespace != "*" {
-		binding.Spec.MatchResources = &admission.MatchResources{NamespaceSelector: &meta.LabelSelector{MatchLabels: map[string]string{"kubernetes.io/metadata.name": s.Namespace}}}
+		selector := &meta.LabelSelector{MatchLabels: map[string]string{"kubernetes.io/metadata.name": s.Namespace}}
+		policy.Annotations[scopeKey] = s.Namespace
+		policy.Spec.MatchConstraints.NamespaceSelector = selector
+		binding.Spec.MatchResources = &admission.MatchResources{NamespaceSelector: selector.DeepCopy()}
 	}
 	return Pair{policy, binding}, nil
 }

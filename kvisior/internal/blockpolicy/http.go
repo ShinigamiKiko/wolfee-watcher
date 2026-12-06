@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strings"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -24,7 +25,7 @@ type Handler struct {
 func InCluster() *Handler {
 	cfg, err := rest.InClusterConfig()
 	if path := os.Getenv("KUBECONFIG"); errors.Is(err, rest.ErrNotInCluster) && path != "" {
-		cfg, err = clientcmd.BuildConfigFromFlags("", path)
+		cfg, err = loadKubeconfig(path)
 	}
 	if err != nil {
 		return &Handler{Unavailable: err}
@@ -32,6 +33,23 @@ func InCluster() *Handler {
 	c, err := NewClient(cfg)
 	return &Handler{Client: c, Unavailable: err}
 }
+func loadKubeconfig(path string) (*rest.Config, error) {
+	paths := filepath.SplitList(path)
+	for _, file := range paths {
+		if file != "" {
+			if _, err := os.Stat(file); err != nil {
+				return nil, err
+			}
+		}
+	}
+	rules := &clientcmd.ClientConfigLoadingRules{Precedence: paths}
+	config, err := rules.Load()
+	if err != nil {
+		return nil, err
+	}
+	return clientcmd.NewNonInteractiveClientConfig(*config, config.CurrentContext, &clientcmd.ConfigOverrides{}, rules).ClientConfig()
+}
+
 func response(w http.ResponseWriter, code int, v any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")
@@ -99,7 +117,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 			response(w, http.StatusOK, map[string]bool{"canDelete": allowed, "canPatch": patch})
 		case http.MethodDelete:
-			var seen deletion
+			var seen policyVersion
 			if !decode(w, r, &seen) {
 				return
 			}
@@ -157,6 +175,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		var body struct {
+			policyVersion
 			Alerts *bool `json:"alerts"`
 		}
 		if !decode(w, r, &body) {
@@ -166,11 +185,16 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			problem(w, 400, "supply the alerts field")
 			return
 		}
-		if err := h.Client.Alerts(r.Context(), name, *body.Alerts); err != nil {
+		if body.UID == "" || body.ResourceVersion == "" {
+			problem(w, 400, "policy UID and resourceVersion are required")
+			return
+		}
+		updated, err := h.Client.Alerts(r.Context(), name, body.policyVersion, *body.Alerts)
+		if err != nil {
 			kubeError(w, err)
 			return
 		}
-		w.WriteHeader(204)
+		response(w, http.StatusOK, updated)
 	default:
 		problem(w, 405, "method not allowed")
 	}

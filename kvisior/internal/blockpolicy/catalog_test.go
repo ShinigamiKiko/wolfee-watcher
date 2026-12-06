@@ -3,6 +3,7 @@ package blockpolicy
 import (
 	"context"
 	"encoding/json"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -76,7 +77,11 @@ func testCatalog(t *testing.T, ctx context.Context, prefix, ns string, api corec
 				if err != nil {
 					t.Fatal(err)
 				}
-				if strings.Contains(strings.Join(*warnings, " "), name) {
+				message := catalog.Rules[tc.id].Name
+				if tc.id == "onlyimage" {
+					message = "Image name is outside the allowlist."
+				}
+				if slices.ContainsFunc(*warnings, func(w string) bool { return strings.Contains(w, "'"+name+"'") && strings.HasSuffix(w, message) }) {
 					break
 				}
 				if time.Now().After(deadline) {
