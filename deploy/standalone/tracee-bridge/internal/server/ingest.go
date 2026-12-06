@@ -2,6 +2,7 @@ package server
 
 import (
 	"encoding/json"
+	"errors"
 	"log/slog"
 	"net/http"
 	"time"
@@ -33,7 +34,15 @@ func (s *Server) handleTracee(w http.ResponseWriter, r *http.Request) {
 			"component", "tracee-bridge/ingest",
 			"node", nodeName,
 			"error", err)
-		http.Error(w, "bad json", http.StatusBadRequest)
+		switch {
+		case errors.Is(err, payload.ErrReadBody):
+			w.Header().Set("Retry-After", "1")
+			http.Error(w, "incomplete request body", http.StatusServiceUnavailable)
+		case errors.Is(err, payload.ErrTooLarge):
+			http.Error(w, "payload too large", http.StatusRequestEntityTooLarge)
+		default:
+			http.Error(w, "bad json", http.StatusBadRequest)
+		}
 		return
 	}
 

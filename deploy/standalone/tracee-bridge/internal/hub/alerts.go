@@ -2,10 +2,11 @@ package hub
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
-	"strconv"
 	"time"
 
 	"github.com/twmb/franz-go/pkg/kgo"
@@ -24,7 +25,6 @@ func (h *Hub) runAlerts(brokers []string, topic string) {
 		return
 	}
 	defer client.Close()
-	defer client.AllowRebalance()
 	for h.ctx.Err() == nil && !h.alerter.Ready() {
 		select {
 		case <-h.ctx.Done():
@@ -32,48 +32,86 @@ func (h *Hub) runAlerts(brokers []string, topic string) {
 		case <-time.After(time.Second):
 		}
 	}
-	for h.ctx.Err() == nil {
-		fetches := client.PollRecords(h.ctx, 128)
-		for _, e := range fetches.Errors() {
-			if h.ctx.Err() == nil {
-				slog.Warn("alert_consumer_poll_failed", "error", e.Err, "partition", e.Partition)
+	consumeAlerts(h.ctx, client, func(ctx context.Context, record *kgo.Record) error {
+		if h.alerter.RuleCount() == 0 {
+			return nil
+		}
+		event, err := decodeAlertEvent(record.Value)
+		if err == nil && event.Syscall != "" {
+			return h.alerter.Evaluate(event)
+		}
+		notice, _ := json.Marshal(map[string]any{"reason": "invalid_alert_input", "topic": record.Topic, "partition": record.Partition, "offset": record.Offset, "bytes": len(record.Value)})
+		q := &kgo.Record{Topic: topic + "-quarantine", Key: []byte(fmt.Sprintf("alerts:%s:%d:%d", record.Topic, record.Partition, record.Offset)), Value: notice}
+		return client.ProduceSync(ctx, q).FirstErr()
+	})
+}
+
+func consumeAlerts(ctx context.Context, cl *kgo.Client, handle func(context.Context, *kgo.Record) error) {
+	// The client uses BlockRebalanceOnPoll. Finish commits and rewinds for this
+	// assignment before allowing a new owner to take any of these partitions.
+	defer cl.AllowRebalance()
+	type partition struct {
+		topic string
+		id    int32
+	}
+	paused := make(map[partition]time.Time)
+	for ctx.Err() == nil {
+		var next time.Time
+		for p, until := range paused {
+			if time.Until(until) <= 0 {
+				cl.ResumeFetchPartitions(map[string][]int32{p.topic: {p.id}})
+				delete(paused, p)
+			} else if next.IsZero() || until.Before(next) {
+				next = until
 			}
 		}
-		for _, record := range fetches.Records() {
-			for h.ctx.Err() == nil {
-				// A successful empty rules snapshot cannot match any event.
-				if h.alerter.RuleCount() == 0 {
-					break
-				}
-				event, err := decodeAlertEvent(record.Value)
-				if err != nil {
-					q := &kgo.Record{Topic: topic + "-quarantine", Key: []byte(fmt.Sprintf("alerts:%s:%d:%d", record.Topic, record.Partition, record.Offset)), Value: record.Value,
-						Headers: []kgo.RecordHeader{{Key:"source_topic",Value:[]byte(record.Topic)}, {Key:"source_partition",Value:[]byte(strconv.FormatInt(int64(record.Partition),10))}, {Key:"source_offset",Value:[]byte(strconv.FormatInt(record.Offset,10))}, {Key:"reason",Value:[]byte(err.Error())}, {Key:"consumer",Value:[]byte("tracee-bridge-alerts")}}}
-					if qerr := client.ProduceSync(h.ctx, q).FirstErr(); qerr == nil {
-						slog.Error("alert_event_quarantined", "topic", record.Topic, "partition", record.Partition, "offset", record.Offset, "error", err)
-						break
-					} else { err = fmt.Errorf("quarantine write: %w", qerr) }
-				} else {
-					err = h.alerter.Evaluate(event)
-				}
-				if err == nil {
-					break
-				}
-				slog.Error("alert_processing_retry", "partition", record.Partition, "offset", record.Offset, "error", err)
-				select {
-				case <-h.ctx.Done():
-					return
-				case <-time.After(time.Second):
-				}
-			}
+		pollCtx := ctx
+		var fetched kgo.Fetches
+		if next.IsZero() {
+			fetched = cl.PollRecords(pollCtx, 256)
+		} else {
+			var cancel context.CancelFunc
+			pollCtx, cancel = context.WithDeadline(ctx, next)
+			fetched = cl.PollRecords(pollCtx, 256)
+			cancel()
 		}
-		if h.ctx.Err() != nil {
+		if ctx.Err() != nil {
 			return
 		}
-		if err := client.CommitUncommittedOffsets(h.ctx); err != nil {
-			slog.Warn("alert_offset_commit_failed", "error", err)
+		for _, e := range fetched.Errors() {
+			if !errors.Is(e.Err, context.DeadlineExceeded) {
+				slog.Warn("alert_fetch_failed", "partition", e.Partition, "error", e.Err)
+			}
 		}
-		client.AllowRebalance()
+		var completed, failed []*kgo.Record
+		fetched.EachPartition(func(p kgo.FetchTopicPartition) {
+			var last *kgo.Record
+			for _, r := range p.Records {
+				wctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+				err := handle(wctx, r)
+				cancel()
+				if err != nil {
+					slog.Error("alert_write_retry", "topic", r.Topic, "partition", r.Partition, "offset", r.Offset, "error", err)
+					failed = append(failed, r)
+					break
+				}
+				last = r
+			}
+			if last != nil {
+				completed = append(completed, last)
+			}
+		})
+		if len(completed) > 0 {
+			if err := cl.CommitRecords(ctx, completed...); err != nil && ctx.Err() == nil {
+				slog.Warn("alert_commit_failed", "error", err)
+			}
+		}
+		for _, r := range failed {
+			cl.PauseFetchPartitions(map[string][]int32{r.Topic: {r.Partition}})
+			cl.SetOffsets(map[string]map[int32]kgo.EpochOffset{r.Topic: {r.Partition: {Epoch: r.LeaderEpoch, Offset: r.Offset}}})
+			paused[partition{r.Topic, r.Partition}] = time.Now().Add(time.Second)
+		}
+		cl.AllowRebalance()
 	}
 }
 

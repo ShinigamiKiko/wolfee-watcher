@@ -3,16 +3,16 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"github.com/wolfee-watcher/pkg/alerts"
 	"io"
-	"os"
-	"path/filepath"
 	"net/http"
 	"net/http/httptest"
-	"errors"
-	"sync/atomic"
-	"github.com/wolfee-watcher/pkg/alerts"
+	"os"
+	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -51,52 +51,100 @@ func TestRejectedBatchIsolatesOnlyBadEvent(t *testing.T) {
 	var delivered []string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var batch []json.RawMessage
-		if json.NewDecoder(r.Body).Decode(&batch) != nil { t.Fatal("invalid batch") }
-		for _, item := range batch { if strings.Contains(string(item), `"bad"`) { w.WriteHeader(http.StatusRequestEntityTooLarge); return } }
-		for _, item := range batch { delivered = append(delivered,string(item)) }
+		if json.NewDecoder(r.Body).Decode(&batch) != nil {
+			t.Fatal("invalid batch")
+		}
+		for _, item := range batch {
+			if strings.Contains(string(item), `"bad"`) {
+				w.WriteHeader(http.StatusRequestEntityTooLarge)
+				return
+			}
+		}
+		for _, item := range batch {
+			delivered = append(delivered, string(item))
+		}
 	}))
 	defer srv.Close()
 	batch := []json.RawMessage{[]byte(`{"id":"good"}`), []byte(`{"id":"bad"}`)}
 	var quarantined int
-	if !deliverBatch(context.Background(), srv.Client(), srv.URL, batch, func(raw []byte, reason string) error { quarantined++; return nil }) { t.Fatal("delivery should succeed after quarantining the bad record") }
-	if len(delivered)!=1 || quarantined!=1 { t.Fatalf("delivered=%v quarantined=%d",delivered,quarantined) }
-	if deliverBatch(context.Background(), srv.Client(), srv.URL, batch, func([]byte,string)error{return errors.New("disk unavailable")}) { t.Fatal("must not acknowledge when quarantine fails") }
+	if !deliverBatch(context.Background(), srv.Client(), srv.URL, batch, func(raw []byte, reason string) error { quarantined++; return nil }) {
+		t.Fatal("delivery should succeed after quarantining the bad record")
+	}
+	if len(delivered) != 1 || quarantined != 1 {
+		t.Fatalf("delivered=%v quarantined=%d", delivered, quarantined)
+	}
+	if deliverBatch(context.Background(), srv.Client(), srv.URL, batch, func([]byte, string) error { return errors.New("disk unavailable") }) {
+		t.Fatal("must not acknowledge when quarantine fails")
+	}
 }
 
 func TestBridgeOutageSurvivesRelayRestart(t *testing.T) {
-	dir := t.TempDir(); t.Setenv("DELIVERY_SPOOL_DIR", dir)
+	dir := t.TempDir()
+	t.Setenv("DELIVERY_SPOOL_DIR", dir)
 	var online atomic.Bool
 	received := make(chan string, 1)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !online.Load() { w.WriteHeader(http.StatusServiceUnavailable); return }
-		var batch []json.RawMessage; if err:=json.NewDecoder(r.Body).Decode(&batch); err!=nil { t.Error(err); return }
+		if !online.Load() {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		var batch []json.RawMessage
+		if err := json.NewDecoder(r.Body).Decode(&batch); err != nil {
+			t.Error(err)
+			return
+		}
 		received <- string(batch[0])
 	}))
 	defer srv.Close()
 	newQueue := func() *alerts.PushQueue[[]json.RawMessage] {
-		return alerts.NewPushQueue("relay-test",1,1,1,time.Millisecond,20*time.Millisecond,func(ctx context.Context, batches [][]json.RawMessage) bool {
-			return deliverBatch(ctx,srv.Client(),srv.URL,batches[0],func(raw []byte, reason string)error{return quarantineRecord(dir,raw,reason)})
+		return alerts.NewPushQueue("relay-test", 1, 1, 1, time.Millisecond, 20*time.Millisecond, func(ctx context.Context, batches [][]json.RawMessage) bool {
+			return deliverBatch(ctx, srv.Client(), srv.URL, batches[0], func(raw []byte, reason string) error { return quarantineRecord(dir, raw, reason) })
 		})
 	}
 	q := newQueue()
-	if err:=q.Push([]json.RawMessage{[]byte(`{"id":"outage"}`)});err!=nil { t.Fatal(err) }
+	if err := q.Push([]json.RawMessage{[]byte(`{"id":"outage"}`)}); err != nil {
+		t.Fatal(err)
+	}
 	q.Close()
-	if q.Len()!=1 { t.Fatalf("event not retained during outage: %d",q.Len()) }
+	if q.Len() != 1 {
+		t.Fatalf("event not retained during outage: %d", q.Len())
+	}
 	online.Store(true)
-	q2:=newQueue();defer q2.Close()
-	select { case got:=<-received: if got!=`{"id":"outage"}` { t.Fatal(got) }; case <-time.After(3*time.Second): t.Fatal("event not delivered after recovery") }
+	q2 := newQueue()
+	defer q2.Close()
+	select {
+	case got := <-received:
+		if got != `{"id":"outage"}` {
+			t.Fatal(got)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("event not delivered after recovery")
+	}
 }
 
 func TestInvalidRecordQuarantinedBeforeContinuing(t *testing.T) {
 	dir := t.TempDir()
 	var delivered []string
-	err := captureWithQuarantine(strings.NewReader("{\"id\":1}\ninvalid\n{\"id\":2}\n"), func(batch []json.RawMessage) error {
-		for _, raw := range batch { delivered = append(delivered, string(raw)) }; return nil
+	err := captureWithQuarantine(context.Background(), strings.NewReader("{\"id\":1}\ninvalid\n{\"id\":2}\n"), func(batch []json.RawMessage) error {
+		for _, raw := range batch {
+			delivered = append(delivered, string(raw))
+		}
+		return nil
 	}, func(raw []byte, reason string) error { return quarantineRecord(dir, raw, reason) })
-	if err != nil { t.Fatal(err) }
-	if strings.Join(delivered, ",") != `{"id":1},{"id":2}` { t.Fatalf("unexpected delivery: %v", delivered) }
-	files, err := filepath.Glob(filepath.Join(dir, "tracee-quarantine", "*.raw")); if err != nil || len(files) != 1 { t.Fatalf("quarantine files: %v %v", files, err) }
-	got, err := os.ReadFile(files[0]); if err != nil || string(got) != "invalid" { t.Fatalf("quarantine content: %q %v", got, err) }
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Join(delivered, ",") != `{"id":1},{"id":2}` {
+		t.Fatalf("unexpected delivery: %v", delivered)
+	}
+	files, err := filepath.Glob(filepath.Join(dir, "tracee-quarantine", "*.raw"))
+	if err != nil || len(files) != 1 {
+		t.Fatalf("quarantine files: %v %v", files, err)
+	}
+	got, err := os.ReadFile(files[0])
+	if err != nil || string(got) != "invalid" {
+		t.Fatalf("quarantine content: %q %v", got, err)
+	}
 }
 
 func TestCaptureIdleFlush(t *testing.T) {
