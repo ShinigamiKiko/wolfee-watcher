@@ -197,7 +197,7 @@ function Workspace({ cluster }) {
           <Icon name="syshealth" size={16} /> Policy hits <span className="bp-count">{summary?.total ?? '—'}</span>
         </button>
         <button aria-pressed={tab === 'webhooks'} onClick={() => setTab('webhooks')}>
-          Admission webhooks
+          <Icon name="configmgmt" size={16} /> Admission webhooks
         </button>
       </nav>
       {tab === 'list' ? (
