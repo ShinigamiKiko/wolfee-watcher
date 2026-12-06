@@ -58,7 +58,6 @@ func main() {
 	slog.Info("service_stopping",
 		"component", "tracee-bridge/main",
 		"drain_timeout", shutdownTimeout.String())
-	srv.Shutdown(shutdownTimeout)
 	h.Close(shutdownTimeout)
 
 	if runErr != nil && !errors.Is(runErr, context.Canceled) && !errors.Is(runErr, http.ErrServerClosed) {

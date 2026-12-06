@@ -140,7 +140,7 @@ func TestBridgeOutageSurvivesRelayRestart(t *testing.T) {
 func TestInvalidRecordQuarantinedBeforeContinuing(t *testing.T) {
 	dir := t.TempDir()
 	var delivered []string
-	err := captureWithQuarantine(strings.NewReader("{\"id\":1}\ninvalid\n{\"id\":2}\n"), func(batch []json.RawMessage) error {
+	err := captureWithQuarantine(context.Background(), strings.NewReader("{\"id\":1}\ninvalid\n{\"id\":2}\n"), func(batch []json.RawMessage) error {
 		for _, raw := range batch {
 			delivered = append(delivered, string(raw))
 		}
