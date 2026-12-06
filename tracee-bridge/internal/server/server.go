@@ -129,7 +129,9 @@ func (s *Server) Shutdown(timeout time.Duration) {
 
 func (s *Server) enrich(item queueItem) {
 	ui := item.ev
-	if item.nodeName != "" && ui.Node == "" {
+	// Tracee's hostName can be the container's UTS hostname. The relay
+	// reports the Kubernetes node from spec.nodeName.
+	if item.nodeName != "" {
 		ui.Node = item.nodeName
 	}
 

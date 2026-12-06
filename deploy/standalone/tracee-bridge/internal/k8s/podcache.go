@@ -223,9 +223,9 @@ func (pc *PodCache) Lookup(containerID string) (PodInfo, bool) {
 	return info, ok
 }
 
-func (pc *PodCache) Enrich(containerID string, podName, namespace, node *string) bool {
+func (pc *PodCache) Enrich(containerID string, podName, namespace, node, podUID *string) bool {
 	info, ok := pc.Lookup(containerID)
-	if !ok || (*node != "" && *node != info.NodeName) || (*podName != "" && *podName != info.PodName) || (*namespace != "" && *namespace != info.Namespace) {
+	if !ok || (*node != "" && *node != info.NodeName) || (*podName != "" && *podName != info.PodName) || (*namespace != "" && *namespace != info.Namespace) || (*podUID != "" && *podUID != info.PodUID) {
 		return false
 	}
 	if *podName == "" {
@@ -236,6 +236,9 @@ func (pc *PodCache) Enrich(containerID string, podName, namespace, node *string)
 	}
 	if *node == "" {
 		*node = info.NodeName
+	}
+	if *podUID == "" {
+		*podUID = info.PodUID
 	}
 	return true
 }

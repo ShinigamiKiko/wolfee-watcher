@@ -141,21 +141,10 @@ func (s *Server) deliver(ctx context.Context, items []queueItem) error {
 	events := make([]*mapper.UIEvent, 0, len(items))
 	unresolved := 0
 	for _, item := range items {
-		ui := item.Event
-		if item.NodeName != "" && ui.Node == "" {
-			ui.Node = item.NodeName
+		if !item.enrich(s.podCache) {
+			unresolved++
 		}
-		if ui.Pod == "" || ui.Namespace == "" {
-			if !s.podCache.Enrich(item.RawCtxID, &ui.Pod, &ui.Namespace, &ui.Node) && item.RawCtxID != "" {
-				unresolved++
-			}
-		}
-		if ui.PodUID == "" {
-			if info, ok := s.podCache.Lookup(item.RawCtxID); ok && (ui.Node == "" || ui.Node == info.NodeName) && (ui.Pod == "" || ui.Pod == info.PodName) && (ui.Namespace == "" || ui.Namespace == info.Namespace) {
-				ui.PodUID = info.PodUID
-			}
-		}
-		events = append(events, ui)
+		events = append(events, item.Event)
 	}
 	if unresolved > 0 {
 		slog.Warn("tracee_pod_enrichment_unresolved", "events", unresolved)
@@ -165,6 +154,19 @@ func (s *Server) deliver(ctx context.Context, items []queueItem) error {
 	}
 	s.eventsAccepted.Add(int64(len(events)))
 	return nil
+}
+
+func (item queueItem) enrich(cache *k8s.PodCache) bool {
+	ui := item.Event
+	// hostName can be the container's UTS hostname. Use the relay's
+	// spec.nodeName before applying the cache's cross-node check.
+	if item.NodeName != "" {
+		ui.Node = item.NodeName
+	}
+	if item.RawCtxID == "" {
+		return true
+	}
+	return cache.Enrich(item.RawCtxID, &ui.Pod, &ui.Namespace, &ui.Node, &ui.PodUID) || (ui.Pod != "" && ui.Namespace != "" && ui.PodUID != "")
 }
 
 func (s *Server) Run() error {
