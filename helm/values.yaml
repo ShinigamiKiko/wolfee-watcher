@@ -453,6 +453,13 @@ auditDelivery:
     tlsSecret: ""
     # Optional ca.crt ConfigMap containing the CA(s) of trusted sending Kvisior services.
     clientCAConfigMap: ""
+    # One source cluster per receiver. An empty configuration uses the local Kubernetes API.
+    remoteReader:
+      clusterId: ""
+      # Defaults to the namespace of this release.
+      namespace: ""
+      # Existing Secret in the receiver namespace with a self-contained kubeconfig under key kubeconfig.
+      kubeconfigSecret: ""
     # Allow the configured ingress-controller namespace to reach a generated-cert receiver on 8443.
     allowIngressController: false
     resources:

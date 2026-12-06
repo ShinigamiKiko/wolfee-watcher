@@ -5,6 +5,7 @@ import (
 	"log/slog"
 	"net/http"
 	"os"
+	"time"
 
 	"github.com/wolfee-watcher/kvisior/internal/push"
 	"github.com/wolfee-watcher/kvisior/internal/store"
@@ -14,9 +15,14 @@ func registerInternalRoutes(mux *http.ServeMux, pushH *push.Handler, st *store.S
 	secret := os.Getenv("INTERNAL_PUSH_SECRET")
 	wrap := pushSecretMiddleware(secret)
 	reader := auditReaderSecret()
-	identity := newReaderVerifier()
-	discovery := newReaderVerifier()
-	discovery.discovery = true
+	identity, err := newReaderVerifier()
+	if err != nil {
+		return err
+	}
+	discovery := &auditReaderVerifier{
+		discovery: true, client: identity.client, namespace: identity.namespace, cluster: identity.cluster,
+		cache: make(map[[32]byte]time.Time),
+	}
 
 	auditReceiver := newAuditReceiver(st)
 	auditEvents, auditLog := auditReceiver.Events, auditReceiver.Log

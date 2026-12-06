@@ -3,18 +3,20 @@ package main
 import (
 	"context"
 	"crypto/sha256"
-	"github.com/wolfee-watcher/kvisior/internal/clusterctx"
-	authv1 "k8s.io/api/authentication/v1"
-	meta "k8s.io/apimachinery/pkg/apis/meta/v1"
-	authclient "k8s.io/client-go/kubernetes/typed/authentication/v1"
-	"k8s.io/client-go/rest"
-	"k8s.io/client-go/tools/clientcmd"
+	"fmt"
 	"net/http"
 	"os"
 	"slices"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/wolfee-watcher/kvisior/internal/clusterctx"
+	authv1 "k8s.io/api/authentication/v1"
+	meta "k8s.io/apimachinery/pkg/apis/meta/v1"
+	authclient "k8s.io/client-go/kubernetes/typed/authentication/v1"
+	"k8s.io/client-go/rest"
+	"k8s.io/client-go/tools/clientcmd"
 )
 
 const readerAudience = "wolfee-audit-reader"
@@ -36,8 +38,11 @@ type auditReaderVerifier struct {
 	cache              map[[32]byte]time.Time
 }
 
-func newReaderVerifier() *auditReaderVerifier {
-	v := &auditReaderVerifier{namespace: os.Getenv("POD_NAMESPACE"), cluster: os.Getenv("AUDIT_READER_CLUSTER_ID"), cache: make(map[[32]byte]time.Time)}
+func newReaderVerifier() (*auditReaderVerifier, error) {
+	v := &auditReaderVerifier{namespace: os.Getenv("AUDIT_READER_NAMESPACE"), cluster: os.Getenv("AUDIT_READER_CLUSTER_ID"), cache: make(map[[32]byte]time.Time)}
+	if v.namespace == "" {
+		v.namespace = os.Getenv("POD_NAMESPACE")
+	}
 	if v.namespace == "" {
 		raw, _ := os.ReadFile("/var/run/secrets/kubernetes.io/serviceaccount/namespace")
 		v.namespace = strings.TrimSpace(string(raw))
@@ -49,17 +54,26 @@ func newReaderVerifier() *auditReaderVerifier {
 	var err error
 	if file := os.Getenv("AUDIT_READER_KUBECONFIG"); file != "" {
 		cfg, err = clientcmd.BuildConfigFromFlags("", file)
+		if err != nil {
+			return nil, fmt.Errorf("load AUDIT_READER_KUBECONFIG: %w", err)
+		}
+		if !rest.IsConfigTransportTLS(*cfg) || cfg.Insecure {
+			return nil, fmt.Errorf("AUDIT_READER_KUBECONFIG requires a verified HTTPS API server")
+		}
 	} else {
 		cfg, err = rest.InClusterConfig()
-	}
-	if err == nil {
-		cfg.Timeout = 4 * time.Second
-		client, err := authclient.NewForConfig(cfg)
-		if err == nil {
-			v.client = client.TokenReviews()
+		if err != nil {
+			// A standalone hub can serve other routes without a local Kubernetes API.
+			return v, nil
 		}
 	}
-	return v
+	cfg.Timeout = 4 * time.Second
+	client, err := authclient.NewForConfig(cfg)
+	if err != nil {
+		return nil, fmt.Errorf("configure audit TokenReview client: %w", err)
+	}
+	v.client = client.TokenReviews()
+	return v, nil
 }
 func (v *auditReaderVerifier) verify(ctx context.Context, token string) (bool, error) {
 	if v.client == nil || v.namespace == "" || token == "" || len(token) > 16384 {

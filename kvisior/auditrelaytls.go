@@ -47,6 +47,24 @@ func auditListenerTLS(expectedCN string) (*tls.Config, error) {
 	return cfg, nil
 }
 
+// Load the serving identity before the readiness listener becomes available.
+func auditServingTLS() (*tls.Config, error) {
+	certFile, keyFile := os.Getenv("KVISIOR_TLS_CERT_FILE"), os.Getenv("KVISIOR_TLS_KEY_FILE")
+	if certFile == "" || keyFile == "" {
+		return nil, fmt.Errorf("audit TLS requires KVISIOR_TLS_CERT_FILE and KVISIOR_TLS_KEY_FILE")
+	}
+	cert, err := tls.LoadX509KeyPair(certFile, keyFile)
+	if err != nil {
+		return nil, fmt.Errorf("audit TLS serving identity: %w", err)
+	}
+	cfg, err := auditListenerTLS("kvisior")
+	if err != nil {
+		return nil, fmt.Errorf("audit TLS client CA: %w", err)
+	}
+	cfg.Certificates = []tls.Certificate{cert}
+	return cfg, nil
+}
+
 // The dedicated receiver presents a service certificate for its DNS name.
 func auditRelayTransport(base http.RoundTripper, caFile string) (*http.Transport, error) {
 	if base == nil {

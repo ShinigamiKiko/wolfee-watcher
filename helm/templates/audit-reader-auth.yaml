@@ -1,12 +1,14 @@
-{{- if or .Values.ui.enabled .Values.auditDelivery.ingest.enabled }}
+{{- $reader := .Values.auditDelivery.ingest.remoteReader | default dict }}
+{{- $localIngest := and .Values.auditDelivery.ingest.enabled (not $reader.kubeconfigSecret) }}
 {{- if .Values.auditDelivery.ingest.enabled }}
 apiVersion: v1
 kind: ServiceAccount
 metadata:
   name: kvisior-audit-ingest
   namespace: {{ include "kvisior.namespace" . }}
----
 {{- end }}
+{{- if or .Values.ui.enabled $localIngest }}
+---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata: {name: {{ .Release.Name }}-audit-reader-identity}
@@ -23,7 +25,7 @@ subjects:
   {{- if .Values.ui.enabled }}
   - {kind: ServiceAccount, name: kvisior, namespace: {{ include "kvisior.namespace" . }}}
   {{- end }}
-  {{- if .Values.auditDelivery.ingest.enabled }}
+  {{- if $localIngest }}
   - {kind: ServiceAccount, name: kvisior-audit-ingest, namespace: {{ include "kvisior.namespace" . }}}
   {{- end }}
 {{- end }}

@@ -25,3 +25,16 @@
 {{- if and .Values.auditDelivery.processor.enabled (lt (int .Values.auditDelivery.processor.workers) 1) -}}
 {{- fail "auditDelivery.processor.workers must be positive" -}}
 {{- end -}}
+
+{{- $reader := .Values.auditDelivery.ingest.remoteReader | default dict -}}
+{{- if and .Values.auditDelivery.ingest.enabled (or $reader.clusterId $reader.namespace $reader.kubeconfigSecret) -}}
+{{- if not (and $reader.clusterId $reader.kubeconfigSecret) -}}
+{{- fail "auditDelivery.ingest.remoteReader requires both clusterId and kubeconfigSecret" -}}
+{{- end -}}
+{{- if not (regexMatch "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$" $reader.clusterId) -}}
+{{- fail "auditDelivery.ingest.remoteReader.clusterId must be a valid cluster ID" -}}
+{{- end -}}
+{{- if and $reader.namespace (not (regexMatch "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$" $reader.namespace)) -}}
+{{- fail "auditDelivery.ingest.remoteReader.namespace must be a valid namespace" -}}
+{{- end -}}
+{{- end -}}
