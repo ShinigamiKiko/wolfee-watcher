@@ -68,7 +68,26 @@ func Probe(path string) (bool, string) {
 		APIVersion     string    `json:"apiVersion"`
 		StageTimestamp time.Time `json:"stageTimestamp"`
 	}
-	if json.Unmarshal(lastLine(buf), &record) != nil || record.Kind != "Event" || record.APIVersion == "" {
+	line := lastLine(buf)
+	if start > 0 && !bytes.Contains(bytes.TrimRight(buf, "\n"), []byte{'\n'}) {
+		end := start + int64(len(bytes.TrimRight(buf, "\n")))
+		for start > 0 {
+			n := min(start, int64(len(buf)))
+			start -= n
+			if _, err := f.ReadAt(buf[:n], start); err != nil {
+				return false, fmt.Sprintf("cannot read %s: %v", path, err)
+			}
+			if i := bytes.LastIndexByte(buf[:n], '\n'); i >= 0 {
+				start += int64(i + 1)
+				break
+			}
+		}
+		line, err = projectAuditLine(io.NewSectionReader(f, start, end-start))
+		if err != nil {
+			return false, fmt.Sprintf("cannot read audit metadata in %s: %v", path, err)
+		}
+	}
+	if json.Unmarshal(line, &record) != nil || record.Kind != "Event" || record.APIVersion == "" {
 		return false, fmt.Sprintf("%s is readable but its last line is not a Kubernetes audit record", path)
 	}
 	written := info.ModTime()

@@ -166,14 +166,14 @@ func TestRecovery_CheckpointedFileGone(t *testing.T) {
 	}
 	c := &collector{}
 	restarted := New(path, dir, DefaultFilter(), c.sink)
-	before, ok := restarted.loadCheckpoint()
-	if !ok {
+	before, err := restarted.loadCheckpoint()
+	if err != nil {
 		t.Fatal("expected saved checkpoint")
 	}
 	if err := restarted.open(true); err == nil {
 		t.Fatal("silently skipped a missing checkpointed file")
 	}
-	if after, ok := restarted.loadCheckpoint(); !ok || after != before || c.names() != "" {
+	if after, err := restarted.loadCheckpoint(); err != nil || after != before || c.names() != "" {
 		t.Fatal("checkpoint or receiver advanced across a rotation gap")
 	}
 }

@@ -209,19 +209,21 @@ func inodeOf(info os.FileInfo) uint64 {
 	return 0
 }
 
-func (t *Tailer) loadCheckpoint() (checkpoint, bool) {
+var errInvalidCheckpoint = errors.New("invalid audit checkpoint")
+
+func (t *Tailer) loadCheckpoint() (checkpoint, error) {
 	if t.stateDir == "" {
-		return checkpoint{}, false
+		return checkpoint{}, os.ErrNotExist
 	}
 	raw, err := os.ReadFile(filepath.Join(t.stateDir, checkpointName))
 	if err != nil {
-		return checkpoint{}, false
+		return checkpoint{}, err
 	}
 	var cp checkpoint
 	if json.Unmarshal(raw, &cp) != nil || cp.Inode == 0 || cp.Offset < 0 {
-		return checkpoint{}, false
+		return checkpoint{}, errInvalidCheckpoint
 	}
-	return cp, true
+	return cp, nil
 }
 
 func (t *Tailer) saveCheckpoint(force bool) {
@@ -363,9 +365,16 @@ func (t *Tailer) nextFile(first bool) (logFile, int64, error) {
 	live := logFile{path: t.path, inode: inodeOf(info), size: info.Size()}
 	cp := checkpoint{Inode: t.inode, Offset: t.committed}
 	if first {
-		var ok bool
-		if cp, ok = t.loadCheckpoint(); !ok {
+		cp, err = t.loadCheckpoint()
+		switch {
+		case errors.Is(err, os.ErrNotExist):
 			return live, live.size, nil
+		case errors.Is(err, errInvalidCheckpoint):
+			// A damaged cursor must replay from the oldest available file.
+			// A zero inode falls through to the ordered backup inventory below.
+			slog.Warn("audit_checkpoint_invalid_replaying", "path", t.path)
+		case err != nil:
+			return logFile{}, 0, fmt.Errorf("read audit checkpoint: %w", err)
 		}
 	}
 	if live.inode == cp.Inode {
@@ -381,6 +390,15 @@ func (t *Tailer) nextFile(first bool) (logFile, int64, error) {
 	base := filepath.Base(t.path)
 	if err := orderBackups(files, base); err != nil {
 		return logFile{}, 0, err
+	}
+	if cp.Inode == 0 {
+		if len(files) == 0 {
+			return live, 0, nil
+		}
+		if strings.HasSuffix(files[0].path, ".gz") {
+			return logFile{}, 0, fmt.Errorf("decompress oldest audit backup %s to replay", files[0].path)
+		}
+		return files[0], 0, nil
 	}
 	for i, f := range files {
 		if f.inode != cp.Inode {
@@ -452,19 +470,14 @@ func (t *Tailer) open(first bool) error {
 	return nil
 }
 
-func (t *Tailer) readLine() ([]byte, bool) {
+func (t *Tailer) readLine() ([]byte, bool, error) {
 	t.line = t.line[:0]
-	consumed, tooLong := 0, false
+	var consumed int64
 	for {
 		chunk, err := t.reader.ReadSlice('\n')
-		consumed += len(chunk)
-		if !tooLong {
-			if len(t.line)+len(chunk) > maxLineBytes {
-				tooLong = true
-				t.line = t.line[:0]
-			} else {
-				t.line = append(t.line, chunk...)
-			}
+		consumed += int64(len(chunk))
+		if consumed <= maxLineBytes {
+			t.line = append(t.line, chunk...)
 		}
 		if err == nil {
 			break
@@ -475,11 +488,32 @@ func (t *Tailer) readLine() ([]byte, bool) {
 		if _, seekErr := t.file.Seek(t.offset, io.SeekStart); seekErr == nil {
 			t.reader.Reset(t.file)
 		}
-		return nil, false
+		if !errors.Is(err, io.EOF) {
+			return nil, false, err
+		}
+		return nil, false, nil
+	}
+	line := t.line
+	if consumed > maxLineBytes {
+		var err error
+		line, err = projectAuditLine(io.NewSectionReader(t.file, t.offset, consumed))
+		if err != nil {
+			var readErr *os.PathError
+			if errors.As(err, &readErr) {
+				if _, seekErr := t.file.Seek(t.offset, io.SeekStart); seekErr != nil {
+					return nil, false, seekErr
+				}
+				t.reader.Reset(t.file)
+				return nil, false, err
+			}
+			t.Stats.Rejected.Add(1)
+			slog.Error("audit_record_rejected", "component", "sentry-audit/logtail",
+				"inode", t.inode, "offset", t.offset, "bytes", consumed, "error", err)
+		}
 	}
 	t.offset += int64(consumed)
 	t.Stats.Lines.Add(1)
-	return t.line, true
+	return line, true, nil
 }
 
 func (t *Tailer) send(ctx context.Context, batch []Record) error {
@@ -535,7 +569,12 @@ func (t *Tailer) drain(ctx context.Context) error {
 		if ctx.Err() != nil {
 			return flush()
 		}
-		line, ok := t.readLine()
+		start := t.offset
+		line, ok, readErr := t.readLine()
+		if readErr != nil {
+			// Earlier records in this batch must still be sent before retrying.
+			return errors.Join(flush(), readErr)
+		}
 		if !ok {
 			break
 		}
@@ -548,7 +587,7 @@ func (t *Tailer) drain(ctx context.Context) error {
 			continue
 		}
 		batch = append(batch, rec)
-		if len(batch) == maxBatch {
+		if len(batch) == maxBatch || t.offset-start > maxLineBytes {
 			if err := flush(); err != nil {
 				return err
 			}
