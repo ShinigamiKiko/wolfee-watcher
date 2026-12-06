@@ -33,6 +33,18 @@ func kyvernoSummary(src unstructured.Unstructured) unstructured.Unstructured {
 			if _, found := rule[kind]; !found {
 				continue
 			}
+			if kind == "verifyImages" {
+				var checks []any
+				images, _ := rule[kind].([]any)
+				for _, item := range images {
+					image, _ := item.(map[string]any)
+					check := map[string]any{}
+					projectAction(image, check, "failureAction", "failureActionOverrides")
+					checks = append(checks, check)
+				}
+				view[kind] = checks
+				continue
+			}
 			value := map[string]any{}
 			if kind == "validate" {
 				original, _ := rule[kind].(map[string]any)

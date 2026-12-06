@@ -110,19 +110,24 @@ export function kyRow(doc, imported = false) {
   if (doc.metadata.namespace != null && typeof doc.metadata.namespace !== 'string')
     throw Error('Invalid namespace name.');
   const ns = doc.kind === 'Policy' ? doc.metadata.namespace || 'default' : '*';
-  const modes = new Set(
-    doc.spec.rules.map(r =>
-      !r.validate
-        ? 'Observe'
-        : r.validate.failureActionOverrides?.length || doc.spec.validationFailureActionOverrides?.length
-          ? 'Mixed'
-          : String(r.validate.failureAction || doc.spec.validationFailureAction || 'Audit').toLowerCase() === 'enforce'
-            ? 'Deny'
-            : 'Audit',
-    ),
-  );
+  const modes = new Set();
+  for (const rule of doc.spec.rules) {
+    const checks = rule.validate ? [rule.validate] : rule.verifyImages;
+    if (!Array.isArray(checks) || !checks.length) {
+      modes.add(checks ? 'Unknown' : 'Observe');
+      continue;
+    }
+    for (const check of checks) {
+      if (check?.failureActionOverrides?.length || doc.spec.validationFailureActionOverrides?.length) {
+        modes.add('Mixed');
+      } else {
+        const action = check?.failureAction || doc.spec.validationFailureAction || 'Audit';
+        modes.add(action === 'Enforce' ? 'Deny' : action === 'Audit' ? 'Audit' : 'Unknown');
+      }
+    }
+  }
   return {
-    id: ['ky', doc.kind, ns, doc.metadata.name].join(':'),
+    id: [imported ? 'ky-file' : 'ky', doc.kind, ns, doc.metadata.name].join(':'),
     name: doc.metadata.name,
     source: 'ky',
     scope: ns === '*' ? 'all(cluster)' : 'ns/' + ns,

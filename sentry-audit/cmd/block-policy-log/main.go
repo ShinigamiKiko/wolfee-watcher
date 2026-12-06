@@ -24,7 +24,12 @@ func run(ctx context.Context) error {
 	if err != nil || dest.Scheme != "https" || dest.Host == "" || dest.User != nil || secret == "" || secret == os.Getenv("INTERNAL_PUSH_SECRET") {
 		return errors.New("an HTTPS KVISIOR_PUSH_URL and a dedicated AUDIT_READER_SECRET are required")
 	}
-	path, state := os.Getenv("AUDIT_LOG_PATH"), os.Getenv("AUDIT_LOG_STATE_DIR")
+	node := os.Getenv("NODE_NAME")
+	if node == "" {
+		node, _ = os.Hostname()
+	}
+	path := logtail.PathForNode(os.Getenv("AUDIT_LOG_PATH"), os.Getenv("AUDIT_LOG_NODE_PATHS"), node)
+	state := os.Getenv("AUDIT_LOG_STATE_DIR")
 	if path == "" || state == "" {
 		return errors.New("AUDIT_LOG_PATH and a dedicated AUDIT_LOG_STATE_DIR are required")
 	}
@@ -35,10 +40,6 @@ func run(ctx context.Context) error {
 	defer forwarder.Close()
 	tailer := logtail.New(path, state, logtail.DefaultFilter(), policySink(forwarder.Send))
 	tailer.Probe = forwarder.Reachable
-	node := os.Getenv("NODE_NAME")
-	if node == "" {
-		node, _ = os.Hostname()
-	}
 	reportDone := make(chan struct{})
 	go func() {
 		defer close(reportDone)

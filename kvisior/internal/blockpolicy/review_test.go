@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	meta "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/client-go/kubernetes/fake"
@@ -68,13 +69,41 @@ func TestManagedSelectionChecksActualPolicy(t *testing.T) {
 		}
 	}
 }
+func TestRetryTerminatingPair(t *testing.T) {
+	for _, kind := range []string{"policy", "binding"} {
+		t.Run(kind, func(t *testing.T) {
+			want, err := Build(Selection{Name: "managed", Namespace: "*", Mode: "Warn", Rules: []string{"hostpid"}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			p, b := want.Policy.DeepCopy(), want.Binding.DeepCopy()
+			p.UID = "current"
+			b.OwnerReferences = []meta.OwnerReference{{APIVersion: apiVersion, Kind: "ValidatingAdmissionPolicy", Name: p.Name, UID: p.UID}}
+			now := meta.Now()
+			if kind == "policy" {
+				p.DeletionTimestamp = &now
+			} else {
+				b.DeletionTimestamp = &now
+			}
+			client := fake.NewSimpleClientset(p, b)
+			c := Client{admissions: client.AdmissionregistrationV1()}
+			if _, err = c.Create(context.Background(), want); !apierrors.IsConflict(err) {
+				t.Fatalf("got %v", err)
+			}
+		})
+	}
+}
+
 func TestKyvernoViewerProjection(t *testing.T) {
 	var src unstructured.Unstructured
-	if err := json.Unmarshal([]byte(`{"apiVersion":"kyverno.io/v1","kind":"ClusterPolicy","metadata":{"name":"example","annotations":{"note":"private-marker"}},"spec":{"rules":[{"name":"generated","generate":{"kind":"Secret","data":{"stringData":{"key":"private-marker"}}}},{"name":"validate","validate":{"failureAction":"Enforce","message":"private-marker"}}]}}`), &src); err != nil {
+	if err := json.Unmarshal([]byte(`{"apiVersion":"kyverno.io/v1","kind":"ClusterPolicy","metadata":{"name":"example","annotations":{"note":"private-marker"}},"spec":{"rules":[{"name":"generated","generate":{"kind":"Secret","data":{"stringData":{"key":"private-marker"}}}},{"name":"validate","validate":{"failureAction":"Enforce","message":"private-marker"}},{"name":"verify","verifyImages":[{"failureAction":"Audit","attestors":["private-marker"]},{"failureAction":"Enforce"}]}]}}`), &src); err != nil {
 		t.Fatal(err)
 	}
 	out := kyvernoSummary(src)
 	raw, err := json.Marshal(out)
+	if !strings.Contains(string(raw), `"verifyImages":[{"failureAction":"Audit"},{"failureAction":"Enforce"}]`) {
+		t.Fatalf("missing image verification actions: %s", raw)
+	}
 	if err != nil || strings.Contains(string(raw), "private-marker") || !strings.Contains(string(raw), "Enforce") || out.GetName() != "example" {
 		t.Fatalf("projection %s %v", raw, err)
 	}

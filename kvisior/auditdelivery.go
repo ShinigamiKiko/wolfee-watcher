@@ -73,8 +73,14 @@ func newAuditReceiver(st *store.Store) *auditdelivery.Receiver {
 
 func auditRelay(target, secret string, transport http.RoundTripper) (http.HandlerFunc, error) {
 	u, err := url.Parse(target)
-	if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") || (u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.User != nil {
-		return nil, fmt.Errorf("audit receiver URL must be an HTTP(S) origin")
+	if err != nil || u.Host == "" || u.Scheme != "https" || (u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || u.User != nil {
+		return nil, fmt.Errorf("audit receiver URL must be an HTTPS origin")
+	}
+	if ca := os.Getenv("AUDIT_RELAY_CA_FILE"); ca != "" {
+		transport, err = auditRelayTransport(transport, ca)
+		if err != nil {
+			return nil, err
+		}
 	}
 	proxy := httputil.NewSingleHostReverseProxy(u)
 	proxy.Transport = transport
@@ -172,7 +178,14 @@ func runAuditDelivery(ctx context.Context, mode string) error {
 		}
 		return netutil.LimitListener(ln, maxConns), nil
 	}
-	server := &http.Server{Addr: addr, Handler: mux, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 15 * time.Second, IdleTimeout: 60 * time.Second}
+	var httpHandler http.Handler = mux
+	if mode == "ingest" {
+		probes := http.NewServeMux()
+		probes.Handle("/health", mux)
+		probes.Handle("/ready", mux)
+		httpHandler = probes
+	}
+	server := &http.Server{Addr: addr, Handler: httpHandler, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 15 * time.Second, IdleTimeout: 60 * time.Second}
 	ln, err := listen(addr)
 	if err != nil {
 		return err
@@ -181,7 +194,11 @@ func runAuditDelivery(ctx context.Context, mode string) error {
 	failures := make(chan error, 2)
 	go func() { failures <- server.Serve(ln) }()
 	if tlsAddr := os.Getenv("KVISIOR_TLS_ADDR"); tlsAddr != "" {
-		tlsServer := &http.Server{Addr: tlsAddr, Handler: mux, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 15 * time.Second, IdleTimeout: 60 * time.Second}
+		cfg, err := auditListenerTLS("kvisior")
+		if err != nil {
+			return err
+		}
+		tlsServer := &http.Server{Addr: tlsAddr, TLSConfig: cfg, Handler: mux, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 15 * time.Second, IdleTimeout: 60 * time.Second}
 		tlsLn, err := listen(tlsAddr)
 		if err != nil {
 			return err

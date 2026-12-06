@@ -15,6 +15,8 @@ func registerInternalRoutes(mux *http.ServeMux, pushH *push.Handler, st *store.S
 	wrap := pushSecretMiddleware(secret)
 	reader := auditReaderSecret()
 	identity := newReaderVerifier()
+	discovery := newReaderVerifier()
+	discovery.discovery = true
 
 	auditReceiver := newAuditReceiver(st)
 	auditEvents, auditLog := auditReceiver.Events, auditReceiver.Log
@@ -32,9 +34,8 @@ func registerInternalRoutes(mux *http.ServeMux, pushH *push.Handler, st *store.S
 
 	routes := map[string]http.HandlerFunc{
 		"/internal/push/events":             pushH.HandleEvents,
-		"/internal/push/audit":              auditEvents,
-		"/internal/push/audit-log-nodes":    auditLogNodesPush(st),
-		"/internal/push/audit-spool-status": auditSpoolStatusPush(st),
+		"/internal/push/audit":              auditSenderOnly(auditEvents),
+		"/internal/push/audit-spool-status": auditSenderOnly(auditSpoolStatusPush(st)),
 		"/internal/push/sensor":             pushH.HandleSensorSnapshot,
 		"/internal/push/anomaly":            pushH.HandleAnomalyEvents,
 		"/internal/push/honeypot":           pushH.HandleHoneypotEvents,
@@ -57,6 +58,7 @@ func registerInternalRoutes(mux *http.ServeMux, pushH *push.Handler, st *store.S
 		"/internal/pull/snapshot-cache":     pushH.HandleSnapshotCachePull,
 		"/internal/pull/integration":        pushH.HandleIntegrationPull,
 	}
+	mux.HandleFunc("/internal/push/audit-log-nodes", discovery.protect(secret, auditLogNodesPush(st)))
 	mux.HandleFunc("/internal/push/audit-log", identity.protect(reader, auditLog))
 	mux.HandleFunc("/internal/push/audit-log-status", identity.protect(reader, auditLogStatusPush(st)))
 	mux.HandleFunc("/internal/pull/audit-delivery", readerOrPush(secret, reader, auditReceiver.Status))

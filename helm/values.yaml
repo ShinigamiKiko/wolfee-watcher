@@ -203,6 +203,8 @@ sentryAudit:
     # Optional pre-provisioned Secret with key token shared only by the reader and its receiver.
     existingReaderSecret: ""
     splitReader:
+      # Overrides use Kubernetes node names as keys and absolute audit file paths as values.
+      nodePaths: {}
       enabled: false
       edgeURL: ""
       existingSecret: ""
@@ -437,6 +439,8 @@ networkPolicy:
 
 auditDelivery:
   receiverURL: ""
+  # Optional public CA ConfigMap with ca.crt for a custom ingest certificate or remote receiver.
+  receiverCAConfigMap: ""
   workers: 4
   maxPendingPerCluster: 10000
   perClusterConcurrency: 4
@@ -447,6 +451,8 @@ auditDelivery:
     workers: 0
     maxConnections: 512
     tlsSecret: ""
+    # Optional ca.crt ConfigMap containing the CA(s) of trusted sending Kvisior services.
+    clientCAConfigMap: ""
     resources:
       requests:
         cpu: 50m

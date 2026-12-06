@@ -129,14 +129,17 @@ func (c *Client) Create(ctx context.Context, p Pair) (Pair, error) {
 	} else if err != nil {
 		return Pair{}, err
 	}
-	if current.Labels[managedKey] != manager || current.Annotations[intentKey] != p.Policy.Annotations[intentKey] || !sameManagedSpec(current, p.Policy) {
+	if current.DeletionTimestamp != nil {
+		return Pair{}, conflict(name, "policy is being deleted")
+	}
+	if len(current.OwnerReferences) != 0 || current.Labels[managedKey] != manager || current.Annotations[intentKey] != p.Policy.Annotations[intentKey] || !sameManagedSpec(current, p.Policy) {
 		return Pair{}, conflict(name, "another policy uses this name")
 	}
 	p.Binding.OwnerReferences = []meta.OwnerReference{{APIVersion: apiVersion, Kind: "ValidatingAdmissionPolicy", Name: name, UID: current.UID}}
 	bound, err := bs.Create(ctx, p.Binding, meta.CreateOptions{FieldManager: manager})
 	if apierrors.IsAlreadyExists(err) {
 		bound, err = bs.Get(ctx, name, meta.GetOptions{})
-		if err == nil && (!ownedBy(bound, current) || !sameBinding(bound, p.Binding)) {
+		if err == nil && (bound.DeletionTimestamp != nil || len(bound.OwnerReferences) != 1 || !ownedBy(bound, current) || !sameBinding(bound, p.Binding)) {
 			return Pair{}, conflict(name, "the existing binding has a different configuration")
 		}
 	}
@@ -211,7 +214,7 @@ func sameBinding(a, b *admission.ValidatingAdmissionPolicyBinding) bool {
 }
 func managedSelection(p *admission.ValidatingAdmissionPolicy) (Selection, bool) {
 	var s Selection
-	if p.Labels[managedKey] != manager || json.Unmarshal([]byte(p.Annotations[intentKey]), &s) != nil || s.Name != p.Name {
+	if p.DeletionTimestamp != nil || len(p.OwnerReferences) != 0 || p.Labels[managedKey] != manager || json.Unmarshal([]byte(p.Annotations[intentKey]), &s) != nil || s.Name != p.Name {
 		return Selection{}, false
 	}
 	pair, err := Build(s)

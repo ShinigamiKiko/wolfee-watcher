@@ -79,13 +79,7 @@ func envList(key string, fallback []string) []string {
 }
 
 func tailPath(node string) string {
-	path := envOr("AUDIT_LOG_PATH", defaultAuditLog)
-	for _, pair := range strings.Split(os.Getenv("AUDIT_LOG_NODE_PATHS"), ",") {
-		if name, p, ok := strings.Cut(strings.TrimSpace(pair), "="); ok && name == node && p != "" {
-			path = p
-		}
-	}
-	return path
+	return logtail.PathForNode(envOr("AUDIT_LOG_PATH", defaultAuditLog), os.Getenv("AUDIT_LOG_NODE_PATHS"), node)
 }
 
 func reportSpoolStatus(ctx context.Context, kv *webhook.KvisiorForwarder) {
@@ -170,6 +164,26 @@ func main() {
 	apiMux := http.NewServeMux()
 	var tailer *logtail.Tailer
 	var auditForwarder *webhook.KvisiorForwarder
+	var holder *mtls.CertHolder
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.TLSClientConfig = &tls.Config{MinVersion: tls.VersionTLS13}
+	if os.Getenv("CERT_SERVER_ADDR") != "" {
+		var err error
+		holder, err = mtls.NewCertHolder(ctx, mtls.SentryAudit)
+		if err != nil {
+			slog.Error("audit_client_identity_failed", "error", err)
+			os.Exit(1)
+		}
+		transport.TLSClientConfig.GetClientCertificate = holder.GetClientCertificate
+	} else if os.Getenv(mtls.EnvCertFile) != "" {
+		cert, err := tls.LoadX509KeyPair(os.Getenv(mtls.EnvCertFile), os.Getenv(mtls.EnvKeyFile))
+		if err != nil {
+			slog.Error("audit_client_identity_failed", "error", err)
+			os.Exit(1)
+		}
+		transport.TLSClientConfig.Certificates = []tls.Certificate{cert}
+	}
+	defer transport.CloseIdleConnections()
 
 	if roles[roleWebhook] {
 		cfg, err := rest.InClusterConfig()
@@ -201,10 +215,10 @@ func main() {
 		if v, err := strconv.ParseInt(os.Getenv("AUDIT_SPOOL_MAX_BYTES"), 10, 64); err == nil && v > 0 {
 			capacity = v
 		}
-		fwd, spoolErr := webhook.NewDurableForwarder(pushURL, secret, envOr("AUDIT_SPOOL_DIR", "/var/lib/sentry-audit/delivery"), capacity, nil)
+		fwd, spoolErr := webhook.NewDurableForwarder(pushURL, secret, envOr("AUDIT_SPOOL_DIR", "/var/lib/sentry-audit/delivery"), capacity, webhook.DiscoveryTransport{Base: transport})
 		if spoolErr != nil {
 			slog.Error("audit_spool_unavailable", "component", "sentry-audit/main", "error", spoolErr)
-			fwd = webhook.NewKvisiorForwarder(pushURL, secret, nil)
+			fwd = webhook.NewKvisiorForwarder(pushURL, secret, webhook.DiscoveryTransport{Base: transport})
 		}
 		auditForwarder = fwd
 		if fwd != nil {
@@ -238,7 +252,7 @@ func main() {
 			slog.Error("dedicated_audit_reader_secret_required")
 			os.Exit(1)
 		}
-		fwd := webhook.NewLogForwarder(pushURL, reader, webhook.ReaderTransport{})
+		fwd := webhook.NewLogForwarder(pushURL, reader, webhook.ReaderTransport{Base: transport})
 		if fwd == nil {
 			slog.Error("logtail_needs_kvisior", "component", "sentry-audit/main",
 				"reason", "KVISIOR_PUSH_URL unset or invalid")
@@ -302,7 +316,7 @@ func main() {
 	})
 
 	slog.Info("sentry_audit_ready", "component", "sentry-audit/main", "events_persisted_by", "kvisior")
-	if err := server.Run(ctx, tlsCfg, webhookMux, apiMux); err != nil {
+	if err := server.Run(ctx, tlsCfg, webhookMux, apiMux, holder); err != nil {
 		slog.Error("service_failed", "component", "sentry-audit/main", "error", err)
 		os.Exit(1)
 	}

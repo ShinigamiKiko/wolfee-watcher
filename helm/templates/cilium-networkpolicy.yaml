@@ -3,7 +3,7 @@
 {{- $ns := include "kvisior.namespace" . }}
 {{- $components := include "kvisior.np.components" . | fromYamlArray }}
 {{- $postgresClients := include "kvisior.np.postgresClients" . | fromYamlArray }}
-{{- $apiClients := without $components "central-migrate" "kafka" "kvisior-audit-ingest" "kvisior-audit-processor" "pgbouncer" "postgres" }}
+{{- $apiClients := without $components "central-migrate" "kafka" "kvisior-audit-processor" "pgbouncer" "postgres" }}
 ---
 apiVersion: cilium.io/v2
 kind: CiliumNetworkPolicy

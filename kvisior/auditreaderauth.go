@@ -18,6 +18,7 @@ import (
 )
 
 const readerAudience = "wolfee-audit-reader"
+const discoveryAudience = "wolfee-audit-discovery"
 
 func auditReaderSecret() string {
 	secret := os.Getenv("AUDIT_READER_SECRET")
@@ -28,6 +29,7 @@ func auditReaderSecret() string {
 }
 
 type auditReaderVerifier struct {
+	discovery          bool
 	client             authclient.TokenReviewInterface
 	namespace, cluster string
 	mu                 sync.Mutex
@@ -71,13 +73,21 @@ func (v *auditReaderVerifier) verify(ctx context.Context, token string) (bool, e
 	if now.Before(until) {
 		return true, nil
 	}
-	review, err := v.client.Create(ctx, &authv1.TokenReview{Spec: authv1.TokenReviewSpec{Token: token, Audiences: []string{readerAudience}}}, meta.CreateOptions{})
+	audience := readerAudience
+	if v.discovery {
+		audience = discoveryAudience
+	}
+	review, err := v.client.Create(ctx, &authv1.TokenReview{Spec: authv1.TokenReviewSpec{Token: token, Audiences: []string{audience}}}, meta.CreateOptions{})
 	if err != nil {
 		return false, err
 	}
 	status := review.Status
 	prefix := "system:serviceaccount:" + v.namespace + ":"
-	if len(status.User.Extra["authentication.kubernetes.io/pod-uid"]) == 0 || !status.Authenticated || !slices.Contains(status.Audiences, readerAudience) || (status.User.Username != prefix+"sentry-audit-logtail" && status.User.Username != prefix+"block-policy-log") {
+	accountOK := status.User.Username == prefix+"sentry-audit-logtail" || status.User.Username == prefix+"block-policy-log"
+	if v.discovery {
+		accountOK = status.User.Username == prefix+"sentry-audit"
+	}
+	if len(status.User.Extra["authentication.kubernetes.io/pod-uid"]) == 0 || !status.Authenticated || !slices.Contains(status.Audiences, audience) || !accountOK {
 		return false, nil
 	}
 	v.mu.Lock()
@@ -90,11 +100,15 @@ func (v *auditReaderVerifier) verify(ctx context.Context, token string) (bool, e
 }
 func (v *auditReaderVerifier) protect(secret string, next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		if !internalAuthOK(secret, r) || v.cluster == "" || clusterctx.ForPush(r) != v.cluster {
+		if r.TLS == nil || !internalAuthOK(secret, r) || v.cluster == "" || clusterctx.ForPush(r) != v.cluster {
 			http.Error(w, "forbidden", 403)
 			return
 		}
-		ok, err := v.verify(r.Context(), r.Header.Get("X-Audit-Reader-Token"))
+		header := "X-Audit-Reader-Token"
+		if v.discovery {
+			header = "X-Audit-Discovery-Token"
+		}
+		ok, err := v.verify(r.Context(), r.Header.Get(header))
 		if err != nil {
 			http.Error(w, "reader identity unavailable", 503)
 			return

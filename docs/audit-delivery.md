@@ -114,11 +114,11 @@ This deploys the existing kvisior image with `KVISIOR_MODE=ingest` and
 `KVISIOR_MODE=audit-worker`. The UI forwards raw audit pushes to the ingestion
 service, so these pushes no longer write through the edge UI's database pool.
 The default combined deployment remains supported. For a central receiver in
-another network set `auditDelivery.receiverURL` to its HTTPS origin. It must
+another network set `auditDelivery.receiverURL` to its HTTPS origin. With separate CAs, configure the receiver serving CA in `auditDelivery.receiverCAConfigMap` on the edge and the sending Kvisior client CA in `auditDelivery.ingest.clientCAConfigMap` on the receiver. Both ConfigMaps use key `ca.crt`. The ingest listener verifies client certificate CN `kvisior`; expose it with TLS passthrough. Raw reader uploads also require a dedicated reader secret and TokenReview against the reader’s Kubernetes API. A receiver verifier is bound to one reader cluster (`AUDIT_READER_CLUSTER_ID`, `AUDIT_READER_KUBECONFIG`). It must
 use the existing shared INTERNAL_PUSH_SECRET and enable
 KVISIOR_TRUST_CLUSTER_HEADER=true. Provide a server TLS certificate with
 `auditDelivery.ingest.tlsSecret` and expose the HTTPS service through your
-existing ingress. This change retains the current shared-secret identity model.
+existing TLS passthrough ingress.
 
 The processor publishes live audit updates over the existing Kafka UI bus when
 KAFKA_BROKERS is configured. Without a shared bus, separate processes still

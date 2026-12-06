@@ -87,7 +87,9 @@ function KyRules({ doc, summaryOnly }) {
                 ? 'Mutate a resource'
                 : r.generate
                   ? 'Generate a resource'
-                  : 'Kyverno rule'}
+                  : r.verifyImages
+                    ? 'Verify container images'
+                    : 'Kyverno rule'}
           </p>
         )}
         {!summaryOnly && (

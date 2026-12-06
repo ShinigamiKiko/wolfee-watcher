@@ -36,6 +36,14 @@ spec:
         fsGroup: 65534
         fsGroupChangePolicy: OnRootMismatch
       volumes:
+        {{- if .Values.ui.enabled }}
+        - name: audit-ui-trust
+          configMap: {name: {{ .Release.Name }}-kvisior-ui-audit-tls-trust}
+        {{- end }}
+        - name: discovery-identity
+          projected:
+            sources:
+              - serviceAccountToken: {path: token, audience: wolfee-audit-discovery, expirationSeconds: 600}
         {{- if not .Values.sentryAudit.delivery.persistence.enabled }}
         - name: audit-delivery
           emptyDir: {}
@@ -55,6 +63,10 @@ spec:
               name: api
               protocol: TCP
           volumeMounts:
+            {{- if .Values.ui.enabled }}
+            - {name: audit-ui-trust, mountPath: /etc/wolfee-watcher/audit-ui-trust, readOnly: true}
+            {{- end }}
+            - {name: discovery-identity, mountPath: /var/run/wolfee-audit-discovery, readOnly: true}
             - name: audit-delivery
               mountPath: /var/lib/sentry-audit/delivery
             - name: wolfee-ca-bundle
@@ -79,8 +91,13 @@ spec:
               value: "webhook"
             - name: KVISIOR_URL
               value: "http://kvisior-ui.{{ include "kvisior.namespace" . }}.svc.cluster.local:80"
+            {{- if .Values.ui.enabled }}
+            - {name: SSL_CERT_FILE, value: /etc/wolfee-watcher/audit-ui-trust/ca.crt}
+            {{- else }}
+            - {name: SSL_CERT_FILE, value: /etc/wolfee-watcher/ca-bundle/ca.crt}
+            {{- end }}
             - name: KVISIOR_PUSH_URL
-              value: "http://kvisior-ui.{{ include "kvisior.namespace" . }}.svc.cluster.local:80"
+              value: "https://kvisior-ui.{{ include "kvisior.namespace" . }}.svc.cluster.local:8444"
             - name: INTERNAL_PUSH_SECRET
               value: {{ .Values.global.internalPushSecret | quote }}
             - name: CLUSTER_ID
@@ -196,6 +213,10 @@ spec:
       tolerations:
         {{- toYaml .Values.sentryAudit.auditLog.tolerations | nindent 8 }}
       volumes:
+        {{- if .Values.ui.enabled }}
+        - name: audit-ui-trust
+          configMap: {name: {{ .Release.Name }}-kvisior-ui-audit-tls-trust}
+        {{- end }}
         - name: wolfee-ca-bundle
           configMap:
             name: {{ include "kvisior.caBundleName" . }}
@@ -220,6 +241,9 @@ spec:
               name: api
               protocol: TCP
           volumeMounts:
+            {{- if .Values.ui.enabled }}
+            - {name: audit-ui-trust, mountPath: /etc/wolfee-watcher/audit-ui-trust, readOnly: true}
+            {{- end }}
             - name: wolfee-ca-bundle
               mountPath: /etc/wolfee-watcher/ca-bundle
               readOnly: true
@@ -263,8 +287,13 @@ spec:
               value: /etc/wolfee-watcher/ca-bundle/ca.crt
             - name: MTLS_REQUIRED
               value: {{ .Values.global.mtlsRequired | quote }}
+            {{- if .Values.ui.enabled }}
+            - {name: SSL_CERT_FILE, value: /etc/wolfee-watcher/audit-ui-trust/ca.crt}
+            {{- else }}
+            - {name: SSL_CERT_FILE, value: /etc/wolfee-watcher/ca-bundle/ca.crt}
+            {{- end }}
             - name: KVISIOR_PUSH_URL
-              value: "http://kvisior-ui.{{ include "kvisior.namespace" . }}.svc.cluster.local:80"
+              value: "https://kvisior-ui.{{ include "kvisior.namespace" . }}.svc.cluster.local:8444"
             - name: INTERNAL_PUSH_SECRET
               value: {{ .Values.global.internalPushSecret | quote }}
             - name: CLUSTER_ID

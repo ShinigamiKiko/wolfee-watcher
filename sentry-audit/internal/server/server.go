@@ -12,7 +12,7 @@ import (
 	"github.com/wolfee-watcher/pkg/mtls"
 )
 
-func Run(ctx context.Context, tlsCfg *tls.Config, webhookMux, apiMux http.Handler) error {
+func Run(ctx context.Context, tlsCfg *tls.Config, webhookMux, apiMux http.Handler, holder *mtls.CertHolder) error {
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
@@ -40,7 +40,12 @@ func Run(ctx context.Context, tlsCfg *tls.Config, webhookMux, apiMux http.Handle
 
 	go func() {
 		slog.Info("api_listening", "component", "sentry-audit/server", "addr", ":8080")
-		errCh <- mtls.ListenAuto(runCtx, ":8080", mtls.SecureMuxExcept(logRequests(apiMux), "/health"), mtls.SentryAudit, true)
+		handler := mtls.SecureMuxExcept(logRequests(apiMux), "/health")
+		if holder != nil {
+			errCh <- mtls.ListenWithHolder(runCtx, ":8080", handler, holder, true)
+			return
+		}
+		errCh <- mtls.ListenAuto(runCtx, ":8080", handler, mtls.SentryAudit, true)
 	}()
 
 	first := <-errCh

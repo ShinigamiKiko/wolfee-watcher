@@ -1,10 +1,12 @@
-{{- if .Values.ui.enabled }}
+{{- if or .Values.ui.enabled .Values.auditDelivery.ingest.enabled }}
+{{- if .Values.auditDelivery.ingest.enabled }}
 apiVersion: v1
 kind: ServiceAccount
 metadata:
   name: kvisior-audit-ingest
   namespace: {{ include "kvisior.namespace" . }}
 ---
+{{- end }}
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata: {name: {{ .Release.Name }}-audit-reader-identity}
@@ -18,6 +20,10 @@ kind: ClusterRoleBinding
 metadata: {name: {{ .Release.Name }}-audit-reader-identity}
 roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: {{ .Release.Name }}-audit-reader-identity}
 subjects:
+  {{- if .Values.ui.enabled }}
   - {kind: ServiceAccount, name: kvisior, namespace: {{ include "kvisior.namespace" . }}}
+  {{- end }}
+  {{- if .Values.auditDelivery.ingest.enabled }}
   - {kind: ServiceAccount, name: kvisior-audit-ingest, namespace: {{ include "kvisior.namespace" . }}}
+  {{- end }}
 {{- end }}

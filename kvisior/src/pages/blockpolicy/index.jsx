@@ -63,7 +63,7 @@ function Workspace({ cluster }) {
     const timer = setInterval(reload, 30000);
     return () => clearInterval(timer);
   }, [reload]);
-  const list = [...(rows || []), ...imports.filter(i => !rows?.some(p => p.id === i.id))];
+  const list = [...(rows || []), ...imports];
   const filtered = list.filter(
     p =>
       (!source || p.source === source) &&
@@ -170,7 +170,7 @@ function Workspace({ cluster }) {
             {w}
           </p>
         ))}
-      {tab !== 'webhooks' && <Metrics list={rows && list} summary={summary} />}
+      {tab !== 'webhooks' && <Metrics list={rows} summary={summary} />}
       <nav className="bp-tabs" aria-label="Block Policies sections">
         <button aria-pressed={tab === 'list'} onClick={() => setTab('list')}>
           <Icon name="auditlogs" size={16} /> Policies <span className="bp-count">{rows ? list.length : '—'}</span>

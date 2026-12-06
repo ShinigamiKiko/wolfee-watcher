@@ -44,7 +44,7 @@ func (c *Client) deleteManaged(ctx context.Context, name string, seen deletion) 
 		return conflict(name, "Policy changed. Refresh and review it before deleting.")
 	}
 	var s Selection
-	if p.Labels[managedKey] != manager || json.Unmarshal([]byte(p.Annotations[intentKey]), &s) != nil || s.Name != name {
+	if len(p.OwnerReferences) != 0 || p.Labels[managedKey] != manager || json.Unmarshal([]byte(p.Annotations[intentKey]), &s) != nil || s.Name != name {
 		return conflict(name, "This policy is read-only.")
 	}
 	pair, err := Build(s)
@@ -56,7 +56,7 @@ func (c *Client) deleteManaged(ctx context.Context, name string, seen deletion) 
 		return err
 	}
 	for _, b := range bindings.Items {
-		if (b.Spec.PolicyName == name || ownedBy(&b, p)) && (b.Name != name || !ownedBy(&b, p) || !sameBinding(&b, pair.Binding)) {
+		if (b.Spec.PolicyName == name || ownedBy(&b, p)) && (b.Name != name || len(b.OwnerReferences) != 1 || !ownedBy(&b, p) || !sameBinding(&b, pair.Binding)) {
 			return conflict(name, "This policy has an external or modified binding.")
 		}
 	}

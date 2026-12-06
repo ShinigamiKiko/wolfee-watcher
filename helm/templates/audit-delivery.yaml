@@ -39,10 +39,14 @@ spec:
           configMap:
             name: postgres-ca
         {{- end }}
-        {{- if and (eq .name "ingest") .cfg.tlsSecret }}
+        {{- if eq .name "ingest" }}
+        {{- if $.Values.global.mtlsRequired }}
+        - name: audit-client-ca
+          configMap: {name: {{ .cfg.clientCAConfigMap | default (include "kvisior.caBundleName" $) | quote }}}
+        {{- end }}
         - name: ingest-tls
           secret:
-            secretName: {{ .cfg.tlsSecret }}
+            secretName: {{ .cfg.tlsSecret | default (printf "%s-kvisior-audit-ingest-audit-tls" $.Release.Name) }}
         {{- end }}
       containers:
         - name: audit-delivery
@@ -51,7 +55,7 @@ spec:
           ports:
             - name: http
               containerPort: 8080
-            {{- if and (eq .name "ingest") .cfg.tlsSecret }}
+            {{- if eq .name "ingest" }}
             - name: https
               containerPort: 8443
             {{- end }}
@@ -61,7 +65,10 @@ spec:
               mountPath: /etc/wolfee-watcher/pg-ca
               readOnly: true
             {{- end }}
-            {{- if and (eq .name "ingest") .cfg.tlsSecret }}
+            {{- if eq .name "ingest" }}
+            {{- if $.Values.global.mtlsRequired }}
+            - {name: audit-client-ca, mountPath: /etc/wolfee-watcher/audit-client-ca, readOnly: true}
+            {{- end }}
             - name: ingest-tls
               mountPath: /etc/wolfee-watcher/ingest-tls
               readOnly: true
@@ -96,7 +103,10 @@ spec:
             - name: KVISIOR_INGEST_MAX_CONNS
               value: {{ .cfg.maxConnections | default 512 | int64 | quote }}
             {{- end }}
-            {{- if and (eq .name "ingest") .cfg.tlsSecret }}
+            {{- if eq .name "ingest" }}
+            {{- if $.Values.global.mtlsRequired }}
+            - {name: AUDIT_CLIENT_CA_FILE, value: /etc/wolfee-watcher/audit-client-ca/ca.crt}
+            {{- end }}
             - name: KVISIOR_TLS_ADDR
               value: ":8443"
             - name: KVISIOR_TLS_CERT_FILE
@@ -148,14 +158,9 @@ spec:
   selector:
     app.kubernetes.io/name: kvisior-audit-ingest
   ports:
-    - name: http
-      port: 80
-      targetPort: http
-    {{- if .cfg.tlsSecret }}
     - name: https
       port: 443
       targetPort: https
-    {{- end }}
 {{- end }}
 {{- end }}
 {{- end }}

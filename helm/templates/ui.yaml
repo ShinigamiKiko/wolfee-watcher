@@ -1,4 +1,8 @@
 {{- if .Values.ui.enabled }}
+{{- $relayTrust := .Values.auditDelivery.receiverCAConfigMap }}
+{{- if and .Values.auditDelivery.ingest.enabled (not .Values.auditDelivery.receiverURL) (not .Values.auditDelivery.ingest.tlsSecret) }}
+{{- $relayTrust = printf "%s-kvisior-audit-ingest-audit-tls-trust" .Release.Name }}
+{{- end }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -28,6 +32,14 @@ spec:
         {{- include "kvisior.waitForDeps" . | nindent 8 }}
         {{- include "kvisior.waitForSchema" (dict "ctx" . "creds" .Values.postgres.serviceCredentials.ui) | nindent 8 }}
       volumes:
+        {{- if .Values.sentryAudit.enabled }}
+        - name: audit-ui-tls
+          secret: {secretName: {{ .Release.Name }}-kvisior-ui-audit-tls}
+        {{- end }}
+        {{- if $relayTrust }}
+        - name: audit-relay-trust
+          configMap: {name: {{ $relayTrust | quote }}}
+        {{- end }}
         - name: wolfee-ca-bundle
           configMap:
             name: {{ include "kvisior.caBundleName" . }}
@@ -48,13 +60,22 @@ spec:
           ports:
             - containerPort: 8080
               name: http
+              protocol: TCP
+            {{- if .Values.sentryAudit.enabled }}
+            - {containerPort: 8444, name: audit-https, protocol: TCP}
+            {{- end }}
             {{- if .Values.ui.federation.nodePort }}
             - containerPort: 8443
               name: federation
               protocol: TCP
             {{- end }}
-              protocol: TCP
           volumeMounts:
+            {{- if .Values.sentryAudit.enabled }}
+            - {name: audit-ui-tls, mountPath: /etc/wolfee-watcher/audit-ui-tls, readOnly: true}
+            {{- end }}
+            {{- if $relayTrust }}
+            - {name: audit-relay-trust, mountPath: /etc/wolfee-watcher/audit-relay-trust, readOnly: true}
+            {{- end }}
             - name: wolfee-ca-bundle
               mountPath: /etc/wolfee-watcher/ca-bundle
               readOnly: true
@@ -89,6 +110,17 @@ spec:
             - name: KVISIOR_ADVERTISE_URL
               value: {{ include "kvisior.advertiseURL" . | quote }}
             {{- end }}
+            {{- if .Values.sentryAudit.enabled }}
+            {{- if .Values.global.mtlsRequired }}
+            - {name: AUDIT_CLIENT_CA_FILE, value: /etc/wolfee-watcher/ca-bundle/ca.crt}
+            {{- end }}
+            - {name: KVISIOR_AUDIT_TLS_ADDR, value: ":8444"}
+            - {name: KVISIOR_AUDIT_TLS_CERT_FILE, value: /etc/wolfee-watcher/audit-ui-tls/tls.crt}
+            - {name: KVISIOR_AUDIT_TLS_KEY_FILE, value: /etc/wolfee-watcher/audit-ui-tls/tls.key}
+            {{- end }}
+            {{- if $relayTrust }}
+            - {name: AUDIT_RELAY_CA_FILE, value: /etc/wolfee-watcher/audit-relay-trust/ca.crt}
+            {{- end }}
             - name: KVISIOR_AUDIT_WORKERS
               value: {{ .Values.auditDelivery.workers | int64 | quote }}
             - name: KVISIOR_AUDIT_INBOX_MAX_PENDING
@@ -98,8 +130,9 @@ spec:
             - name: KVISIOR_AUDIT_RECEIVE_BUDGET_BYTES
               value: {{ .Values.auditDelivery.receiveBudgetBytes | int64 | quote }}
             {{- if or .Values.auditDelivery.receiverURL .Values.auditDelivery.ingest.enabled }}
+            {{- if and .Values.auditDelivery.receiverURL (not (hasPrefix "https://" .Values.auditDelivery.receiverURL)) }}{{ fail "auditDelivery.receiverURL requires HTTPS" }}{{ end }}
             - name: KVISIOR_AUDIT_INGEST_URL
-              value: {{ .Values.auditDelivery.receiverURL | default (printf "http://kvisior-audit-ingest.%s.svc.cluster.local:80" (include "kvisior.namespace" .)) | quote }}
+              value: {{ .Values.auditDelivery.receiverURL | default (printf "https://kvisior-audit-ingest.%s.svc.cluster.local:443" (include "kvisior.namespace" .)) | quote }}
             {{- end }}
             {{- include "kvisior.clusterEnv" . | nindent 12 }}
             - name: CERT_SERVER_ADDR
@@ -179,6 +212,9 @@ spec:
       port: {{ .Values.ui.servicePort }}
       targetPort: 8080
       protocol: TCP
+    {{- if .Values.sentryAudit.enabled }}
+    - {name: audit-https, port: 8444, targetPort: audit-https, protocol: TCP}
+    {{- end }}
 {{- if .Values.ui.ingress.enabled }}
 ---
 apiVersion: networking.k8s.io/v1
