@@ -19,7 +19,6 @@ import (
 	"github.com/wolfee-watcher/pkg/mtls"
 	"github.com/wolfee-watcher/sentry-audit/internal/logsource"
 	"github.com/wolfee-watcher/sentry-audit/internal/logtail"
-	"github.com/wolfee-watcher/sentry-audit/internal/selfregister"
 	"github.com/wolfee-watcher/sentry-audit/internal/server"
 	"github.com/wolfee-watcher/sentry-audit/internal/store"
 	"github.com/wolfee-watcher/sentry-audit/internal/watcher"
@@ -197,18 +196,12 @@ func main() {
 			os.Exit(1)
 		}
 
-		dnsNames := mtls.ServiceDNSNames("sentry-audit")
-		cert, err := selfregister.LoadOrCreateCert(ctx, client, dnsNames)
+		cert, err := tls.LoadX509KeyPair("/etc/sentry-webhook/tls.crt", "/etc/sentry-webhook/tls.key")
 		if err != nil {
-			slog.Error("tls_cert_setup_failed", "component", "sentry-audit/main", "error", err)
+			slog.Error("webhook_keypair_unavailable", "error", err)
 			os.Exit(1)
 		}
-		if err := selfregister.Register(ctx, client, cert.CAPem); err != nil {
-			slog.Error("webhook_register_failed", "component", "sentry-audit/main", "error", err)
-			os.Exit(1)
-		}
-		slog.Info("webhook_registered", "component", "sentry-audit/main", "dns_names", dnsNames)
-		tlsCfg = cert.TLSConfig
+		tlsCfg = &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS12}
 
 		h := webhook.NewHandler(st, st)
 		capacity := int64(1 << 30)

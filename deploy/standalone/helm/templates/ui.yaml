@@ -30,6 +30,10 @@ spec:
           image: "{{ include "kvisior.image" .Values.ui.image }}"
           imagePullPolicy: {{ .Values.ui.image.pullPolicy }}
           ports:
+            {{- if .Values.sentryAudit.enabled }}
+            - containerPort: 8443
+              name: audit-https
+            {{- end }}
             - containerPort: 8080
               name: http
               protocol: TCP
@@ -37,6 +41,10 @@ spec:
             - name: delivery
               mountPath: /var/lib/wolfee-delivery
           env:
+            {{- if .Values.sentryAudit.enabled }}
+            - name: AUDIT_HTTPS_ADDR
+              value: ":8443"
+            {{- end }}
             - name: DELIVERY_SPOOL_DIR
               value: /var/lib/wolfee-delivery
             - name: KVISIOR_ADDR
@@ -97,6 +105,11 @@ spec:
   selector:
     app.kubernetes.io/name: kvisior-ui
   ports:
+    {{- if .Values.sentryAudit.enabled }}
+    - name: audit-https
+      port: 8443
+      targetPort: audit-https
+    {{- end }}
     - name: http
       port: {{ .Values.ui.servicePort }}
       targetPort: 8080

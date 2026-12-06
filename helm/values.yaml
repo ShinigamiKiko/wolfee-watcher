@@ -186,6 +186,9 @@ anomalyDetector:
       memory: 256Mi
 
 sentryAudit:
+  # Default client CA Secret: sentry-webhook-client-ca, key ca.crt, CN kube-apiserver.
+  # Alternatively configure networkPolicy.apiServerCIDRs with exclusive API server addresses.
+  webhookClientAuth: {}
   enabled: true
   replicaCount: 2
   delivery:

@@ -28,6 +28,17 @@ spec:
           port: 8080
         - protocol: TCP
           port: 9091
+    {{- if .Values.sentryAudit.enabled }}
+    - from:
+        - podSelector:
+            matchExpressions:
+              - key: app.kubernetes.io/name
+                operator: In
+                values: [sentry-audit, sentry-audit-log]
+      ports:
+        - protocol: TCP
+          port: 8443
+    {{- end }}
     {{- with .Values.networkPolicy.nodeCIDRs }}
     - from:
         {{- range . }}

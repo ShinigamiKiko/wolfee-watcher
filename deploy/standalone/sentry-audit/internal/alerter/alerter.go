@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"log"
+	"net/http"
 	"strings"
 	"sync"
 	"time"
@@ -73,7 +74,10 @@ type auditRule struct {
 }
 
 type Alerter struct {
-	fwd *alertspkg.Forwarder
+	fwd interface {
+		Send(alertspkg.AlertLog) error
+		Close()
+	}
 
 	fetcher *alertspkg.RuleFetcher
 
@@ -84,10 +88,10 @@ type Alerter struct {
 	dedup   map[string]time.Time
 }
 
-func New(ctx context.Context) *Alerter {
+func New(ctx context.Context, transport http.RoundTripper) *Alerter {
 	a := &Alerter{
-		fwd:     alertspkg.NewForwarder(),
-		fetcher: alertspkg.NewRuleFetcher("Audit"),
+		fwd:     alertspkg.NewForwarderWithTransport(transport),
+		fetcher: alertspkg.NewRuleFetcherWithTransport("Audit", transport),
 		dedup:   make(map[string]time.Time),
 	}
 	if a.fetcher == nil {
@@ -126,10 +130,7 @@ func (a *Alerter) Evaluate(ev webhook.AuditEvent) {
 			continue
 		}
 		fp := strings.Join([]string{"aud", r.ID, string(ev.Kind), ev.Resource, ev.Namespace, ev.Name, ev.User}, "|")
-		if !a.markFresh(fp) {
-			continue
-		}
-		a.emit(r, ev, fp)
+		a.emitIfFresh(r, ev, fp)
 	}
 }
 
@@ -154,7 +155,13 @@ func ruleMatches(r auditRule, ev webhook.AuditEvent) bool {
 	return false
 }
 
-func (a *Alerter) emit(r auditRule, ev webhook.AuditEvent, fp string) {
+func (a *Alerter) emitIfFresh(r auditRule, ev webhook.AuditEvent, fp string) {
+	// Serialize acceptance with deduplication so a concurrent retry observes the result.
+	a.dedupMu.Lock()
+	defer a.dedupMu.Unlock()
+	if last, ok := a.dedup[fp]; ok && time.Since(last) < dedupTTL {
+		return
+	}
 	name := r.Name
 	if name == "" {
 		name = r.ID
@@ -171,7 +178,7 @@ func (a *Alerter) emit(r auditRule, ev webhook.AuditEvent, fp string) {
 	log.Printf("[Warn] audit detected %s in %s/%s detail=%q", name, ns, target, detail)
 	payload, _ := json.Marshal(ev)
 
-	a.fwd.Send(alertspkg.AlertLog{
+	err := a.fwd.Send(alertspkg.AlertLog{
 		DetType:     "Audit",
 		Source:      sourceTag,
 		RuleID:      r.ID,
@@ -184,6 +191,11 @@ func (a *Alerter) emit(r auditRule, ev webhook.AuditEvent, fp string) {
 		Fingerprint: fp,
 		Data:        payload,
 	})
+	if err != nil {
+		log.Printf("[alerter] queue audit alert: %v", err)
+		return
+	}
+	a.dedup[fp] = time.Now()
 }
 
 func buildAuditDetail(ev webhook.AuditEvent) string {
@@ -195,17 +207,6 @@ func buildAuditDetail(ev webhook.AuditEvent) string {
 		parts = append(parts, "by "+ev.User)
 	}
 	return strings.Join(parts, " ")
-}
-
-func (a *Alerter) markFresh(fp string) bool {
-	a.dedupMu.Lock()
-	defer a.dedupMu.Unlock()
-	now := time.Now()
-	if last, ok := a.dedup[fp]; ok && now.Sub(last) < dedupTTL {
-		return false
-	}
-	a.dedup[fp] = now
-	return true
 }
 
 func (a *Alerter) refreshLoop(ctx context.Context) {

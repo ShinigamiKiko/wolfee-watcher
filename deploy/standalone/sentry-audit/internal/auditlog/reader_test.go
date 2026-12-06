@@ -149,3 +149,76 @@ func TestStartAtEndKeepsPartialRecordForLater(t *testing.T) {
 		t.Fatalf("got %d records; wanted completed partial record", len(f.events))
 	}
 }
+
+func TestReaderResumesThroughTwoRotations(t *testing.T) {
+	for _, names := range [][]string{
+		{"audit.log.2", "audit.log.1"},
+		{"audit-2026-12-01T10-00-00.000.log", "audit-2026-12-01T11-00-00.000.log"},
+	} {
+		dir := t.TempDir()
+		path := filepath.Join(dir, "audit.log")
+		f := &fakeForwarder{}
+		r := &Reader{Path: path, StateDir: t.TempDir(), Forwarder: f}
+		if err := r.load(); err != nil {
+			t.Fatal(err)
+		}
+		for i, id := range []string{"a", "b", "c"} {
+			if err := os.WriteFile(path, []byte(sample(id, "get")), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if i == 0 {
+				if err := r.poll(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if i < len(names) {
+				if err := os.Rename(path, filepath.Join(dir, names[i])); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+		for i := 0; i < 3; i++ {
+			if err := r.load(); err != nil {
+				t.Fatal(err)
+			}
+			if err := r.poll(); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if len(f.events) != 3 {
+			t.Fatalf("%v: delivered %d events", names, len(f.events))
+		}
+		for i, want := range []string{"a", "b", "c"} {
+			var ev struct{ ID string }
+			if err := json.Unmarshal(f.events[i], &ev); err != nil || ev.ID != "auditlog:"+want+":ResponseComplete" {
+				t.Fatalf("%v: unexpected event %d: %s", names, i, f.events[i])
+			}
+		}
+	}
+}
+
+func TestRotationGapKeepsSavedInode(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "audit.log")
+	f := &fakeForwarder{}
+	r := &Reader{Path: path, StateDir: t.TempDir(), Forwarder: f}
+	if err := os.WriteFile(path, []byte(sample("a", "get")), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.load(); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.poll(); err != nil {
+		t.Fatal(err)
+	}
+	saved := r.state
+	if err := os.Rename(path, path+".2"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(sample("c", "get")), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.poll(); err == nil || r.state != saved {
+		t.Fatalf("advanced across missing .1 backup: cursor %+v, error %v", r.state, err)
+	}
+}

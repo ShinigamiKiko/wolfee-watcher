@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"log/slog"
 	"net/http"
@@ -13,24 +14,32 @@ import (
 	"github.com/wolfee-watcher/pkg/logging"
 	"github.com/wolfee-watcher/sentry-audit/internal/alerter"
 	"github.com/wolfee-watcher/sentry-audit/internal/auditlog"
-	"github.com/wolfee-watcher/sentry-audit/internal/selfregister"
 	"github.com/wolfee-watcher/sentry-audit/internal/server"
 	"github.com/wolfee-watcher/sentry-audit/internal/store"
 	"github.com/wolfee-watcher/sentry-audit/internal/webhook"
-	"k8s.io/client-go/kubernetes"
-	"k8s.io/client-go/rest"
 )
 
 func main() {
 	logging.Setup("sentry-audit")
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer cancel()
+	pushURL := os.Getenv("KVISIOR_PUSH_URL")
+	caFile := os.Getenv("KVISIOR_CA_FILE")
+	var pushTransport http.RoundTripper
+	var err error
+	if pushURL != "" {
+		pushTransport, err = webhook.NewDeliveryTransport(pushURL, caFile)
+		if err != nil {
+			slog.Error("audit_push_tls_config", "error", err)
+			os.Exit(1)
+		}
+	}
 	if os.Getenv("AUDIT_LOG_READER") == "true" {
 		if os.Getenv("DELIVERY_SPOOL_DIR") == "" {
 			slog.Error("audit_reader_spool_required")
 			os.Exit(1)
 		}
-		fwd := webhook.NewAuditLogForwarder(os.Getenv("KVISIOR_PUSH_URL"), os.Getenv("INTERNAL_PUSH_SECRET"), nil)
+		fwd := webhook.NewAuditLogForwarder(pushURL, os.Getenv("INTERNAL_PUSH_SECRET"), pushTransport)
 		if fwd == nil {
 			slog.Error("audit_reader_forwarder_required")
 			os.Exit(1)
@@ -62,44 +71,28 @@ func main() {
 		"kvisior_push_configured", os.Getenv("KVISIOR_PUSH_URL") != "",
 		"internal_secret_configured", os.Getenv("INTERNAL_PUSH_SECRET") != "")
 
-	cfg, err := rest.InClusterConfig()
+	cert, err := tls.LoadX509KeyPair("/etc/sentry-webhook/tls.crt", "/etc/sentry-webhook/tls.key")
 	if err != nil {
-		slog.Error("kubernetes_config_failed", "component", "sentry-audit/main", "error", err)
+		slog.Error("webhook_keypair_unavailable", "error", err)
 		os.Exit(1)
 	}
-	client, err := kubernetes.NewForConfig(cfg)
-	if err != nil {
-		slog.Error("kubernetes_client_failed", "component", "sentry-audit/main", "error", err)
-		os.Exit(1)
-	}
-	slog.Info("dependency_ready", "component", "sentry-audit/main", "dependency", "kubernetes")
-
-	dnsNames := []string{
-		"sentry-audit",
-		"sentry-audit.wolfee-watcher",
-		"sentry-audit.wolfee-watcher.svc",
-		"sentry-audit.wolfee-watcher.svc.cluster.local",
-	}
-	cert, err := selfregister.LoadOrCreateCert(ctx, client, dnsNames)
-	if err != nil {
-		slog.Error("tls_cert_setup_failed", "component", "sentry-audit/main", "error", err)
-		os.Exit(1)
-	}
-	slog.Info("tls_certificate_ready", "component", "sentry-audit/main", "dns_names", dnsNames)
-
-	if err := selfregister.Register(ctx, client, cert.CAPem); err != nil {
-		slog.Error("webhook_register_failed", "component", "sentry-audit/main", "error", err)
-		os.Exit(1)
-	}
-	slog.Info("webhook_registered", "component", "sentry-audit/main")
+	webhookTLS := &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS12}
 
 	st := store.New()
 
-	al := alerter.New(ctx)
+	var alertTransport http.RoundTripper
+	if endpoint := os.Getenv("KVISIOR_URL"); endpoint != "" {
+		alertTransport, err = webhook.NewDeliveryTransport(endpoint, caFile)
+		if err != nil {
+			slog.Error("alert_delivery_tls_config", "error", err)
+			os.Exit(1)
+		}
+	}
+	al := alerter.New(ctx, alertTransport)
 
 	h := webhook.NewHandler(st, st)
 	h.SetEvaluator(al)
-	fwd := webhook.NewKvisiorForwarder(os.Getenv("KVISIOR_PUSH_URL"), os.Getenv("INTERNAL_PUSH_SECRET"), nil)
+	fwd := webhook.NewKvisiorForwarder(pushURL, os.Getenv("INTERNAL_PUSH_SECRET"), pushTransport)
 	if fwd != nil {
 		h.SetForwarder(fwd)
 		slog.Info("push_forwarder_enabled",
@@ -131,7 +124,7 @@ func main() {
 		"component", "sentry-audit/main",
 		"mode", "stateless",
 		"events_persisted_by", "kvisior")
-	if err := server.Run(ctx, cert.TLSConfig, webhookMux, apiMux); err != nil {
+	if err := server.Run(ctx, webhookTLS, webhookMux, apiMux); err != nil {
 		slog.Error("service_failed", "component", "sentry-audit/main", "error", err)
 		os.Exit(1)
 	}

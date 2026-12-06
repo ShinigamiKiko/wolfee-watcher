@@ -1,0 +1,75 @@
+{{- if .Values.sentryAudit.enabled }}
+{{- $ns := include "kvisior.namespace" . }}
+{{- $secret := lookup "v1" "Secret" $ns "sentry-audit-tls" }}
+{{- $data := dict }}
+{{- if $secret }}
+{{- range $key := list "ca.crt" "tls.crt" "tls.key" }}
+{{- $_ := set $data $key (required (printf "sentry-audit-tls is missing %s" $key) (index $secret.data $key)) }}
+{{- end }}
+{{- else }}
+{{- $ca := genCA "sentry-audit-ca" 3650 }}
+{{- $cert := genSignedCert "sentry-audit" nil (list "sentry-audit" (printf "sentry-audit.%s" $ns) (printf "sentry-audit.%s.svc" $ns) (printf "sentry-audit.%s.svc.cluster.local" $ns)) 3650 $ca }}
+{{- $data = dict "ca.crt" ($ca.Cert | b64enc) "tls.crt" ($cert.Cert | b64enc) "tls.key" ($cert.Key | b64enc) }}
+{{- end }}
+apiVersion: v1
+kind: Secret
+metadata:
+  name: sentry-audit-tls
+  namespace: {{ $ns }}
+type: kubernetes.io/tls
+data:
+  {{- toYaml $data | nindent 2 }}
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingWebhookConfiguration
+metadata:
+  name: {{ printf "%s-sentry-audit" $ns }}
+webhooks:
+  {{- range $hook := list (dict "name" "policyeval" "path" "/validate") (dict "name" "k8sevents" "path" "/events") }}
+  - name: {{ $hook.name }}.wolfee-watcher.io
+    admissionReviewVersions: ["v1"]
+    sideEffects: None
+    failurePolicy: Ignore
+    timeoutSeconds: 1
+    clientConfig:
+      caBundle: {{ index $data "ca.crt" | quote }}
+      service:
+        name: sentry-audit
+        namespace: {{ $ns }}
+        path: {{ $hook.path }}
+    {{- if eq $hook.name "policyeval" }}
+    namespaceSelector:
+      matchExpressions:
+        - key: kubernetes.io/metadata.name
+          operator: NotIn
+          values: [kube-system, kube-public, kube-node-lease]
+    rules:
+      - operations: ["*"]
+        apiGroups: [""]
+        apiVersions: ["v1"]
+        resources: [pods, secrets, configmaps, namespaces, nodes, serviceaccounts]
+      - operations: ["*"]
+        apiGroups: ["apps"]
+        apiVersions: ["v1"]
+        resources: [deployments, daemonsets, statefulsets]
+      - operations: ["*"]
+        apiGroups: ["batch"]
+        apiVersions: ["v1"]
+        resources: [jobs, cronjobs]
+      - operations: ["*"]
+        apiGroups: ["rbac.authorization.k8s.io"]
+        apiVersions: ["v1"]
+        resources: [roles, clusterroles, rolebindings, clusterrolebindings]
+      - operations: ["*"]
+        apiGroups: ["admissionregistration.k8s.io"]
+        apiVersions: ["v1"]
+        resources: [mutatingwebhookconfigurations, validatingwebhookconfigurations]
+    {{- else }}
+    rules:
+      - operations: ["CONNECT"]
+        apiGroups: [""]
+        apiVersions: ["v1"]
+        resources: ["pods/exec", "pods/attach", "pods/portforward", "pods/proxy"]
+    {{- end }}
+  {{- end }}
+{{- end }}

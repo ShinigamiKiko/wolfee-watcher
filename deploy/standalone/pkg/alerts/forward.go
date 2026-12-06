@@ -69,6 +69,10 @@ func (l *DeliveryLogger) LogErrOnce(format string, args ...interface{}) {
 }
 
 func NewForwarder() *Forwarder {
+	return NewForwarderWithTransport(nil)
+}
+
+func NewForwarderWithTransport(transport http.RoundTripper) *Forwarder {
 	base := strings.TrimRight(os.Getenv("KVISIOR_URL"), "/")
 	if base == "" {
 		return &Forwarder{}
@@ -82,7 +86,7 @@ func NewForwarder() *Forwarder {
 	f := &Forwarder{
 		url:     base + "/internal/alert-log",
 		secret:  os.Getenv("INTERNAL_PUSH_SECRET"),
-		hc:      &http.Client{Timeout: httpTimeout},
+		hc:      &http.Client{Transport: transport, Timeout: httpTimeout},
 		timeout: httpTimeout,
 	}
 	f.q = NewPushQueue("alert-fwd",

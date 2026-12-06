@@ -5,11 +5,13 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"syscall"
@@ -174,7 +176,11 @@ func (t *Tailer) measure() {
 	live, liveErr := os.Stat(t.path)
 	if liveErr != nil || inodeOf(live) != t.inode {
 		b.rotated = true
-		for _, f := range t.retained() {
+		files, err := t.retained()
+		if err != nil {
+			return
+		}
+		for _, f := range files {
 			if f.inode != t.inode && f.mtime.After(cur.ModTime()) {
 				b.bytes += f.size
 				b.files++
@@ -259,109 +265,167 @@ func (t *Tailer) saveCheckpoint(force bool) {
 	t.saved, t.written = time.Now(), cp
 }
 
-func (t *Tailer) retained() []logFile {
-	dir, base := filepath.Split(t.path)
+func (t *Tailer) retained() ([]logFile, error) {
+	dir, base := filepath.Dir(t.path), filepath.Base(t.path)
 	ext := filepath.Ext(base)
 	stem := strings.TrimSuffix(base, ext)
 	entries, err := os.ReadDir(dir)
 	if err != nil {
-		return nil
+		return nil, err
 	}
-	var out []logFile
+	var files []logFile
 	for _, entry := range entries {
 		name := entry.Name()
-		if name == base || strings.HasSuffix(name, ".gz") {
-			continue
-		}
-		timestamped := strings.HasPrefix(name, stem+"-") && filepath.Ext(name) == ext
-		numbered := strings.HasPrefix(name, base+".")
-		if !timestamped && !numbered {
+		raw := strings.TrimSuffix(name, ".gz")
+		if !(strings.HasPrefix(raw, stem+"-") && filepath.Ext(raw) == ext) && !strings.HasPrefix(raw, base+".") {
 			continue
 		}
 		info, err := entry.Info()
-		if err != nil || !info.Mode().IsRegular() {
-			continue
+		if err != nil {
+			return nil, err
 		}
-		out = append(out, logFile{path: filepath.Join(dir, name), inode: inodeOf(info), mtime: info.ModTime(), size: info.Size()})
+		if info.Mode().IsRegular() {
+			files = append(files, logFile{path: filepath.Join(dir, name), inode: inodeOf(info), mtime: info.ModTime(), size: info.Size()})
+		}
 	}
-	sort.Slice(out, func(i, j int) bool {
-		if !out[i].mtime.Equal(out[j].mtime) {
-			return out[i].mtime.Before(out[j].mtime)
-		}
-		return out[i].path < out[j].path
-	})
-	return out
+	return files, nil
 }
 
-func (t *Tailer) successor() string {
-	cur, err := t.file.Stat()
-	if err != nil {
-		return t.path
-	}
-	files := t.retained()
-	curPath := ""
-	for _, f := range files {
-		if f.inode == t.inode {
-			curPath = f.path
-		}
-	}
-	for _, f := range files {
-		if f.inode == t.inode {
-			continue
-		}
-		if f.mtime.After(cur.ModTime()) || (curPath != "" && f.mtime.Equal(cur.ModTime()) && f.path > curPath) {
-			return f.path
-		}
-	}
-	return t.path
+func backupNumber(base, path string) (int64, bool) {
+	name := strings.TrimSuffix(filepath.Base(path), ".gz")
+	suffix, ok := strings.CutPrefix(name, base+".")
+	n, err := strconv.ParseInt(suffix, 10, 64)
+	return n, ok && err == nil && n > 0
 }
 
-func (t *Tailer) start() (string, int64, error) {
-	info, err := os.Stat(t.path)
-	if err != nil {
-		return "", 0, err
+// Sort Kubernetes timestamped backups by rotation time. For numbered backups
+// both counting directions exist; require consistent evidence of their order.
+func orderBackups(files []logFile, base string) error {
+	if len(files) < 2 {
+		return nil
 	}
-	cp, ok := t.loadCheckpoint()
-	if !ok {
-		return t.path, info.Size(), nil
-	}
-	if cp.Inode == inodeOf(info) {
-		if cp.Offset <= info.Size() {
-			return t.path, cp.Offset, nil
-		}
-		return t.path, 0, nil
-	}
-	files := t.retained()
-	for _, f := range files {
-		if f.inode == cp.Inode && cp.Offset <= f.size {
-			return f.path, cp.Offset, nil
-		}
-	}
-	if cp.Mtime != 0 {
-		last := time.Unix(0, cp.Mtime)
+	if _, numbered := backupNumber(base, files[0].path); numbered {
+		numbers := make(map[string]int64, len(files))
 		for _, f := range files {
-			if !f.mtime.Before(last) {
-				slog.Warn("audit_log_checkpoint_file_gone",
-					"component", "sentry-audit/logtail",
-					"inode", cp.Inode, "resume_from", f.path)
-				return f.path, 0, nil
+			n, ok := backupNumber(base, f.path)
+			if !ok {
+				return errors.New("mixed audit backup naming schemes")
+			}
+			numbers[f.path] = n
+		}
+		sort.Slice(files, func(i, j int) bool { return numbers[files[i].path] < numbers[files[j].path] })
+		direction := 0
+		for i := 1; i < len(files); i++ {
+			if numbers[files[i].path] == numbers[files[i-1].path] {
+				return errors.New("duplicate numbered audit backup")
+			}
+			sign := files[i].mtime.Compare(files[i-1].mtime)
+			if sign != 0 {
+				if direction != 0 && direction != sign {
+					return errors.New("inconsistent numbered audit backup times")
+				}
+				direction = sign
 			}
 		}
+		if direction == 0 {
+			return errors.New("numbered audit backups have ambiguous rotation order")
+		}
+		if direction < 0 {
+			for i, j := 0, len(files)-1; i < j; i, j = i+1, j-1 {
+				files[i], files[j] = files[j], files[i]
+			}
+		}
+		return nil
 	}
-	return t.path, 0, nil
+	ext := filepath.Ext(base)
+	prefix := strings.TrimSuffix(base, ext) + "-"
+	for _, f := range files {
+		raw := strings.TrimSuffix(filepath.Base(f.path), ".gz")
+		stamp := strings.TrimSuffix(strings.TrimPrefix(raw, prefix), ext)
+		if _, err := time.Parse("2006-01-02T15-04-05.000", stamp); err != nil {
+			return fmt.Errorf("ambiguous audit backup name %q", raw)
+		}
+	}
+	sort.Slice(files, func(i, j int) bool { return files[i].path < files[j].path })
+	for i := 1; i < len(files); i++ {
+		if strings.TrimSuffix(files[i].path, ".gz") == strings.TrimSuffix(files[i-1].path, ".gz") {
+			return errors.New("duplicate timestamped audit backup")
+		}
+	}
+	return nil
+}
+
+func (t *Tailer) nextFile(first bool) (logFile, int64, error) {
+	info, err := os.Stat(t.path)
+	if err != nil {
+		return logFile{}, 0, err
+	}
+	live := logFile{path: t.path, inode: inodeOf(info), size: info.Size()}
+	cp := checkpoint{Inode: t.inode, Offset: t.committed}
+	if first {
+		var ok bool
+		if cp, ok = t.loadCheckpoint(); !ok {
+			return live, live.size, nil
+		}
+	}
+	if live.inode == cp.Inode {
+		if cp.Offset <= live.size {
+			return live, cp.Offset, nil
+		}
+		return live, 0, nil // copytruncate
+	}
+	files, err := t.retained()
+	if err != nil {
+		return logFile{}, 0, err
+	}
+	base := filepath.Base(t.path)
+	if err := orderBackups(files, base); err != nil {
+		return logFile{}, 0, err
+	}
+	for i, f := range files {
+		if f.inode != cp.Inode {
+			continue
+		}
+		if strings.HasSuffix(f.path, ".gz") || f.size < cp.Offset {
+			return logFile{}, 0, errors.New("checkpointed audit backup is compressed or truncated")
+		}
+		if first {
+			return f, cp.Offset, nil
+		}
+		if t.offset != f.size {
+			return logFile{}, 0, errors.New("rotated audit file still has unread or partial data")
+		}
+		n, numbered := backupNumber(base, f.path)
+		if i+1 < len(files) {
+			next := files[i+1]
+			if m, ok := backupNumber(base, next.path); numbered && ok && m != n+1 && m != n-1 {
+				return logFile{}, 0, errors.New("missing intermediate numbered audit backup")
+			}
+			if strings.HasSuffix(next.path, ".gz") {
+				return logFile{}, 0, fmt.Errorf("decompress next audit backup %s to resume", next.path)
+			}
+			return next, 0, nil
+		}
+		if numbered && n > 1 {
+			if i == 0 {
+				return logFile{}, 0, errors.New("missing adjacent numbered audit backup")
+			}
+			prev, _ := backupNumber(base, files[i-1].path)
+			if prev > n {
+				return logFile{}, 0, errors.New("missing newest numbered audit backup")
+			}
+		}
+		return live, 0, nil
+	}
+	return logFile{}, 0, errors.New("checkpointed audit file missing; restore the backup or reconcile the checkpoint")
 }
 
 func (t *Tailer) open(first bool) error {
-	path, offset := t.path, int64(0)
-	if first {
-		var err error
-		if path, offset, err = t.start(); err != nil {
-			return err
-		}
-	} else if t.file != nil {
-		path = t.successor()
+	next, offset, err := t.nextFile(first)
+	if err != nil {
+		return err
 	}
-	f, err := os.Open(path)
+	f, err := os.Open(next.path)
 	if err != nil {
 		return err
 	}
@@ -370,8 +434,9 @@ func (t *Tailer) open(first bool) error {
 		f.Close()
 		return err
 	}
-	if offset > info.Size() {
-		offset = 0
+	if inodeOf(info) != next.inode || offset > info.Size() {
+		f.Close()
+		return errors.New("audit file changed while opening; retrying")
 	}
 	if _, err := f.Seek(offset, io.SeekStart); err != nil {
 		f.Close()
@@ -380,12 +445,10 @@ func (t *Tailer) open(first bool) error {
 	if t.file != nil {
 		t.file.Close()
 	}
-	t.file, t.reader, t.inode, t.offset, t.committed = f, bufio.NewReaderSize(f, 256<<10), inodeOf(info), offset, offset
+	t.file, t.reader, t.inode, t.offset, t.committed = f, bufio.NewReaderSize(f, 256<<10), next.inode, offset, offset
 	t.pending, t.pendingEnd = nil, 0
 	t.saveCheckpoint(true)
-	slog.Info("audit_log_opened",
-		"component", "sentry-audit/logtail",
-		"path", path, "inode", t.inode, "offset", offset)
+	slog.Info("audit_log_opened", "component", "sentry-audit/logtail", "path", next.path, "inode", next.inode, "offset", offset)
 	return nil
 }
 
@@ -551,9 +614,7 @@ func (t *Tailer) Run(ctx context.Context) {
 				if err = t.drain(ctx); err != nil {
 					break
 				}
-				if openErr := t.open(false); openErr != nil {
-					t.file.Close()
-					t.file = nil
+				if err = t.open(false); err != nil {
 					break
 				}
 				err = t.drain(ctx)

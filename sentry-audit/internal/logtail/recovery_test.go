@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/wolfee-watcher/sentry-audit/internal/webhook"
 )
@@ -84,7 +85,13 @@ func TestEveryRotatedFileIsRecoveredAfterOutage(t *testing.T) {
 	appendLine(t, path, record("a1"))
 	_ = step(t, tail)
 	for i, name := range []string{"b1", "c1", "d1"} {
-		if err := os.Rename(path, fmt.Sprintf("%s.%d", path, i+1)); err != nil {
+		// Model a writer that increments its backup number after each rotation.
+		rotated := fmt.Sprintf("%s.%d", path, i+1)
+		stamp := time.Unix(1_700_000_000+int64(i), 0)
+		if err := os.Chtimes(path, stamp, stamp); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Rename(path, rotated); err != nil {
 			t.Fatal(err)
 		}
 		appendLine(t, path, record(name))
@@ -111,7 +118,13 @@ func TestEveryRotatedFileIsRecoveredAfterRestart(t *testing.T) {
 	old.file.Close()
 	appendLine(t, path, record("a-tail"))
 	for i, name := range []string{"b1", "c1"} {
-		if err := os.Rename(path, fmt.Sprintf("%s.%d", path, i+1)); err != nil {
+		// Model a writer that increments its backup number after each rotation.
+		rotated := fmt.Sprintf("%s.%d", path, i+1)
+		stamp := time.Unix(1_700_000_000+int64(i), 0)
+		if err := os.Chtimes(path, stamp, stamp); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Rename(path, rotated); err != nil {
 			t.Fatal(err)
 		}
 		appendLine(t, path, record(name))
@@ -153,15 +166,15 @@ func TestRecovery_CheckpointedFileGone(t *testing.T) {
 	}
 	c := &collector{}
 	restarted := New(path, dir, DefaultFilter(), c.sink)
-	if err := restarted.open(true); err != nil {
-		t.Fatal(err)
+	before, ok := restarted.loadCheckpoint()
+	if !ok {
+		t.Fatal("expected saved checkpoint")
 	}
-	defer func() { restarted.file.Close() }()
-	if err := step(t, restarted); err != nil {
-		t.Fatal(err)
+	if err := restarted.open(true); err == nil {
+		t.Fatal("silently skipped a missing checkpointed file")
 	}
-	if c.names() != "b1,c1" {
-		t.Fatalf("recovered %q when the checkpointed file was already removed", c.names())
+	if after, ok := restarted.loadCheckpoint(); !ok || after != before || c.names() != "" {
+		t.Fatal("checkpoint or receiver advanced across a rotation gap")
 	}
 }
 
@@ -237,5 +250,52 @@ func TestRecovery_FailedBatch(t *testing.T) {
 	}
 	if c.names() != "r0,r1,r2,r3,r4,later" {
 		t.Fatalf("delivered %q", c.names())
+	}
+}
+
+func TestRotationDoesNotCrossMissingNumberedBackup(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "audit.log")
+	appendLine(t, path, record("a"))
+	tail := New(path, dir, DefaultFilter(), (&collector{}).sink)
+	if err := tail.open(true); err != nil {
+		t.Fatal(err)
+	}
+	defer tail.file.Close()
+	if err := os.Rename(path, path+".2"); err != nil {
+		t.Fatal(err)
+	}
+	appendLine(t, path, record("c"))
+	before, _ := tail.loadCheckpoint()
+	if err := tail.open(false); err == nil {
+		t.Fatal("skipped missing audit.log.1")
+	}
+	if after, _ := tail.loadCheckpoint(); after != before {
+		t.Fatal("overwrote the recoverable checkpoint")
+	}
+}
+
+func TestOrderBackupsAcrossRotations(t *testing.T) {
+	older := time.Unix(1, 0)
+	newer := time.Unix(2, 0)
+	for _, tt := range []struct {
+		name  string
+		files []logFile
+		first string
+	}{
+		{"numbered", []logFile{{path: "audit.log.1", mtime: newer}, {path: "audit.log.2", mtime: older}}, "audit.log.2"},
+		{"timestamped", []logFile{{path: "audit-2026-12-01T11-00-00.000.log", mtime: older}, {path: "audit-2026-12-01T10-00-00.000.log", mtime: newer}}, "audit-2026-12-01T10-00-00.000.log"},
+		{"ambiguous", []logFile{{path: "audit.log.1", mtime: older}, {path: "audit.log.2", mtime: older}}, ""},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			err := orderBackups(tt.files, "audit.log")
+			if tt.first == "" {
+				if err == nil {
+					t.Fatal("accepted ambiguous numbered rotation")
+				}
+			} else if err != nil || tt.files[0].path != tt.first {
+				t.Fatalf("first = %s, error = %v", tt.files[0].path, err)
+			}
+		})
 	}
 }

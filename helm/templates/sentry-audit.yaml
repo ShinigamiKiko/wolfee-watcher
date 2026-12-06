@@ -1,4 +1,9 @@
 {{- if .Values.sentryAudit.enabled }}
+{{- $peers := .Values.networkPolicy.apiServerCIDRs }}
+{{- $auth := .Values.sentryAudit.webhookClientAuth }}
+{{- if and (not $auth) (not $peers) }}
+{{- $auth = dict "caSecret" "sentry-webhook-client-ca" "commonName" "kube-apiserver" }}
+{{- end }}
 apiVersion: apps/v1
 kind: {{ ternary "StatefulSet" "Deployment" .Values.sentryAudit.delivery.persistence.enabled }}
 metadata:
@@ -36,6 +41,14 @@ spec:
         fsGroup: 65534
         fsGroupChangePolicy: OnRootMismatch
       volumes:
+        - name: webhook-serving
+          secret: {secretName: sentry-audit-tls}
+        {{- with $auth }}
+        - name: webhook-client-ca
+          secret:
+            secretName: {{ required "sentryAudit.webhookClientAuth.caSecret required" .caSecret | quote }}
+            items: [{key: ca.crt, path: ca.crt}]
+        {{- end }}
         {{- if .Values.ui.enabled }}
         - name: audit-ui-trust
           configMap: {name: {{ .Release.Name }}-kvisior-ui-audit-tls-trust}
@@ -63,6 +76,10 @@ spec:
               name: api
               protocol: TCP
           volumeMounts:
+            - {name: webhook-serving, mountPath: /etc/sentry-webhook, readOnly: true}
+            {{- with $auth }}
+            - {name: webhook-client-ca, mountPath: /etc/sentry-webhook-client-ca, readOnly: true}
+            {{- end }}
             {{- if .Values.ui.enabled }}
             - {name: audit-ui-trust, mountPath: /etc/wolfee-watcher/audit-ui-trust, readOnly: true}
             {{- end }}
@@ -73,6 +90,14 @@ spec:
               mountPath: /etc/wolfee-watcher/ca-bundle
               readOnly: true
           env:
+            {{- with $auth }}
+            - {name: WEBHOOK_CLIENT_CA_FILE, value: /etc/sentry-webhook-client-ca/ca.crt}
+            - name: WEBHOOK_CLIENT_COMMON_NAME
+              value: {{ required "sentryAudit.webhookClientAuth.commonName required" .commonName | quote }}
+            {{- else }}
+            - name: WEBHOOK_CLIENT_CIDRS
+              value: {{ join "," $peers | quote }}
+            {{- end }}
             - name: AUDIT_SPOOL_DIR
               value: /var/lib/sentry-audit/delivery
             - name: AUDIT_SPOOL_MAX_BYTES
@@ -89,8 +114,6 @@ spec:
               value: {{ .Values.global.mtlsRequired | quote }}
             - name: SENTRY_ROLES
               value: "webhook"
-            - name: KVISIOR_URL
-              value: "http://kvisior-ui.{{ include "kvisior.namespace" . }}.svc.cluster.local:80"
             {{- if .Values.ui.enabled }}
             - {name: SSL_CERT_FILE, value: /etc/wolfee-watcher/audit-ui-trust/ca.crt}
             {{- else }}

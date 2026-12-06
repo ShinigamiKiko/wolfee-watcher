@@ -79,6 +79,10 @@ func (is *Issuer) Issue(svc mtls.ServiceType) (certPEM, keyPEM []byte, err error
 		},
 	}
 
+	if svc == mtls.Kvisior {
+		tmpl.DNSNames = append(tmpl.DNSNames, "kvisior-ui")
+	}
+
 	certDER, err := x509.CreateCertificate(rand.Reader, tmpl, is.caCert, &key.PublicKey, is.caKey)
 	if err != nil {
 		return nil, nil, fmt.Errorf("issuer: sign cert: %w", err)

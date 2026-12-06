@@ -1,7 +1,7 @@
 global:
   namespace: wolfee-watcher
 
-  certServerAddr: "http://cert-server.wolfee-watcher.svc.cluster.local:8090"
+  certServerAddr: "http://cert-server:8090"
 
   postgresDSN: ""
 
@@ -146,6 +146,11 @@ sentryAudit:
     stateDirectory: /var/lib/wolfee-watcher/sentry-audit-log
     nodeSelector:
       node-role.kubernetes.io/control-plane: ""
+  # Default: verify the API server client certificate against ca.crt in
+  # sentry-webhook-client-ca, with common name kube-apiserver.
+  webhookClientAuth: {}
+  # Alternative for API servers without a webhook client certificate. Use
+  # exclusive control-plane source addresses as observed by the receiving pod.
   webhookClientCIDRs: []
   image:
     repository: localhost/wolfee-watcher/sentry-audit
