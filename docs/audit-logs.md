@@ -293,7 +293,9 @@ Schema `0020-audit-rollup-marks`.
 
 Block Policy reads admission policy hits from the API-server audit file. Enable file auditing
 for the relevant resources at `Metadata` or higher and retain the `ResponseComplete` stage.
-On split installations the dedicated `block-policy-log` reader forwards matching records to the edge.
+The chart creates a dedicated audit-reader Secret. To supply an existing Secret, set `sentryAudit.auditLog.existingReaderSecret` to its name (key `token`). A log upload also requires a short-lived projected service account token for audience `wolfee-audit-reader`. The receiver verifies the token with Kubernetes TokenReview and checks the reader namespace, service account and cluster identity. For a separately deployed receiver configure `AUDIT_READER_SECRET`, `AUDIT_READER_CLUSTER_ID`, `POD_NAMESPACE` and an `AUDIT_READER_KUBECONFIG` with TokenReview access to the reader's cluster. Roll out the new reader and receiver together; the tailer retains its offset until delivery succeeds.
+
+For split installations build the `block-policy-log` image with `deploy/build-images.sh block-policy-log`. Set `sentryAudit.auditLog.splitReader.enabled`, its HTTPS `edgeURL` and `existingSecret` for the target edge. The dedicated reader uses its own checkpoint directory. Its CA bundle must trust the edge. For UI alert toggles, list exact managed policy names in `ui.blockPolicyAlertNames` and apply the Helm release. Initial alert choices are part of policy creation.
 Set its `NODE_NAME` from the Downward API field `spec.nodeName` so health reports identify the control-plane node.
 The Block Policy page checks reader health per cluster and shows a dismissible warning if the file or
 reader is unavailable. Quiet periods without policy hits do not trigger this warning.

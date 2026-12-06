@@ -1,9 +1,9 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { Icon } from '../../components/Icon';
 import { DataWindow } from '../../components/DataWindow';
 import { CisPackage } from './CisPackage';
 import { DeletePolicyAction } from './DeletePolicyAction';
-import { rules, download, yaml } from './model';
+import { rules, download, yaml, root, request } from './model';
 export function Badge({ mode }) {
   return (
     <span className={'bp-badge ' + (mode === 'Deny' ? 'bp-deny' : ['Warn', 'Audit'].includes(mode) ? 'bp-warn' : '')}>
@@ -47,7 +47,7 @@ function patternPairs(v, path = '') {
     );
   return [[path || 'pattern', typeof v === 'string' ? v : JSON.stringify(v)]];
 }
-function KyRules({ doc }) {
+function KyRules({ doc, summaryOnly }) {
   return doc.spec.rules.map(r => {
     const v = r.validate;
     const conditions = v?.deny?.conditions;
@@ -90,16 +90,35 @@ function KyRules({ doc }) {
                   : 'Kyverno rule'}
           </p>
         )}
-        <details>
-          <summary>Original rule and scope</summary>
-          <pre>{yaml([r])}</pre>
-        </details>
+        {!summaryOnly && (
+          <details>
+            <summary>Original rule and scope</summary>
+            <pre>{yaml([r])}</pre>
+          </details>
+        )}
       </section>
     );
   });
 }
 export function PolicyDetails({ row, isAdmin, onToggle, onActivity, busy, cluster, onChange, onNotice }) {
   const [tab, setTab] = useState('overview');
+  const [access, setAccess] = useState(null);
+  const policy = row?.selection && row.docs[0].metadata;
+  const { name, uid, resourceVersion } = policy || {};
+  useEffect(() => {
+    if (!isAdmin || !name) return;
+    const abort = new AbortController();
+    request(root + '/managed/' + encodeURIComponent(name), { signal: abort.signal })
+      .then(result => {
+        if (!abort.signal.aborted) setAccess({ ...result, uid, version: resourceVersion });
+      })
+      .catch(() => {
+        if (!abort.signal.aborted) setAccess(null);
+      });
+    return () => abort.abort();
+  }, [isAdmin, name, uid, resourceVersion]);
+  const permitted =
+    isAdmin && policy && access?.uid === policy.uid && access?.version === policy.resourceVersion ? access : null;
   if (!row) return <aside className="bp-panel bp-empty">Select a policy to view its details.</aside>;
   const { selection: s, docs, source, mode } = row;
   const chosen = (s?.rules || []).filter(k => rules[k] && k !== 'onlyimage' && !(s.cis && rules[k].cis));
@@ -122,10 +141,7 @@ export function PolicyDetails({ row, isAdmin, onToggle, onActivity, busy, cluste
         </p>
       </div>
       <div className="bp-tabs">
-        {[
-          ['overview', 'Overview'],
-          ['yaml', 'Manifest'],
-        ].map(([id, label]) => (
+        {[['overview', 'Overview'], ...(row.summaryOnly ? [] : [['yaml', 'Manifest']])].map(([id, label]) => (
           <button key={id} aria-pressed={tab === id} onClick={() => setTab(id)}>
             {label}
           </button>
@@ -139,7 +155,7 @@ export function PolicyDetails({ row, isAdmin, onToggle, onActivity, busy, cluste
           !row.imported &&
           source === 'vap' && (
             <footer>
-              {s && isAdmin && (
+              {s && permitted?.canDelete && (
                 <DeletePolicyAction
                   policy={docs[0]}
                   cluster={cluster}
@@ -153,7 +169,7 @@ export function PolicyDetails({ row, isAdmin, onToggle, onActivity, busy, cluste
           )
         }
       >
-        {tab === 'yaml' ? (
+        {tab === 'yaml' && !row.summaryOnly ? (
           <>
             <button onClick={() => download(row.name, yaml(docs))}>Download YAML</button>
             <pre>{yaml(docs)}</pre>
@@ -182,7 +198,7 @@ export function PolicyDetails({ row, isAdmin, onToggle, onActivity, busy, cluste
               </p>
             ))}
             {source === 'ky' ? (
-              <KyRules doc={docs[0]} />
+              <KyRules doc={docs[0]} summaryOnly={row.summaryOnly} />
             ) : s ? (
               <>
                 {s.images && (
@@ -211,7 +227,10 @@ export function PolicyDetails({ row, isAdmin, onToggle, onActivity, busy, cluste
                     type="checkbox"
                     className="bp-switch"
                     role="switch"
-                    disabled={!isAdmin || busy}
+                    disabled={!permitted?.canPatch || busy}
+                    title={
+                      permitted?.canPatch ? undefined : 'Changing alerts requires permission for this policy name.'
+                    }
                     checked={s.alerts}
                     onChange={() => onToggle(!s.alerts)}
                   />

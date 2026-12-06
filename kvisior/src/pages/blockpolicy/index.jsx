@@ -11,27 +11,20 @@ import { Activity } from './Activity';
 import { Metrics } from './Metrics';
 import { AuditNotice } from './AuditNotice';
 import { AdmissionWebhooks } from './AdmissionWebhooks';
-import { root, registry, request, send, rules, kyRow } from './model';
+import { root, registry, request, send, rules } from './model';
 import './blockpolicy.scss';
-function loadImports(key) {
-  try {
-    return JSON.parse(localStorage.getItem(key) || '[]').map(d => kyRow(d, true));
-  } catch {
-    return [];
-  }
-}
 export function BlockPolicy() {
   const { current } = useClusters();
+  const { me } = usePerms();
   return (
     <div className="page active bp-page">
-      <Workspace key={current} cluster={current} />
+      <Workspace key={JSON.stringify([current, me?.username, me?.effective_role])} cluster={current} />
     </div>
   );
 }
 function Workspace({ cluster }) {
   const { isAdmin } = usePerms();
-  const key = 'wolfee.blockpolicy.imports.' + cluster;
-  const [imports, setImports] = useState(() => loadImports(key)),
+  const [imports, setImports] = useState([]),
     [rows, setRows] = useState(null),
     [warnings, setWarnings] = useState([]),
     [error, setError] = useState(''),
@@ -117,11 +110,6 @@ function Workspace({ cluster }) {
   function imported(items) {
     const merged = [...items, ...imports.filter(i => !items.some(n => n.id === i.id))];
     setImports(merged);
-    try {
-      localStorage.setItem(key, JSON.stringify(merged.map(p => p.docs[0])));
-    } catch {
-      setNotice('Imported files are available until you close this page.');
-    }
     setForm('');
     pick(items[0].id);
   }

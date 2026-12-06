@@ -48,7 +48,8 @@ export function PolicyForm({ kind, onClose, onCreated, onImport }) {
       if (only && !compiled) throw Error(imageError);
       const result = await send(root, 'POST', {
         name: name.trim(),
-        namespace: scope === 'All' ? '*' : ns.trim(),
+        scope: scope === 'All' ? 'cluster' : 'namespace',
+        namespace: scope === 'All' ? '' : ns.trim(),
         mode,
         rules: selected,
         cis,
@@ -144,6 +145,7 @@ export function PolicyForm({ kind, onClose, onCreated, onImport }) {
                   <input
                     required
                     maxLength={63}
+                    pattern="[a-z0-9]([a-z0-9\-]*[a-z0-9])?"
                     value={ns}
                     onChange={e => setNs(e.target.value)}
                     placeholder="payments"

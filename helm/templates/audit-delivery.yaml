@@ -18,6 +18,9 @@ spec:
       labels:
         app.kubernetes.io/name: kvisior-audit-{{ .name }}
     spec:
+      {{- if eq .name "ingest" }}
+      serviceAccountName: kvisior-audit-ingest
+      {{- end }}
       topologySpreadConstraints:
         - maxSkew: 1
           topologyKey: kubernetes.io/hostname
@@ -68,6 +71,13 @@ spec:
               value: {{ .mode | quote }}
             - name: KVISIOR_TRUST_CLUSTER_HEADER
               value: "true"
+            - name: AUDIT_READER_CLUSTER_ID
+              value: {{ $.Values.global.clusterId | quote }}
+            - name: AUDIT_READER_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "kvisior.auditReaderSecret" $ }}
+                  key: token
             - name: INTERNAL_PUSH_SECRET
               value: {{ $.Values.global.internalPushSecret | quote }}
             - name: POSTGRES_DSN

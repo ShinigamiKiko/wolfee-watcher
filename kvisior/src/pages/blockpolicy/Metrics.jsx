@@ -3,7 +3,7 @@ import { Icon } from '../../components/Icon';
 export function Metrics({ list, summary }) {
   const values = [
     ['configmgmt', 'Total policies', list?.length, 'in registry'],
-    ['vulnmgmt', 'Blocking', list?.filter(p => p.mode === 'Deny').length, 'Deny'],
+    ['vulnmgmt', 'Blocking', list?.filter(p => !p.imported && p.mode === 'Deny').length, 'Deny'],
     ['alertlog', 'Alerts enabled', list?.filter(p => p.selection?.alerts).length, ''],
     ['syshealth', 'Policy hits', summary?.total, 'in the last 24 hours'],
   ];

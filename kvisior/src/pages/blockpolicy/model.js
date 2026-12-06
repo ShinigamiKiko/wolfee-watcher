@@ -88,6 +88,27 @@ export function kyRow(doc, imported = false) {
     doc.spec.rules.some(r => !r || typeof r.name !== 'string')
   )
     throw Error('Provide a kyverno.io/v1 Policy or ClusterPolicy with named rules.');
+  for (const rule of doc.spec.rules) {
+    const v = rule.validate;
+    if (v == null) continue;
+    const conditions = v.deny?.conditions;
+    const groups = Array.isArray(conditions) ? [conditions] : Object.values(conditions || {});
+    if (
+      typeof v !== 'object' ||
+      Array.isArray(v) ||
+      (v.message != null && typeof v.message !== 'string') ||
+      (v.anyPattern != null && !Array.isArray(v.anyPattern)) ||
+      groups.some(
+        group =>
+          !Array.isArray(group) ||
+          group.some(c => !c || typeof c !== 'object' || (c.operator != null && typeof c.operator !== 'string')),
+      )
+    ) {
+      throw Error('Invalid Kyverno validation in rule ' + rule.name + '.');
+    }
+  }
+  if (doc.metadata.namespace != null && typeof doc.metadata.namespace !== 'string')
+    throw Error('Invalid namespace name.');
   const ns = doc.kind === 'Policy' ? doc.metadata.namespace || 'default' : '*';
   const modes = new Set(
     doc.spec.rules.map(r =>
@@ -153,13 +174,7 @@ export function registry(raw) {
           return [policyScope, scope].join(' ∩ ');
         }),
       );
-      let selection = null;
-      try {
-        if (doc.metadata.labels?.['app.kubernetes.io/managed-by'] === 'wolfee-block-policy')
-          selection = JSON.parse(doc.metadata.annotations['wolfee-watcher.io/block-policy']);
-      } catch {
-        /* External policy metadata may be incomplete. */
-      }
+      const selection = Object.hasOwn(raw.managed || {}, name) ? raw.managed[name] : null;
       return {
         id: 'vap:' + name,
         name,
@@ -177,6 +192,6 @@ export function registry(raw) {
         ],
       };
     }),
-    ...(raw.kyverno || []).map(d => kyRow(d)),
+    ...(raw.kyverno || []).map(d => ({ ...kyRow(d), summaryOnly: raw.kyvernoSummary === true })),
   ];
 }

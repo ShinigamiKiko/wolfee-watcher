@@ -1,0 +1,73 @@
+{{- $reader := .Values.sentryAudit.auditLog.splitReader }}
+{{- if $reader.enabled }}
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: block-policy-log
+  namespace: {{ include "kvisior.namespace" . }}
+---
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: block-policy-log
+  namespace: {{ include "kvisior.namespace" . }}
+spec:
+  selector:
+    matchLabels: {app.kubernetes.io/name: block-policy-log}
+  template:
+    metadata:
+      labels: {app.kubernetes.io/name: block-policy-log}
+    spec:
+      serviceAccountName: block-policy-log
+      automountServiceAccountToken: false
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              {{- range .Values.sentryAudit.auditLog.nodeLabels }}
+              - matchExpressions: [{key: {{ . | quote }}, operator: Exists}]
+              {{- end }}
+      tolerations:
+        {{- toYaml .Values.sentryAudit.auditLog.tolerations | nindent 8 }}
+      volumes:
+        - name: reader-identity
+          projected:
+            sources:
+              - serviceAccountToken: {path: token, audience: wolfee-audit-reader, expirationSeconds: 600}
+        - name: audit
+          hostPath: {path: {{ dir .Values.sentryAudit.auditLog.path | quote }}, type: Directory}
+        - name: state
+          hostPath: {path: {{ $reader.stateDir | quote }}, type: DirectoryOrCreate}
+        - name: ca
+          configMap: {name: {{ include "kvisior.caBundleName" . }}}
+      containers:
+        - name: reader
+          image: {{ include "kvisior.image" $reader.image | quote }}
+          imagePullPolicy: {{ $reader.image.pullPolicy }}
+          env:
+            - name: KVISIOR_PUSH_URL
+              value: {{ required "splitReader.edgeURL must be the HTTPS edge origin" $reader.edgeURL | quote }}
+            - name: AUDIT_READER_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ required "splitReader.existingSecret must match the remote edge reader credential" $reader.existingSecret | quote }}
+                  key: token
+            - name: NODE_NAME
+              valueFrom: {fieldRef: {fieldPath: spec.nodeName}}
+            - {name: CLUSTER_ID, value: {{ .Values.global.clusterId | quote }}}
+            - {name: AUDIT_LOG_PATH, value: {{ .Values.sentryAudit.auditLog.path | quote }}}
+            - {name: AUDIT_LOG_STATE_DIR, value: /state}
+            - {name: SSL_CERT_FILE, value: /ca/ca.crt}
+          volumeMounts:
+            - {name: reader-identity, mountPath: /var/run/wolfee-audit, readOnly: true}
+            - {name: audit, mountPath: {{ dir .Values.sentryAudit.auditLog.path | quote }}, readOnly: true}
+            - {name: state, mountPath: /state}
+            - {name: ca, mountPath: /ca, readOnly: true}
+          securityContext:
+            runAsUser: 0
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities: {drop: ["ALL"]}
+          resources:
+            {{- toYaml .Values.sentryAudit.auditLog.resources | nindent 12 }}
+{{- end }}

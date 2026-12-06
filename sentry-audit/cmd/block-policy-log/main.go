@@ -19,10 +19,10 @@ import (
 )
 
 func run(ctx context.Context) error {
-	endpoint, secret := os.Getenv("KVISIOR_PUSH_URL"), os.Getenv("INTERNAL_PUSH_SECRET")
+	endpoint, secret := os.Getenv("KVISIOR_PUSH_URL"), os.Getenv("AUDIT_READER_SECRET")
 	dest, err := url.Parse(endpoint)
-	if err != nil || dest.Scheme != "https" || dest.Host == "" || dest.User != nil || secret == "" {
-		return errors.New("an HTTPS KVISIOR_PUSH_URL and INTERNAL_PUSH_SECRET are required")
+	if err != nil || dest.Scheme != "https" || dest.Host == "" || dest.User != nil || secret == "" || secret == os.Getenv("INTERNAL_PUSH_SECRET") {
+		return errors.New("an HTTPS KVISIOR_PUSH_URL and a dedicated AUDIT_READER_SECRET are required")
 	}
 	path, state := os.Getenv("AUDIT_LOG_PATH"), os.Getenv("AUDIT_LOG_STATE_DIR")
 	if path == "" || state == "" {
@@ -31,7 +31,7 @@ func run(ctx context.Context) error {
 	if err := os.MkdirAll(state, 0700); err != nil {
 		return err
 	}
-	forwarder := webhook.NewLogForwarder(endpoint, secret, nil)
+	forwarder := webhook.NewLogForwarder(endpoint, secret, webhook.ReaderTransport{})
 	defer forwarder.Close()
 	tailer := logtail.New(path, state, logtail.DefaultFilter(), policySink(forwarder.Send))
 	tailer.Probe = forwarder.Reachable

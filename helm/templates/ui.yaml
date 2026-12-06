@@ -108,6 +108,15 @@ spec:
               value: /etc/wolfee-watcher/ca-bundle/ca.crt
             - name: MTLS_REQUIRED
               value: {{ .Values.global.mtlsRequired | quote }}
+            - name: BLOCK_POLICY_ALERT_NAMES
+              value: {{ .Values.ui.blockPolicyAlertNames | toJson | quote }}
+            - name: AUDIT_READER_CLUSTER_ID
+              value: {{ .Values.global.clusterId | quote }}
+            - name: AUDIT_READER_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "kvisior.auditReaderSecret" . }}
+                  key: token
             - name: INTERNAL_PUSH_SECRET
               value: {{ .Values.global.internalPushSecret | quote }}
             - name: HONEYPOT_EVENT_RETENTION_DAYS

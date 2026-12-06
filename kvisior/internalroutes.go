@@ -13,6 +13,8 @@ import (
 func registerInternalRoutes(mux *http.ServeMux, pushH *push.Handler, st *store.Store, transport http.RoundTripper) error {
 	secret := os.Getenv("INTERNAL_PUSH_SECRET")
 	wrap := pushSecretMiddleware(secret)
+	reader := auditReaderSecret()
+	identity := newReaderVerifier()
 
 	auditReceiver := newAuditReceiver(st)
 	auditEvents, auditLog := auditReceiver.Events, auditReceiver.Log
@@ -21,17 +23,17 @@ func registerInternalRoutes(mux *http.ServeMux, pushH *push.Handler, st *store.S
 		if err != nil {
 			return fmt.Errorf("audit relay: %w", err)
 		}
-		auditEvents, auditLog = relay, relay
+		auditEvents = relay
+		auditLog, err = auditRelay(target, reader, transport)
+		if err != nil {
+			return fmt.Errorf("audit log relay: %w", err)
+		}
 	}
 
 	routes := map[string]http.HandlerFunc{
 		"/internal/push/events":             pushH.HandleEvents,
 		"/internal/push/audit":              auditEvents,
-		"/internal/push/audit-log":          auditLog,
-		"/internal/pull/audit-delivery":     auditReceiver.Status,
-		"/internal/pull/audit-log-config":   auditLogConfigPull(st),
 		"/internal/push/audit-log-nodes":    auditLogNodesPush(st),
-		"/internal/push/audit-log-status":   auditLogStatusPush(st),
 		"/internal/push/audit-spool-status": auditSpoolStatusPush(st),
 		"/internal/push/sensor":             pushH.HandleSensorSnapshot,
 		"/internal/push/anomaly":            pushH.HandleAnomalyEvents,
@@ -55,6 +57,10 @@ func registerInternalRoutes(mux *http.ServeMux, pushH *push.Handler, st *store.S
 		"/internal/pull/snapshot-cache":     pushH.HandleSnapshotCachePull,
 		"/internal/pull/integration":        pushH.HandleIntegrationPull,
 	}
+	mux.HandleFunc("/internal/push/audit-log", identity.protect(reader, auditLog))
+	mux.HandleFunc("/internal/push/audit-log-status", identity.protect(reader, auditLogStatusPush(st)))
+	mux.HandleFunc("/internal/pull/audit-delivery", readerOrPush(secret, reader, auditReceiver.Status))
+	mux.HandleFunc("/internal/pull/audit-log-config", readerOrPush(secret, reader, auditLogConfigPull(st)))
 	for path, h := range routes {
 		mux.HandleFunc(path, wrap(h))
 	}

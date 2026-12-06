@@ -16,9 +16,16 @@ type deletion struct {
 
 // RBAC grants delete by exact resource name. Kubernetes independently enforces it on Delete.
 func (c *Client) canDelete(ctx context.Context, name string) (bool, error) {
+	return c.canChange(ctx, name, "delete")
+}
+
+func (c *Client) canChange(ctx context.Context, name, verb string) (bool, error) {
+	if verb == "patch" && !c.alertNames[name] {
+		return false, nil
+	}
 	review, err := c.authorization.SelfSubjectAccessReviews().Create(ctx, &authz.SelfSubjectAccessReview{
 		Spec: authz.SelfSubjectAccessReviewSpec{ResourceAttributes: &authz.ResourceAttributes{
-			Group: "admissionregistration.k8s.io", Resource: "validatingadmissionpolicies", Verb: "delete", Name: name,
+			Group: "admissionregistration.k8s.io", Resource: "validatingadmissionpolicies", Verb: verb, Name: name,
 		}},
 	}, meta.CreateOptions{})
 	if err != nil {

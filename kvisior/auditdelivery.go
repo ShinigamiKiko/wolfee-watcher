@@ -145,9 +145,9 @@ func runAuditDelivery(ctx context.Context, mode string) error {
 	wrap := pushSecretMiddleware(os.Getenv("INTERNAL_PUSH_SECRET"))
 	if mode == "ingest" {
 		mux.HandleFunc("/internal/push/audit", wrap(receiver.Events))
-		mux.HandleFunc("/internal/push/audit-log", wrap(receiver.Log))
+		mux.HandleFunc("/internal/push/audit-log", newReaderVerifier().protect(auditReaderSecret(), receiver.Log))
 	}
-	mux.HandleFunc("/internal/pull/audit-delivery", wrap(receiver.Status))
+	mux.HandleFunc("/internal/pull/audit-delivery", readerOrPush(os.Getenv("INTERNAL_PUSH_SECRET"), auditReaderSecret(), receiver.Status))
 	mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
 		json.NewEncoder(w).Encode(map[string]string{"status": "ok", "service": "kvisior-audit-" + mode})
 	})

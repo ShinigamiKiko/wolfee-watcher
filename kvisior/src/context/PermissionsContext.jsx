@@ -1,3 +1,4 @@
+import { clearLegacyImports } from '../pages/blockpolicy/legacyImports';
 import { apiFetch } from '../data/cluster';
 import { createContext, useContext, useEffect, useMemo, useState, useCallback } from 'react';
 
@@ -19,6 +20,7 @@ async function jsonOrThrow(res) {
 }
 
 export function PermissionsProvider({ children }) {
+  useEffect(clearLegacyImports, []);
   const [me, setMe] = useState(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);

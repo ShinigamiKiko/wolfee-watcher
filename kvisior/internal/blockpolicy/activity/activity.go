@@ -16,7 +16,9 @@ type Entry struct {
 	At        time.Time `json:"at"`
 	AuditID   string    `json:"auditID"`
 	Namespace string    `json:"namespace"`
-	Pod       string    `json:"pod"`
+	Pod       string    `json:"pod,omitempty"`
+	Resource  string    `json:"resource,omitempty"`
+	Name      string    `json:"name,omitempty"`
 	User      string    `json:"user"`
 }
 type Page struct {

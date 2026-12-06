@@ -199,6 +199,10 @@ spec:
         - name: wolfee-ca-bundle
           configMap:
             name: {{ include "kvisior.caBundleName" . }}
+        - name: reader-identity
+          projected:
+            sources:
+              - serviceAccountToken: {path: token, audience: wolfee-audit-reader, expirationSeconds: 600}
         - name: audit-log
           hostPath:
             path: {{ dir .Values.sentryAudit.auditLog.path | quote }}
@@ -219,12 +223,18 @@ spec:
             - name: wolfee-ca-bundle
               mountPath: /etc/wolfee-watcher/ca-bundle
               readOnly: true
+            - {name: reader-identity, mountPath: /var/run/wolfee-audit, readOnly: true}
             - name: audit-log
               mountPath: {{ dir .Values.sentryAudit.auditLog.path | quote }}
               readOnly: true
             - name: tail-state
               mountPath: /var/lib/sentry-audit
           env:
+            - name: AUDIT_READER_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "kvisior.auditReaderSecret" . }}
+                  key: token
             - name: SENTRY_ROLES
               value: "logtail"
             - name: AUDIT_LOG_PATH

@@ -200,6 +200,17 @@ sentryAudit:
     enabled: true
   auditLog:
     enabled: false
+    # Optional pre-provisioned Secret with key token shared only by the reader and its receiver.
+    existingReaderSecret: ""
+    splitReader:
+      enabled: false
+      edgeURL: ""
+      existingSecret: ""
+      stateDir: /var/lib/wolfee-watcher/block-policy-tail
+      image:
+        repository: localhost/wolfee-watcher/block-policy-log
+        tag: latest
+        pullPolicy: Never
     path: /var/log/kubernetes/audit/audit.log
     stateDir: /var/lib/wolfee-watcher/audit-tail
     pollInterval: 5s
@@ -308,6 +319,8 @@ auditRunner:
 ui:
   # Exact names of Wolfee-managed admission policies administrators may delete in the UI.
   blockPolicyDeleteNames: []
+  # Exact VAP names whose alert setting a UI administrator may change after creation.
+  blockPolicyAlertNames: []
   federation:
     nodePort: 0
     tlsSecret: kvisior-federation-tls

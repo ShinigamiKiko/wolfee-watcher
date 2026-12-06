@@ -105,7 +105,7 @@ export function Activity({ policies, filter, setFilter, onSelect }) {
           <table>
             <thead className="dw-sticky">
               <tr>
-                {['Time', 'Policy / rule', 'Pod / namespace', 'Decision', 'Alert'].map(s => (
+                {['Time', 'Policy / rule', 'Resource / namespace', 'Decision', 'Alert'].map(s => (
                   <th key={s}>{s}</th>
                 ))}
               </tr>
@@ -123,7 +123,7 @@ export function Activity({ policies, filter, setFilter, onSelect }) {
                     <small>{hitMessage(e.message)}</small>
                   </td>
                   <td>
-                    {e.pod || '—'}
+                    {[e.resource, e.name || e.pod].filter(Boolean).join('/') || '—'}
                     <small>{e.namespace}</small>
                   </td>
                   <td>

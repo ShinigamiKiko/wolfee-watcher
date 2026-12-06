@@ -233,7 +233,12 @@ func main() {
 	}
 
 	if roles[roleLogTail] {
-		fwd := webhook.NewLogForwarder(pushURL, secret, nil)
+		reader := os.Getenv("AUDIT_READER_SECRET")
+		if reader == "" || reader == secret {
+			slog.Error("dedicated_audit_reader_secret_required")
+			os.Exit(1)
+		}
+		fwd := webhook.NewLogForwarder(pushURL, reader, webhook.ReaderTransport{})
 		if fwd == nil {
 			slog.Error("logtail_needs_kvisior", "component", "sentry-audit/main",
 				"reason", "KVISIOR_PUSH_URL unset or invalid")

@@ -81,3 +81,7 @@ postgres://{{ .creds.user }}:{{ .creds.password }}@{{ include "kvisior.pgAppHost
 {{- if .Values.postgres.enabled }}{{ $c = append $c "postgres|PostgreSQL|statefulset|postgres" }}{{ end }}
 {{- join "," $c -}}
 {{- end }}
+
+{{- define "kvisior.auditReaderSecret" -}}
+{{- default (printf "%s-audit-reader" .Release.Name) .Values.sentryAudit.auditLog.existingReaderSecret -}}
+{{- end -}}
