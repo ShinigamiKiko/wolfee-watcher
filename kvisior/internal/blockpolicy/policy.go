@@ -121,7 +121,7 @@ func build(s Selection, previousMessages map[string]string) (Pair, error) {
 		chosen[k] = true
 	}
 	if (s.Images != nil) != chosen["onlyimage"] {
-		return Pair{}, fmt.Errorf("Only image requires an image allowlist")
+		return Pair{}, fmt.Errorf("select the Only image rule and its image allowlist together")
 	}
 	var validations []admission.Validation
 	var cis []string

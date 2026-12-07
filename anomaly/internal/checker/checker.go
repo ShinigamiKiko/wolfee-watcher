@@ -96,7 +96,9 @@ func (c *Checker) Check(ctx context.Context, srcNS string, podLabels map[string]
 	isolated := false
 	var lookupErr error
 	for _, p := range policies {
-		if !slices.Contains(p.Spec.PolicyTypes, networkingv1.PolicyTypeEgress) && !(len(p.Spec.PolicyTypes) == 0 && len(p.Spec.Egress) > 0) {
+		explicitEgress := slices.Contains(p.Spec.PolicyTypes, networkingv1.PolicyTypeEgress)
+		defaultEgress := len(p.Spec.PolicyTypes) == 0 && len(p.Spec.Egress) > 0
+		if !explicitEgress && !defaultEgress {
 			continue
 		}
 		sel, err := metav1.LabelSelectorAsSelector(&p.Spec.PodSelector)

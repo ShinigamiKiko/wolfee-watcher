@@ -194,7 +194,7 @@ func TestProbeResultRetriedAfter503(t *testing.T) {
 			if err := os.Remove(path); err != nil {
 				t.Error(err)
 			}
-			http.Error(w, "temporarily unavailable", 503)
+			http.Error(w, "temporarily unavailable", http.StatusServiceUnavailable)
 			return
 		}
 		if body.ProbeDetail != detail {

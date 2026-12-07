@@ -115,7 +115,7 @@ func (v *auditReaderVerifier) verify(ctx context.Context, token string) (bool, e
 func (v *auditReaderVerifier) protect(secret string, next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if r.TLS == nil || !internalAuthOK(secret, r) || v.cluster == "" || clusterctx.ForPush(r) != v.cluster {
-			http.Error(w, "forbidden", 403)
+			http.Error(w, "forbidden", http.StatusForbidden)
 			return
 		}
 		header := "X-Audit-Reader-Token"
@@ -124,11 +124,11 @@ func (v *auditReaderVerifier) protect(secret string, next http.HandlerFunc) http
 		}
 		ok, err := v.verify(r.Context(), r.Header.Get(header))
 		if err != nil {
-			http.Error(w, "reader identity unavailable", 503)
+			http.Error(w, "reader identity unavailable", http.StatusServiceUnavailable)
 			return
 		}
 		if !ok {
-			http.Error(w, "forbidden", 403)
+			http.Error(w, "forbidden", http.StatusForbidden)
 			return
 		}
 		next(w, r)

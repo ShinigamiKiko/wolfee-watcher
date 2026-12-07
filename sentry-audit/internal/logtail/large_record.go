@@ -130,7 +130,8 @@ func (p *auditProjection) skipString() error {
 				if err != nil {
 					return err
 				}
-				if !(h >= '0' && h <= '9' || h >= 'a' && h <= 'f' || h >= 'A' && h <= 'F') {
+				isHex := h >= '0' && h <= '9' || h >= 'a' && h <= 'f' || h >= 'A' && h <= 'F'
+				if !isHex {
 					return errors.New("invalid JSON unicode escape")
 				}
 			}

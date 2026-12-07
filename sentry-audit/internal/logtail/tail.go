@@ -308,7 +308,8 @@ func (t *Tailer) retained(knownInode uint64) ([]logFile, error) {
 		_, stampErr := time.Parse("2006-01-02T15-04-05.000", stamp)
 		recognized := numbered || hasPrefix && hasExt && stampErr == nil
 		// A previously opened log can have a custom rotation name. Its inode is proof of identity.
-		if !recognized && !(knownInode != 0 && hasPrefix && hasExt) {
+		mayMatchInode := knownInode != 0 && hasPrefix && hasExt
+		if !recognized && !mayMatchInode {
 			continue
 		}
 		info, err := entry.Info()

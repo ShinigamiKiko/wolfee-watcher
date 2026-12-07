@@ -16,7 +16,7 @@ func TestRestoreRetriesUnavailableCentral(t *testing.T) {
 	var calls atomic.Int32
 	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if calls.Add(1) == 1 {
-			http.Error(w, "temporarily unavailable", 503)
+			http.Error(w, "temporarily unavailable", http.StatusServiceUnavailable)
 			return
 		}
 		_ = json.NewEncoder(w).Encode(map[string]any{"watches": []ActiveWatch{}})
@@ -36,7 +36,7 @@ func TestFinalBatchSurvivesRemovedUpperdir(t *testing.T) {
 	delivered := make(chan []FileEntry, 1)
 	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !available.Load() {
-			http.Error(w, "unavailable", 503)
+			http.Error(w, "unavailable", http.StatusServiceUnavailable)
 			return
 		}
 		var payload struct{ Entries []FileEntry }
@@ -77,7 +77,7 @@ func TestExistingWatchRetriesRegistration(t *testing.T) {
 			t.Error("wrong source")
 		}
 		if calls.Add(1) == 1 {
-			http.Error(w, "unavailable", 503)
+			http.Error(w, "unavailable", http.StatusServiceUnavailable)
 		}
 	}))
 	defer api.Close()

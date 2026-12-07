@@ -87,7 +87,7 @@ func registerBlockPolicies(mux *http.ServeMux, st *store.Store, authed func(http
 			return
 		}
 		if st == nil {
-			http.Error(w, "audit storage unavailable", 503)
+			http.Error(w, "audit storage unavailable", http.StatusServiceUnavailable)
 			return
 		}
 		q := r.URL.Query()
@@ -110,7 +110,7 @@ func registerBlockPolicies(mux *http.ServeMux, st *store.Store, authed func(http
 		}
 		page, err := st.Cluster(clusterctx.Local()).PolicyActivity(r.Context(), q.Get("policy"), q.Get("alerts") == "true", before, limit)
 		if err != nil {
-			http.Error(w, "audit storage unavailable", 503)
+			http.Error(w, "audit storage unavailable", http.StatusServiceUnavailable)
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
