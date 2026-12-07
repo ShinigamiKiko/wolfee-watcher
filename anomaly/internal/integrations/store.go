@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strings"
 	"sync"
 	"time"
 
@@ -50,9 +51,10 @@ type Record struct {
 }
 
 type Store struct {
-	pool *pgxpool.Pool
-	mu   sync.RWMutex
-	cfg  map[string]Record
+	pool      *pgxpool.Pool
+	mutations sync.Mutex
+	mu        sync.RWMutex
+	cfg       map[string]Record
 }
 
 func NewStore(pool *pgxpool.Pool) *Store {
@@ -60,6 +62,8 @@ func NewStore(pool *pgxpool.Pool) *Store {
 }
 
 func (s *Store) Load(ctx context.Context) error {
+	s.mutations.Lock()
+	defer s.mutations.Unlock()
 	rows, err := s.pool.Query(ctx, `SELECT kind, enabled, config, updated_at FROM integrations`)
 	if err != nil {
 		return err
@@ -103,6 +107,8 @@ func (s *Store) All() []Record {
 }
 
 func (s *Store) Upsert(ctx context.Context, kind string, enabled bool, cfg json.RawMessage) (Record, error) {
+	s.mutations.Lock()
+	defer s.mutations.Unlock()
 	if !validKind(kind) {
 		return Record{}, fmt.Errorf("unknown kind %q", kind)
 	}
@@ -129,6 +135,8 @@ func (s *Store) Upsert(ctx context.Context, kind string, enabled bool, cfg json.
 }
 
 func (s *Store) Delete(ctx context.Context, kind string) error {
+	s.mutations.Lock()
+	defer s.mutations.Unlock()
 	if _, err := s.pool.Exec(ctx, `DELETE FROM integrations WHERE kind = $1`, kind); err != nil {
 		return err
 	}
@@ -197,12 +205,13 @@ func (s *Store) HarborConfig() (HarborConfig, bool) {
 func RedactedConfig(kind string, raw json.RawMessage) json.RawMessage {
 	var m map[string]any
 	if err := json.Unmarshal(raw, &m); err != nil {
-		return raw
+		return json.RawMessage("{}")
 	}
-
-	for _, k := range []string{"token", "password", "webhook_url"} {
-		if v, ok := m[k].(string); ok && v != "" {
-			m[k] = "***"
+	for k, v := range m {
+		if strings.EqualFold(k, "token") || strings.EqualFold(k, "password") || strings.EqualFold(k, "webhook_url") {
+			if v != "" {
+				m[k] = "***"
+			}
 		}
 	}
 	out, _ := json.Marshal(m)

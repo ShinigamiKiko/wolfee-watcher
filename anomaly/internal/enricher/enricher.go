@@ -260,10 +260,14 @@ func (e *Enricher) refreshSvcs(ctx context.Context) {
 		if ip == "" || ip == "None" {
 			continue
 		}
-		fresh[ip] = SvcInfo{
+		info := SvcInfo{
 			Name:      svc.Name,
 			Namespace: svc.Namespace,
 			Selector:  svc.Spec.Selector,
+		}
+		fresh[ip] = info
+		for _, addr := range svc.Spec.ClusterIPs {
+			fresh[addr] = info
 		}
 	}
 

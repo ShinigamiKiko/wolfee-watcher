@@ -225,7 +225,10 @@ func runConsumerWithAdvisoryLock(ctx context.Context, pool *pgxpool.Pool, cons *
 				return
 			case <-ticker.C:
 				var one int
-				if err := conn.QueryRow(ctx, "SELECT 1").Scan(&one); err != nil {
+				probeCtx, stopProbe := context.WithTimeout(ctx, 3*time.Second)
+				err := conn.QueryRow(probeCtx, "SELECT 1").Scan(&one)
+				stopProbe()
+				if err != nil {
 					cancel()
 					ticker.Stop()
 					conn.Release()
