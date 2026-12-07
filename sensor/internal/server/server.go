@@ -24,23 +24,24 @@ type AlerterStats interface {
 }
 
 type Server struct {
-	addr       string
-	ctx        context.Context
-	client     kubernetes.Interface
-	mu         sync.RWMutex
-	snapGzip   []byte
-	snapETag   string
-	snapStruct *collector.Snapshot
-	podNode    map[string]string
-	snapshotAt time.Time
-	ls         *logstore.Store
-	httpClient *http.Client
-	reqTotal   atomic.Int64
-	reqErrors  atomic.Int64
-	reqLatency atomic.Int64
-	debugLogs  bool
-	started    time.Time
-	alerter    AlerterStats
+	addr            string
+	ctx             context.Context
+	client          kubernetes.Interface
+	mu              sync.RWMutex
+	snapGzip        []byte
+	snapETag        string
+	snapStruct      *collector.Snapshot
+	podNode         map[string]string
+	snapshotAt      time.Time
+	ls              *logstore.Store
+	httpClient      *http.Client
+	reqTotal        atomic.Int64
+	reqErrors       atomic.Int64
+	reqLatency      atomic.Int64
+	debugLogs       bool
+	kubeletLogsOnly bool
+	started         time.Time
+	alerter         AlerterStats
 }
 
 func (s *Server) SetAlerterStats(a AlerterStats) {
@@ -66,13 +67,14 @@ func New(ctx context.Context, addr string, client kubernetes.Interface, ls *logs
 		httpClient = http.DefaultClient
 	}
 	return &Server{
-		addr:       addr,
-		ctx:        ctx,
-		client:     client,
-		ls:         ls,
-		httpClient: httpClient,
-		debugLogs:  env.Bool("SENSOR_DEBUG_LOGS", false),
-		started:    time.Now(),
+		addr:            addr,
+		ctx:             ctx,
+		client:          client,
+		ls:              ls,
+		httpClient:      httpClient,
+		kubeletLogsOnly: env.Bool("SENSOR_KUBELET_LOGS_ONLY", false),
+		debugLogs:       env.Bool("SENSOR_DEBUG_LOGS", false),
+		started:         time.Now(),
 	}
 }
 

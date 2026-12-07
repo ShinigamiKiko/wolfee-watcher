@@ -5,7 +5,9 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+	"time"
 )
 
 type fakeForwarder struct {
@@ -220,5 +222,68 @@ func TestRotationGapKeepsSavedInode(t *testing.T) {
 	}
 	if err := r.poll(); err == nil || r.state != saved {
 		t.Fatalf("advanced across missing .1 backup: cursor %+v, error %v", r.state, err)
+	}
+}
+
+func TestRewrittenAuditAndLargeRecord(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "audit.log")
+	f := &fakeForwarder{}
+	r := &Reader{Path: path, StateDir: t.TempDir(), Forwarder: f}
+	if err := r.load(); err != nil {
+		t.Fatal(err)
+	}
+	write := func(data string) {
+		t.Helper()
+		if err := os.WriteFile(path, []byte(data), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	poll := func() {
+		t.Helper()
+		if err := r.poll(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(sample("before", "get"))
+	poll()
+	large := strings.Replace(sample("after", "list"), "{", "{\"requestObject\":{\"body\":\""+strings.Repeat("x", 9<<20)+"\"},", 1)
+	write(large)
+	poll()
+	poll()
+	if len(f.events) != 2 || !strings.Contains(string(f.events[1]), "auditlog:after:ResponseComplete") || r.state.Offset != int64(len(large)) {
+		t.Fatalf("events=%d offset=%d", len(f.events), r.state.Offset)
+	}
+}
+func TestSealedUnterminatedRecord(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "audit.log")
+	f := &fakeForwarder{}
+	r := &Reader{Path: path, StateDir: t.TempDir(), Forwarder: f}
+	if err := r.load(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(strings.TrimSuffix(sample("old", "get"), "\n")), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.poll(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(path, path+".1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(sample("new", "list")), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.poll(); err != nil {
+		t.Fatal(err)
+	}
+	r.sealedSince = time.Now().Add(-time.Minute)
+	if err := r.poll(); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.poll(); err != nil {
+		t.Fatal(err)
+	}
+	if len(f.events) != 2 {
+		t.Fatalf("got %d", len(f.events))
 	}
 }

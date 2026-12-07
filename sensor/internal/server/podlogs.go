@@ -58,7 +58,7 @@ func parseSinceSeconds(secStr string) int64 {
 const maxKubeletTailLines = 10000
 
 func (s *Server) tryServeLogsFromStore(w http.ResponseWriter, r *http.Request, ns, name, container string, previous bool, sinceSeconds int64) bool {
-	if s.ls == nil || previous || sinceSeconds <= 0 || r.URL.Query().Get("sinceTime") != "" {
+	if s.kubeletLogsOnly || s.ls == nil || previous || sinceSeconds <= 0 || r.URL.Query().Get("sinceTime") != "" {
 		return false
 	}
 	lines, truncated, err := s.ls.Get(r.Context(), ns, name, container, sinceSeconds)
@@ -233,7 +233,7 @@ func readLogTail(r io.Reader, limit int) ([]byte, bool, error) {
 }
 
 func (s *Server) serveLogsFromKubelet(w http.ResponseWriter, r *http.Request, ns, name, container string, previous bool, sinceSeconds int64) {
-	opts := &corev1.PodLogOptions{Previous: previous}
+	opts := &corev1.PodLogOptions{Previous: previous, Timestamps: s.kubeletLogsOnly}
 	if container != "" {
 		opts.Container = container
 	}
@@ -289,7 +289,7 @@ func (s *Server) serveLogsText(w http.ResponseWriter, r *http.Request, ns, name,
 	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(logStreamTimeout))
 	ctx, cancel := context.WithTimeout(r.Context(), logStreamTimeout)
 	defer cancel()
-	if s.ls != nil && !previous && sinceSeconds > 0 && r.URL.Query().Get("sinceTime") == "" && s.streamLogsFromStore(ctx, w, ns, name, container, sinceSeconds) {
+	if !s.kubeletLogsOnly && s.ls != nil && !previous && sinceSeconds > 0 && r.URL.Query().Get("sinceTime") == "" && s.streamLogsFromStore(ctx, w, ns, name, container, sinceSeconds) {
 		return
 	}
 	s.streamLogsFromKubelet(ctx, w, r, ns, name, container, previous, sinceSeconds)

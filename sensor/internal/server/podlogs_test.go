@@ -231,3 +231,26 @@ func TestMergedFreshLogResponses(t *testing.T) {
 		}
 	}
 }
+
+func TestKubeletOnlyLogs(t *testing.T) {
+	t.Setenv("SENSOR_KUBELET_LOGS_ONLY", "true")
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/v1/namespaces/ns/pods/p/log" || r.URL.Query().Get("timestamps") != "true" {
+			t.Errorf("unexpected request %s", r.URL)
+		}
+		fmt.Fprintln(w, "2026-10-10T08:00:00Z live")
+	}))
+	defer upstream.Close()
+	client, err := kubernetes.NewForConfig(&rest.Config{Host: upstream.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := New(context.Background(), "", client, &logstore.Store{}, nil)
+	for _, format := range []string{"json", "text"} {
+		w := httptest.NewRecorder()
+		srv.handlePodLogs(w, httptest.NewRequest("GET", "/api/pods/ns/p/logs?sinceSeconds=60&format="+format, nil))
+		if w.Code != 200 || !strings.Contains(w.Body.String(), "2026-10-10T08:00:00Z live") {
+			t.Fatalf("%s: %d %s", format, w.Code, w.Body.String())
+		}
+	}
+}
