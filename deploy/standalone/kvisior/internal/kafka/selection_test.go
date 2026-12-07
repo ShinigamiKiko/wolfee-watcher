@@ -8,15 +8,12 @@ import (
 func TestSelection(t *testing.T) {
 	m := rules.New()
 	ev := map[string]interface{}{"syscall": "connect", "namespace": "prod", "pod": "api"}
-	selected := func() bool { return shouldStoreRuntimeEvent("connect", false, len(m.Match(ev)) > 0) }
+	selected := func() bool { return shouldStoreRuntimeEvent("connect", len(m.Match(ev)) > 0) }
 	if selected() {
 		t.Fatal("unselected syscall must remain only in Kafka")
 	}
-	if !shouldStoreRuntimeEvent("execve", false, false) {
+	if !shouldStoreRuntimeEvent("execve", false) {
 		t.Fatal("binary execution must be stored")
-	}
-	if !shouldStoreRuntimeEvent("connect", true, false) {
-		t.Fatal("forensic watch must be stored")
 	}
 	m.Replace([]rules.Rule{{ID: "r", Syscall: "connect", Namespace: "other"}})
 	if selected() {

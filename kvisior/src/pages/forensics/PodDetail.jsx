@@ -5,6 +5,7 @@ import { podName, podNS, podContainers } from '../../utils/format';
 import { usePerms } from '../../context/PermissionsContext';
 import { WatchPicker } from './WatchPicker';
 import { FsDiffPanel } from './FsDiffPanel';
+import { PodTerminal } from './terminal/PodTerminal';
 import { LogsExport } from './LogsExport';
 import { RuntimeEventsTab } from './RuntimeEventsTab';
 import { useForensicEvents } from './useForensicEvents';
@@ -374,6 +375,9 @@ export function PodDetail({ pod, allEvents = [], activeWatches = [], getSev, onE
                 'Clear all'
               )}
             </button>
+          )}
+          {isAdmin && !gone && pUID && (
+            <PodTerminal namespace={pNS} pod={pName} uid={pUID} preferred={activeContainer} />
           )}
           <LogsExport ns={pNS} pod={pName} container={activeContainer} gone={gone} />
           {watchError && (

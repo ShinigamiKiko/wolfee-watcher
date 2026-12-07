@@ -1,0 +1,130 @@
+.fns-term-launch {
+  color: var(--accent);
+  border-color: var(--border-active);
+}
+.fns-term-picker,
+.fns-term-session {
+  position: fixed;
+  inset: 0;
+  margin: auto;
+  box-sizing: border-box;
+}
+.fns-term-picker {
+  color: var(--text-primary);
+  background: var(--bg-surface);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 20px;
+  width: min(460px, calc(100vw - 28px));
+  max-height: 85dvh;
+  overflow: auto;
+}
+.fns-term-picker::backdrop,
+.fns-term-session::backdrop {
+  background: #080b14af;
+}
+.fns-term-picker header,
+.fns-term-picker footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+.fns-term-picker h2 {
+  margin: 0 0 4px;
+  font-size: 19px;
+}
+.fns-term-picker code,
+.fns-term-picker small,
+.fns-term-picker p {
+  color: var(--text-secondary);
+  overflow-wrap: anywhere;
+}
+.fns-term-picker fieldset {
+  border: 0;
+  padding: 0;
+  margin: 17px 0 8px;
+}
+.fns-term-picker legend {
+  margin-bottom: 7px;
+}
+.fns-term-picker label {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 9px 12px;
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  margin: 4px 0;
+  cursor: pointer;
+}
+.fns-term-picker label:has(input:checked) {
+  background: var(--accent-tint);
+  border-color: var(--border-active);
+}
+.fns-term-picker label strong,
+.fns-term-picker small {
+  display: block;
+  font-family: var(--font-mono);
+}
+.fns-term-picker p {
+  font-size: 13px;
+  margin: 10px 0 18px;
+}
+.fns-term-picker footer {
+  justify-content: flex-end;
+}
+
+.fns-term-session {
+  width: min(880px, calc(100vw - 24px));
+  height: min(550px, calc(100dvh - 24px));
+  max-width: none;
+  max-height: none;
+  padding: 0;
+  overflow: hidden;
+  color: var(--text-primary);
+  background: var(--bg-surface);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+}
+.fns-term-session[open] {
+  display: grid;
+  grid-template-rows: auto auto minmax(0, 1fr) auto;
+}
+.fns-term-session header,
+.fns-term-session footer {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  justify-content: space-between;
+  padding: 10px 16px;
+}
+.fns-term-session h2 {
+  margin: 0;
+  font-size: 17px;
+}
+.fns-term-context {
+  padding: 6px 16px;
+  color: var(--text-secondary);
+  font: 12px/1.5 var(--font-mono);
+  overflow-wrap: anywhere;
+}
+.fns-term-screen {
+  min-width: 0;
+  overflow: hidden;
+  padding: 8px;
+  background: #0f131a;
+}
+.fns-term-screen .xterm {
+  height: 100%;
+}
+.fns-term-session footer {
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
+.fns-term-session [role='status'] {
+  margin-right: auto;
+  min-width: 0;
+  color: var(--text-secondary);
+  overflow-wrap: anywhere;
+}

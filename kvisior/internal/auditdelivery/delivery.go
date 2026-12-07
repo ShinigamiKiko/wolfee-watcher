@@ -165,32 +165,64 @@ func (h *Receiver) receive(w http.ResponseWriter, r *http.Request, kind string) 
 		http.Error(w, "audit batch too large", http.StatusRequestEntityTooLarge)
 		return
 	}
-	for _, raw := range records {
-		if len(raw) == 0 || raw[0] != '{' {
-			http.Error(w, "audit record must be an object", 400)
-			return
-		}
-		if kind == "events" {
-			var ev auditrules.Event
-			if json.Unmarshal(raw, &ev) != nil {
-				http.Error(w, "invalid audit event", 400)
-				return
-			}
-		} else {
-			var rec auditengine.LogRecord
-			if json.Unmarshal(raw, &rec) != nil {
-				http.Error(w, "invalid audit log record", 400)
-				return
-			}
-		}
-	}
 	if len(records) == 0 {
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}
+	decoded := make([]auditrules.Event, len(records))
+	blockHits := make([]bool, len(records))
+	for i, raw := range records {
+		if len(raw) == 0 || raw[0] != '{' {
+			http.Error(w, "audit record must be an object", http.StatusBadRequest)
+			return
+		}
+		var ev auditrules.Event
+		if kind == "events" {
+			err = json.Unmarshal(raw, &ev)
+		} else {
+			var rec auditengine.LogRecord
+			err = json.Unmarshal(raw, &rec)
+			ev = rec.Event
+			blockHits[i] = len(rec.PolicyHits) > 0
+		}
+		if err != nil {
+			http.Error(w, "invalid audit record", http.StatusBadRequest)
+			return
+		}
+		decoded[i] = ev
+	}
 	ctx, cancel := context.WithTimeout(r.Context(), 8*time.Second)
 	defer cancel()
-	err = h.Store.EnqueueAudit(ctx, cluster, kind, records, h.MaxPending)
+	selection, err := h.Store.Cluster(cluster).AuditSelection(ctx)
+	if err != nil {
+		w.Header().Set("Retry-After", "1")
+		http.Error(w, "policy store unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	selected := records[:0]
+	for i, raw := range records {
+		if selection.Includes(&decoded[i]) {
+			selected = append(selected, raw)
+		} else if blockHits[i] {
+			var rec auditengine.LogRecord
+			if err := json.Unmarshal(raw, &rec); err != nil {
+				http.Error(w, "invalid audit record", 400)
+				return
+			}
+			rec.BlockHitsOnly = true
+			encoded, err := json.Marshal(rec)
+			if err != nil {
+				http.Error(w, "invalid block policy hit", 400)
+				return
+			}
+			selected = append(selected, encoded)
+		}
+	}
+	if len(selected) == 0 {
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	err = h.Store.EnqueueAudit(ctx, cluster, kind, selected, h.MaxPending)
 	switch {
 	case err == nil:
 		w.WriteHeader(http.StatusAccepted)
@@ -204,6 +236,8 @@ func (h *Receiver) receive(w http.ResponseWriter, r *http.Request, kind string) 
 }
 
 type Processor interface {
+	IngestAcceptedEvents(context.Context, string, []json.RawMessage) error
+	IngestAcceptedLog(context.Context, string, []auditengine.LogRecord) error
 	IngestEvents(context.Context, string, []json.RawMessage) error
 	IngestLog(context.Context, string, []auditengine.LogRecord) error
 }
@@ -224,6 +258,9 @@ func Process(ctx context.Context, engine Processor, batch store.AuditBatch) erro
 			}
 			raws = append(raws, normalized)
 		}
+		if batch.Selected {
+			return engine.IngestAcceptedEvents(ctx, batch.Cluster, raws)
+		}
 		return engine.IngestEvents(ctx, batch.Cluster, raws)
 	}
 	if batch.Kind != "log" {
@@ -238,6 +275,9 @@ func Process(ctx context.Context, engine Processor, batch store.AuditBatch) erro
 		}
 		stableEvent(&rec.Event, raw, batch)
 		records = append(records, rec)
+	}
+	if batch.Selected {
+		return engine.IngestAcceptedLog(ctx, batch.Cluster, records)
 	}
 	return engine.IngestLog(ctx, batch.Cluster, records)
 }

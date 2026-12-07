@@ -137,8 +137,8 @@ func TestMigrationPreservesUnconvertiblePolicies(t *testing.T) {
 	 (SELECT enabled FROM audit_rules WHERE id=$1)`, check).Scan(&policies, &left, &converted, &builtinEnabled); err != nil {
 		t.Fatal(err)
 	}
-	if policies != 1 || left != "bad" || converted != 1 {
-		t.Fatalf("policies=%d left=%q converted=%d, want the bad policy kept and only the good one converted", policies, left, converted)
+	if policies != 2 || left != "bad" || converted != 1 {
+		t.Fatalf("policies=%d left=%q converted=%d, want both collection policies kept and only the supported one converted", policies, left, converted)
 	}
 	if builtinEnabled {
 		t.Fatal("the built-in rule replaced by a converted policy stayed enabled")
@@ -198,5 +198,49 @@ func TestViolationSequenceUpgradeIsIdempotent(t *testing.T) {
 	}
 	if auditID <= id || runtimeID <= auditID {
 		t.Fatalf("not a global sequence: %d %d %d", id, auditID, runtimeID)
+	}
+}
+
+func TestHistoricalConversionRestoresOnlyProvenScope(t *testing.T) {
+	pool := migrationDatabase(t)
+	ctx := context.Background()
+	for _, q := range []string{
+		`INSERT INTO schema_migrations(version,applied_at) VALUES('0013-audit-rules',now()-interval '3 days'),('0026-anomaly-alerts',now()-interval '2 days'),('0027-policy-retention',now()-interval '1 day')`,
+		`INSERT INTO audit_rules(id,name,origin,spec,updated_by) VALUES ('m1:pod-create','Renamed','custom','{"ns":"payments"}','operator'),('m1:exec-pod','Access','custom','{}','migration'),('m2:exec-pod','Unknown','custom','{}','migration')`,
+	} {
+		if _, err := pool.Exec(ctx, q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i := 0; i < 2; i++ {
+		if err := upgradePolicyRetention(ctx, pool); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var n, good int
+	if err := pool.QueryRow(ctx, `SELECT count(*),count(*) FILTER(WHERE data->>'namespace'='payments') FROM runtime_policies`).Scan(&n, &good); err != nil || n != 2 || good != 2 {
+		t.Fatalf("restored=%d payments=%d err=%v", n, good, err)
+	}
+}
+
+func TestDeletedPolicyStaysDeletedOnNewerInstall(t *testing.T) {
+	pool := migrationDatabase(t)
+	ctx := context.Background()
+	if err := migrateAuditRules(ctx, pool); err != nil {
+		t.Fatal(err)
+	}
+	if err := addBuiltinRules(ctx, pool); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO schema_migrations(version) VALUES('0027-policy-retention');
+       INSERT INTO audit_rules(id,name,origin,spec,updated_by) VALUES ('deleted:pod-create','Legacy classifier','custom','{"ns":"payments"}','migration')`); err != nil {
+		t.Fatal(err)
+	}
+	if err := upgradePolicyRetention(ctx, pool); err != nil {
+		t.Fatal(err)
+	}
+	var n int
+	if err := pool.QueryRow(ctx, "SELECT count(*) FROM runtime_policies").Scan(&n); err != nil || n != 0 {
+		t.Fatalf("restored %d deleted policies, err=%v", n, err)
 	}
 }

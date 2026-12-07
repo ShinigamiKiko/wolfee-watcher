@@ -37,7 +37,6 @@ spec:
           args:
             - "-addr=0.0.0.0:9090"
             - "-containerd-root=/host-containerd"
-            - "-pod-logs-root=/host-pod-logs"
           ports:
             - name: api
               containerPort: 9090
@@ -65,8 +64,6 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: metadata.namespace
-            - name: LOG_EXCLUDE_NAMESPACES
-              value: {{ .Values.forensicWatcher.logExcludeNamespaces | default "" | quote }}
           volumeMounts:
             - name: wolfee-ca-bundle
               mountPath: /etc/wolfee-watcher/ca-bundle
@@ -78,9 +75,6 @@ spec:
               mountPath: /run/containerd
               readOnly: true
               mountPropagation: HostToContainer
-            - name: pod-logs
-              mountPath: /host-pod-logs
-              readOnly: true
             - name: host-proc
               mountPath: /host-proc
               readOnly: true
@@ -118,10 +112,6 @@ spec:
         - name: containerd-run
           hostPath:
             path: /run/containerd
-            type: Directory
-        - name: pod-logs
-          hostPath:
-            path: /var/log/pods
             type: Directory
         - name: host-proc
           hostPath:

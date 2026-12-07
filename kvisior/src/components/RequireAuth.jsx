@@ -5,7 +5,7 @@ export function RequireAuth({ children }) {
   const { authenticated, loading } = usePerms();
   const location = useLocation();
 
-  if (loading) {
+  if (loading && !authenticated) {
     return <div className="auth-wait" />;
   }
   if (!authenticated) {

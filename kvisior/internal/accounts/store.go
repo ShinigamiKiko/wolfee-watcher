@@ -21,16 +21,17 @@ type Group struct {
 }
 
 type User struct {
-	ID            string    `json:"id"`
-	Username      string    `json:"username"`
-	Email         string    `json:"email"`
-	FullName      string    `json:"full_name"`
-	GroupID       string    `json:"group_id,omitempty"`
-	GroupName     string    `json:"group_name,omitempty"`
-	Role          string    `json:"role"`
-	GroupRole     string    `json:"group_role,omitempty"`
-	EffectiveRole string    `json:"effective_role"`
-	CreatedAt     time.Time `json:"created_at"`
+	TerminalSubject string    `json:"-"`
+	ID              string    `json:"id"`
+	Username        string    `json:"username"`
+	Email           string    `json:"email"`
+	FullName        string    `json:"full_name"`
+	GroupID         string    `json:"group_id,omitempty"`
+	GroupName       string    `json:"group_name,omitempty"`
+	Role            string    `json:"role"`
+	GroupRole       string    `json:"group_role,omitempty"`
+	EffectiveRole   string    `json:"effective_role"`
+	CreatedAt       time.Time `json:"created_at"`
 }
 
 type Token struct {

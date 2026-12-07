@@ -1,3 +1,4 @@
+import { pageFetch } from '../pageReads.mjs';
 export * from './list';
 
 export function matchesRule(event, rule) {
@@ -106,17 +107,18 @@ function valueContains(v, needle) {
   return false;
 }
 
-export function saveRuntimeRules(rules) {
-  return fetch('/api/policies', {
+export function saveRuntimeRules(rules, revision) {
+  return pageFetch('/api/policies', {
     method: 'PUT',
-    headers: { 'Content-Type': 'application/json' },
+    headers: { 'Content-Type': 'application/json', 'If-Match': revision },
     body: JSON.stringify({ policies: rules }),
     credentials: 'same-origin',
   })
     .then(r => {
+      if (r.status === 412) throw new Error('Policies changed in another session. Reopen the editor before saving.');
       if (!r.ok) throw new Error(`backend responded ${r.status}`);
       window.dispatchEvent(new CustomEvent('sw-rules-changed'));
-      return true;
+      return r.headers.get('etag');
     })
     .catch(err => {
       window.dispatchEvent(new CustomEvent('sw-rules-save-failed', { detail: { error: String(err) } }));
@@ -124,15 +126,17 @@ export function saveRuntimeRules(rules) {
     });
 }
 
-export async function fetchRulesFromAPI() {
+export async function fetchRulesFromAPI(withRevision = false) {
   try {
-    const r = await fetch('/api/policies', { credentials: 'same-origin' });
+    const r = await pageFetch('/api/policies', { credentials: 'same-origin' });
     if (!r.ok) return null;
     const data = await r.json();
     if (!Array.isArray(data.policies)) return null;
-    return data.policies
-      .filter(rule => !rule.origin && !rule.id?.startsWith('sys-'))
-      .map(rule => ({ ...rule, category: '*' }));
+    const managed = rule => rule.origin || rule.id?.startsWith('sys-');
+    const rules = data.policies.filter(rule => !managed(rule));
+    return withRevision
+      ? { rules, managedRules: data.policies.filter(managed), revision: r.headers.get('etag') }
+      : rules;
   } catch {
     return null;
   }

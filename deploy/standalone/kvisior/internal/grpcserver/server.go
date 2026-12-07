@@ -31,22 +31,18 @@ const maxConcurrentWrites = 50
 
 type PushServer struct {
 	pb.UnimplementedPushServiceServer
-	hub          hub.Publisher
-	localHub     hub.Publisher
-	matcher      *rules.Matcher
-	auditMatcher *rules.AuditMatcher
-	store        *store.Store
-	writeSem     chan struct{}
+	hub hub.Publisher
+
+	store    *store.Store
+	writeSem chan struct{}
 }
 
-func newPushServer(pub, local hub.Publisher, m *rules.Matcher, am *rules.AuditMatcher, st *store.Store) *PushServer {
+func newPushServer(pub hub.Publisher, st *store.Store) *PushServer {
 	return &PushServer{
-		hub:          pub,
-		localHub:     local,
-		matcher:      m,
-		auditMatcher: am,
-		store:        st,
-		writeSem:     make(chan struct{}, maxConcurrentWrites),
+		hub: pub,
+
+		store:    st,
+		writeSem: make(chan struct{}, maxConcurrentWrites),
 	}
 }
 
@@ -94,16 +90,27 @@ func (s *PushServer) PushEvents(stream pb.PushService_PushEventsServer) error {
 		if err != nil {
 			return err
 		}
+		matcher, err := s.store.RuntimeMatcher(stream.Context())
+		if err != nil {
+			return err
+		}
 		for _, raw := range req.Events {
 			var ev map[string]interface{}
 			if json.Unmarshal(raw, &ev) == nil {
+				matches := matcher.Match(ev)
+				sc, _ := ev["syscall"].(string)
+				if !rules.IsBinaryExec(sc) && len(matches) == 0 {
+					accepted++
+					continue
+				}
+
 				if err := s.syncWrite(stream.Context(), "runtime event", func(ctx context.Context) error { return s.store.InsertRuntimeEvent(ctx, raw) }); err != nil {
 					return err
 				}
 				if err := s.hub.Publish(hub.Event{Type: "tracee_event", Data: raw}); err != nil {
 					return err
 				}
-				for _, v := range s.matcher.Match(ev) {
+				for _, v := range matches {
 					ns, _ := ev["namespace"].(string)
 					pod, _ := ev["pod"].(string)
 					node, _ := ev["node"].(string)
@@ -140,26 +147,40 @@ func (s *PushServer) PushAuditEvents(stream pb.PushService_PushAuditEventsServer
 		if err != nil {
 			return err
 		}
+		matcher, err := s.store.ActiveAuditMatcher(stream.Context())
+		if err != nil {
+			return err
+		}
 		for _, raw := range req.Events {
 			var ev map[string]interface{}
-			if json.Unmarshal(raw, &ev) == nil {
-				for _, v := range s.auditMatcher.Match(ev) {
-					evTs := time.Now()
-					if t, err := time.Parse(time.RFC3339, v.Timestamp); err == nil {
-						evTs = t
-					}
-					fp := store.Fingerprint(v.RuleID, v.Namespace, v.Name, evTs)
-					ruleID, policy, sev, ns, name := v.RuleID, v.Policy, v.Sev, v.Namespace, v.Name
-					rawCopy := append(json.RawMessage(nil), raw...)
-					if err := s.syncWrite(stream.Context(), "audit violation", func(ctx context.Context) error {
-						return s.store.WriteViolationChecked(ctx, "audit", ruleID, policy, sev, ns, name, fp, rawCopy)
-					}); err != nil {
-						return err
-					}
-					sseData, _ := json.Marshal(auditViolSSE{AuditViolation: v, Fingerprint: fp})
-					if err := s.hub.Publish(hub.Event{Type: "audit_violation", Data: sseData}); err != nil {
-						return err
-					}
+			if err := json.Unmarshal(raw, &ev); err != nil {
+				return err
+			}
+			matches := matcher.Match(ev)
+			if len(matches) == 0 {
+				accepted++
+				continue
+			}
+
+			if err := s.syncWrite(stream.Context(), "audit event", func(ctx context.Context) error { return s.store.InsertAuditEvent(ctx, raw) }); err != nil {
+				return err
+			}
+			for _, v := range matches {
+				evTs := time.Now()
+				if t, err := time.Parse(time.RFC3339, v.Timestamp); err == nil {
+					evTs = t
+				}
+				fp := store.Fingerprint(v.RuleID, v.Namespace, v.Name, evTs)
+				ruleID, policy, sev, ns, name := v.RuleID, v.Policy, v.Sev, v.Namespace, v.Name
+				rawCopy := append(json.RawMessage(nil), raw...)
+				if err := s.syncWrite(stream.Context(), "audit violation", func(ctx context.Context) error {
+					return s.store.WriteViolationChecked(ctx, "audit", ruleID, policy, sev, ns, name, fp, rawCopy)
+				}); err != nil {
+					return err
+				}
+				sseData, _ := json.Marshal(auditViolSSE{AuditViolation: v, Fingerprint: fp})
+				if err := s.hub.Publish(hub.Event{Type: "audit_violation", Data: sseData}); err != nil {
+					return err
 				}
 			}
 			if err := s.hub.Publish(hub.Event{Type: "audit_event", Data: raw}); err != nil {
@@ -171,7 +192,7 @@ func (s *PushServer) PushAuditEvents(stream pb.PushService_PushAuditEventsServer
 }
 
 func (s *PushServer) PushSensorSnapshot(_ context.Context, req *pb.SensorSnapshotRequest) (*pb.PushAck, error) {
-	if err := s.localHub.Publish(hub.Event{Type: "sensor_snapshot", Data: req.Snapshot}); err != nil {
+	if err := s.hub.Publish(hub.Event{Type: "sensor_snapshot", Data: req.Snapshot}); err != nil {
 		return nil, err
 	}
 	slog.Info("grpc_sensor_snapshot_received",
@@ -203,14 +224,14 @@ func (s *PushServer) PushAnomalyEvents(stream pb.PushService_PushAnomalyEventsSe
 	}
 }
 
-func Start(ctx context.Context, addr string, tc credentials.TransportCredentials, pub, local hub.Publisher, m *rules.Matcher, am *rules.AuditMatcher, st *store.Store) (*grpc.Server, error) {
+func Start(ctx context.Context, addr string, tc credentials.TransportCredentials, pub hub.Publisher, st *store.Store) (*grpc.Server, error) {
 	var opts []grpc.ServerOption
 	if tc != nil {
 		opts = append(opts, grpc.Creds(tc))
 	}
 
 	srv := grpc.NewServer(opts...)
-	pb.RegisterPushServiceServer(srv, newPushServer(pub, local, m, am, st))
+	pb.RegisterPushServiceServer(srv, newPushServer(pub, st))
 
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {

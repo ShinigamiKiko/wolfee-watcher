@@ -123,8 +123,17 @@ func TestMatchResult(t *testing.T) {
 }
 
 func TestCatalogRulesAreValid(t *testing.T) {
-	if len(Catalog) != 31 {
-		t.Fatalf("catalog has %d rules, want 31", len(Catalog))
+	if len(Catalog) != 35 {
+		t.Fatalf("catalog has %d rules, want 35", len(Catalog))
+	}
+	for _, action := range []string{KindGet, KindList} {
+		for _, resource := range []string{"pods", "secrets"} {
+			id := action + "-" + resource
+			rule, ok := LookupBuiltin(id)
+			if !ok || rule.Kind != action || rule.Resource != resource || rule.Enabled {
+				t.Errorf("expected opt-in %s rule for %s, got %+v", action, resource, rule)
+			}
+		}
 	}
 	seen := map[string]bool{}
 	for _, r := range BuiltinRules() {

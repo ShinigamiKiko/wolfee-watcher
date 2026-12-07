@@ -1,3 +1,4 @@
+import { pageFetch } from '../../data/pageReads.mjs';
 import { useEffect, useState } from 'react';
 
 const emptyFilters = { from: '', to: '', action: '', user: '', resource: '', namespace: '', client: '' };
@@ -23,7 +24,7 @@ export function AuditHistory() {
           params.set(key, key === 'from' || key === 'to' ? new Date(value).toISOString() : value);
         }
         if (cursors[page]) params.set('before', cursors[page]);
-        const response = await fetch(`/v1/audit/history?${params}`, { credentials: 'same-origin', signal: controller.signal });
+        const response = await pageFetch(`/v1/audit/history?${params}`, { credentials: 'same-origin', signal: controller.signal });
         if (!response.ok) throw new Error(response.status === 400 ? 'Invalid filters or time range' : 'Audit history unavailable');
         const result = await response.json();
         setData({ events: result.events || [], nextCursor: result.nextCursor || '' });

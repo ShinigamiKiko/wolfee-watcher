@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"os"
 	"strconv"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -24,6 +25,7 @@ const (
 )
 
 type Consumer struct {
+	refreshMu       sync.Mutex
 	client          *kgo.Client
 	pub             hub.Publisher
 	matcher         *rules.Matcher
@@ -34,7 +36,6 @@ type Consumer struct {
 	debugLogs        bool
 	rulesLoaded      atomic.Bool
 	lastSyscallRules atomic.Int64
-	lastTotalRules   atomic.Int64
 }
 
 func New(brokers []string, topic string, pub hub.Publisher, m *rules.Matcher, st *store.Store, watch *podwatch.Manager) (*Consumer, error) {
@@ -152,6 +153,13 @@ func (c *Consumer) Run(ctx context.Context) {
 			return
 		}
 		fetches := c.client.PollRecords(ctx, 256)
+		for !fetches.Empty() && !c.refreshRules(ctx) {
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(time.Second):
+			}
+		}
 		if errs := fetches.Errors(); len(errs) > 0 {
 			for _, e := range errs {
 				if ctx.Err() == nil {
@@ -209,10 +217,8 @@ func (c *Consumer) Run(ctx context.Context) {
 					continue
 				}
 				sc, _ := event["syscall"].(string)
-				ns, _ := event["namespace"].(string)
-				pod, _ := event["pod"].(string)
-				watched := c.watch != nil && c.watch.ShouldCapture(ns, pod, sc)
-				if shouldStoreRuntimeEvent(sc, watched, len(c.matcher.Match(event)) > 0) {
+
+				if shouldStoreRuntimeEvent(sc, len(c.matcher.Match(event)) > 0) {
 					batch = append(batch, r.Value)
 				}
 			}
@@ -278,8 +284,8 @@ func (c *Consumer) quarantine(ctx context.Context, source *kgo.Record, cause err
 	return nil
 }
 
-func shouldStoreRuntimeEvent(syscall string, watched, matchesPolicy bool) bool {
-	return rules.IsBinaryExec(syscall) || watched || matchesPolicy
+func shouldStoreRuntimeEvent(syscall string, matchesPolicy bool) bool {
+	return rules.IsBinaryExec(syscall) || matchesPolicy
 }
 
 type sysViolSSE struct {
@@ -327,48 +333,33 @@ func (c *Consumer) evaluateRules(ctx context.Context, raw []byte) error {
 	return nil
 }
 
-func (c *Consumer) refreshRules(ctx context.Context) {
+func (c *Consumer) refreshRules(ctx context.Context) bool {
+	c.refreshMu.Lock()
+	defer c.refreshMu.Unlock()
 	if c.store == nil {
-		return
+		return false
 	}
 	rCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	rows, err := c.store.LoadRules(rCtx)
+	syscallRules, err := c.store.LoadRuntimeRules(rCtx)
 	if err != nil {
 		slog.Warn("rules_load_failed",
 			"component", "kvisior/kafka",
 			"error", err)
-		return
+		return false
 	}
 
-	var syscallRules []rules.Rule
-	for _, r := range rows {
-		var base struct {
-			DetType string `json:"detType"`
-		}
-		if json.Unmarshal(r.Data, &base) != nil {
-			continue
-		}
-		switch base.DetType {
-		case "Syscall", "Binary", "LSM", "Tracepoint", "":
-			var rule rules.Rule
-			if json.Unmarshal(r.Data, &rule) == nil {
-				syscallRules = append(syscallRules, rule)
-			}
-		}
-	}
 	c.matcher.Replace(syscallRules)
 	firstLoad := !c.rulesLoaded.Swap(true)
 	prevSyscall := c.lastSyscallRules.Swap(int64(len(syscallRules)))
-	prevTotal := c.lastTotalRules.Swap(int64(len(rows)))
-	changed := prevSyscall != int64(len(syscallRules)) || prevTotal != int64(len(rows))
+	changed := prevSyscall != int64(len(syscallRules))
 	if firstLoad || changed || c.debugLogs {
 		slog.Info("rules_refreshed",
 			"component", "kvisior/kafka",
 			"syscall_rules", len(syscallRules),
-			"total_policies", len(rows),
 			"changed", changed)
 	}
+	return true
 }
 
 func eventTime(ev map[string]interface{}) time.Time {

@@ -71,6 +71,17 @@ func (e *Engine) materialize(ctx context.Context, cluster, key string) (bool, er
 		}
 		en := *state.Pending
 		logged := *en.Event
+		if !en.PolicySelected {
+			selection, err := scoped.AuditSelection(ctx)
+			if err != nil {
+				return err
+			}
+			if !selection.Includes(&logged) {
+				en.Event = nil
+				state.Pending = &en
+				return nil
+			}
+		}
 		en.Event = nil
 		admitted, enriched, err := scoped.ExistingAuditEvent(ctx, en.EventUID, logged.Timestamp)
 		if err != nil {

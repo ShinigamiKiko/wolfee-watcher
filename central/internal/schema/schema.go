@@ -1,6 +1,6 @@
 package schema
 
-const Version = "0026-anomaly-alerts"
+const Version = "0028-audit-admission"
 
 var DDL = []string{
 	`CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -51,6 +51,7 @@ var DDL = []string{
 	data       JSONB NOT NULL,
 	updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 )`,
+	`ALTER TABLE runtime_policies ADD COLUMN IF NOT EXISTS active_from timestamptz`,
 	`ALTER TABLE runtime_policies
 	  ADD COLUMN IF NOT EXISTS det_type   TEXT
 	  GENERATED ALWAYS AS ((data->>'detType')) STORED`,

@@ -41,18 +41,7 @@ func (h *Handler) HandleHoneypotEvents(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			enriched = raw
 		}
-		if ev.HoneypotName != "" && ev.Namespace != "" {
-			ns, name, id, ts := ev.Namespace, ev.HoneypotName, ev.ID, ev.Timestamp
-			data := append(json.RawMessage(nil), enriched...)
-			if !h.syncWrite(w, r, "honeypot event", func(ctx context.Context) error {
-				return h.cluster(r).WriteHoneypotEvent(ctx, ns, name, id, ts, data)
-			}) {
-				return
-			}
-			if ev.ClientSnapshot == nil && ev.SrcIP != "" && h.pending != nil {
-				h.pending.add(pendingClient{cluster: clusterctx.ForPush(r), ns: ns, honeypot: name, id: id, ip: ev.SrcIP, at: time.Now()})
-			}
-		}
+
 		h.hub.Publish(hub.Event{Cluster: clusterctx.ForPush(r), Type: "honeypot_event", Data: enriched})
 		slog.Info("honeypot_hit",
 			"component", "kvisior/push",

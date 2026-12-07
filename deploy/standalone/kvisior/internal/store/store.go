@@ -5,6 +5,8 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
+	"github.com/wolfee-watcher/kvisior/internal/rules"
+	"github.com/wolfee-watcher/pkg/alerts/runtimepolicy"
 	"log"
 	"time"
 
@@ -81,7 +83,7 @@ func FingerprintOnNode(ruleID, ns, pod, node string, ts time.Time) string {
 func (s *Store) WriteViolation(ctx context.Context, vtype, ruleID, ruleName, sev, ns, pod, fingerprint string, data json.RawMessage) {
 	_, err := s.pool.Exec(ctx,
 		`INSERT INTO kvisior_violations(vtype,rule_id,rule_name,sev,namespace,pod,fingerprint,data,last_seen,node)
-		 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,NOW(),COALESCE($8::jsonb->>'node',''))
+		 SELECT $1,$2,$3,$4,$5,$6,$7,$8,NOW(),COALESCE($8::jsonb->>'node','') WHERE $1 NOT IN ('build','deploy') OR EXISTS (SELECT 1 FROM runtime_policies WHERE enabled AND id=$2 AND lower(det_type)=lower($1))
 		 ON CONFLICT (fingerprint) WHERE fingerprint != '' DO UPDATE SET
 		    data      = EXCLUDED.data,
 		    node      = EXCLUDED.node,
@@ -277,7 +279,12 @@ func (s *Store) UpsertImageScan(ctx context.Context, image string, scannedAt tim
 		 ON CONFLICT (image) DO UPDATE SET
 		    scanned_at = EXCLUDED.scanned_at,
 		    data       = EXCLUDED.data,
-		    updated_at = NOW()`,
+		    updated_at = NOW()
+		 WHERE (EXCLUDED.scanned_at >= image_scans.scanned_at
+		        OR (image_scans.data->>'status' = 'error' AND EXCLUDED.data->>'status' = 'done'))
+		   AND (COALESCE(image_scans.data->>'status','done') <> 'done'
+		        OR COALESCE(EXCLUDED.data->>'status','done') = 'done')
+		   AND (EXCLUDED.scanned_at, EXCLUDED.data) IS DISTINCT FROM (image_scans.scanned_at, image_scans.data)`,
 		image, scannedAt, data)
 	return err
 }
@@ -402,11 +409,6 @@ func (s *Store) listJSONBlobs(ctx context.Context, query string, args ...interfa
 	return out, rows.Err()
 }
 
-type RuleRow struct {
-	ID   string          `json:"id"`
-	Data json.RawMessage `json:"data"`
-}
-
 func (s *Store) SetPodWatch(ctx context.Context, ns, pod string, syscalls []string) error {
 	key := ns + "/" + pod
 	data, _ := json.Marshal(syscalls)
@@ -515,22 +517,19 @@ func (s *Store) HiddenHoneypotEvents(ctx context.Context, ns, honeypot string) (
 	return ids, rows.Err()
 }
 
-func (s *Store) LoadRules(ctx context.Context) ([]RuleRow, error) {
-	rows, err := s.pool.Query(ctx,
-		`SELECT id, data FROM runtime_policies WHERE enabled = TRUE ORDER BY id`,
-	)
+func (s *Store) LoadRuntimeRules(ctx context.Context) ([]rules.Rule, error) {
+	if s == nil {
+		return nil, fmt.Errorf("policy storage unavailable")
+	}
+	return runtimepolicy.Load(ctx, s.pool)
+}
+
+func (s *Store) RuntimeMatcher(ctx context.Context) (*rules.Matcher, error) {
+	active, err := s.LoadRuntimeRules(ctx)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-
-	var out []RuleRow
-	for rows.Next() {
-		var r RuleRow
-		if err := rows.Scan(&r.ID, &r.Data); err != nil {
-			return nil, err
-		}
-		out = append(out, r)
-	}
-	return out, rows.Err()
+	m := rules.New()
+	m.Replace(active)
+	return m, nil
 }

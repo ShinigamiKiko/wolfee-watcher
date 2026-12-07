@@ -1,4 +1,6 @@
+import { startPageReads } from './data/pageReads.mjs';
 import './styles/main.scss';
+import { usePerms } from './context/PermissionsContext';
 import { useEffect } from 'react';
 
 import { BrowserRouter, Routes, Route, Navigate } from 'react-router-dom';
@@ -34,8 +36,12 @@ import { Lsm }           from './pages/lsm';
 import { RBAC }          from './pages/rbac';
 import { Settings }      from './pages/Settings';
 
+const initialPageReads = ['/anomaly/api/stats'];
+
 function AuthedShell() {
+  const { me, role } = usePerms();
   useEffect(() => startForensicsPrefetch(), []);
+  useEffect(() => startPageReads(initialPageReads), [me?.id, role]);
 
   return (
     <BridgeProvider>

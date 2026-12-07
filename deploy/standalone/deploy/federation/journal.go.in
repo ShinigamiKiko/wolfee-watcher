@@ -1,20 +1,23 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"strconv"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/wolfee-watcher/kvisior/internal/clusterctx"
+	"github.com/wolfee-watcher/kvisior/internal/hub"
 )
 
 // The hub uses its existing federation middleware. The edge serves live data
 // from the same committed journal as the standalone UI, including on reconnect.
-func edgeJournal(pool *pgxpool.Pool) http.Handler {
+func edgeJournal(pool *pgxpool.Pool, live *hub.Hub) http.Handler {
 	slots := make(chan struct{}, 128)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet {
@@ -57,8 +60,47 @@ func edgeJournal(pool *pgxpool.Pool) http.Handler {
 		w.Header().Set("X-Accel-Buffering", "no")
 		w.WriteHeader(200)
 		fl.Flush()
+		latestSnapshot := func() json.RawMessage {
+			for _, e := range live.Latest("sensor_snapshot") {
+				if e.Cluster == "" || e.Cluster == clusterctx.Local() {
+					return e.Data
+				}
+			}
+			return nil
+		}
+		var lastSnapshot json.RawMessage
+		if cursor != "" {
+			lastSnapshot = latestSnapshot()
+		}
+		if cursor == "" && after > 0 && len(latestSnapshot()) == 0 {
+			// A snapshot is state, not a cursor. Seed only when the latest
+			// snapshot falls outside the normal replay window.
+			lookup, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+			var snapshot json.RawMessage
+			err := pool.QueryRow(lookup, `SELECT (
+				SELECT CASE WHEN id <= $1 THEN data END FROM ui_event_journal
+				WHERE kind = 'sensor_snapshot' ORDER BY id DESC LIMIT 1
+			)`, after).Scan(&snapshot)
+			cancel()
+			if err != nil && r.Context().Err() == nil {
+				slog.Warn("initial_sensor_snapshot_unavailable", "error", err)
+			}
+			if len(snapshot) > 0 {
+				if err := writeJournalEvent(w, 0, "sensor_snapshot", snapshot); err != nil {
+					return
+				}
+				fl.Flush()
+			}
+		}
 		for {
-			n, last, err := writeJournalPage(r.Context(), w, pool, after)
+			snapshot := latestSnapshot()
+			if len(snapshot) > 0 && !bytes.Equal(snapshot, lastSnapshot) {
+				if err := writeJournalEvent(w, 0, "sensor_snapshot", snapshot); err != nil {
+					return
+				}
+				lastSnapshot = snapshot
+			}
+			n, last, err := writeJournalPage(r.Context(), w, pool, after, len(snapshot) > 0)
 			if err != nil {
 				return
 			}
@@ -81,7 +123,7 @@ func edgeJournal(pool *pgxpool.Pool) http.Handler {
 	})
 }
 
-func writeJournalPage(ctx context.Context, w http.ResponseWriter, pool *pgxpool.Pool, after int64) (int, int64, error) {
+func writeJournalPage(ctx context.Context, w http.ResponseWriter, pool *pgxpool.Pool, after int64, hasLiveSnapshot bool) (int, int64, error) {
 	rows, err := pool.Query(ctx, "select id, kind, data from ui_event_stream where id>$1 order by id limit 200", after)
 	if err != nil {
 		return 0, after, err
@@ -89,23 +131,37 @@ func writeJournalPage(ctx context.Context, w http.ResponseWriter, pool *pgxpool.
 	defer rows.Close()
 	count := 0
 	for rows.Next() {
-		var event struct {
-			Cluster string          `json:"cluster"`
-			Type    string          `json:"type"`
-			Data    json.RawMessage `json:"data"`
-		}
-		event.Cluster = clusterctx.Local()
-		if err := rows.Scan(&after, &event.Type, &event.Data); err != nil {
-			return count, after, err
-		}
-		b, err := json.Marshal(event)
-		if err != nil {
-			return count, after, err
-		}
-		if _, err = fmt.Fprintf(w, "id: %d\ndata: %s\n\n", after, b); err != nil {
+		var kind string
+		var data json.RawMessage
+		if err := rows.Scan(&after, &kind, &data); err != nil {
 			return count, after, err
 		}
 		count++
+		if hasLiveSnapshot && kind == "sensor_snapshot" {
+			continue
+		}
+		if err := writeJournalEvent(w, after, kind, data); err != nil {
+			return count, after, err
+		}
 	}
 	return count, after, rows.Err()
+}
+
+func writeJournalEvent(w http.ResponseWriter, id int64, kind string, data json.RawMessage) error {
+	event := struct {
+		Cluster string          `json:"cluster"`
+		Type    string          `json:"type"`
+		Data    json.RawMessage `json:"data"`
+	}{clusterctx.Local(), kind, data}
+	b, err := json.Marshal(event)
+	if err != nil {
+		return err
+	}
+	if id > 0 {
+		if _, err := fmt.Fprintf(w, "id: %d\n", id); err != nil {
+			return err
+		}
+	}
+	_, err = fmt.Fprintf(w, "data: %s\n\n", b)
+	return err
 }

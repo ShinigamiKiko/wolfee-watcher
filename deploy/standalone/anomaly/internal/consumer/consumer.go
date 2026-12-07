@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
+	"github.com/wolfee-watcher/pkg/alerts/runtimepolicy"
 	"log"
 	"log/slog"
 	"sync"
@@ -56,9 +57,10 @@ const (
 )
 
 type AnomalyEvent struct {
-	ID   string      `json:"id"`
-	Ts   time.Time   `json:"ts"`
-	Kind AnomalyKind `json:"kind"`
+	PolicyID string      `json:"policyId,omitempty"`
+	ID       string      `json:"id"`
+	Ts       time.Time   `json:"ts"`
+	Kind     AnomalyKind `json:"kind"`
 
 	SrcNamespace  string `json:"src_namespace"`
 	SrcDeployment string `json:"src_deployment"`
@@ -247,7 +249,24 @@ func (c *Consumer) Run(ctx context.Context) error {
 				extID := fmt.Sprintf("%s:%s:%d", sourceIdentity(r), a.Kind, i)
 				c.anomalies.Add(1)
 				for ctx.Err() == nil {
-					if err := c.emit(ctx, a, extID); err == nil {
+					ruleID, err := runtimepolicy.FirstMatch(ctx, c.pool, r.Value)
+					if err == nil {
+						if ruleID != "" {
+							a.PolicyID = ruleID
+							err = c.emit(ctx, a, extID)
+						} else {
+							a.ID = extID
+							var data []byte
+							data, err = json.Marshal(a)
+							if err == nil {
+								c.bcast.Broadcast(data)
+								if c.notifier != nil {
+									c.notifier.Notify(a)
+								}
+							}
+						}
+					}
+					if err == nil {
 						break
 					} else {
 						slog.Error("anomaly_persist_retry", "error", err, "source", extID)

@@ -53,7 +53,7 @@ func New(ctx context.Context, h *hub.Hub, brokers []string) *Bus {
 
 func (b *Bus) Publish(e hub.Event) error {
 	// Every replica reads the same durable journal; no Kafka hop is required.
-	if b.hub.JournalEnabled() || b.producer == nil {
+	if (b.hub.JournalEnabled() && !e.LiveOnly()) || b.producer == nil {
 		return b.hub.Publish(e)
 	}
 	data, err := json.Marshal(e)

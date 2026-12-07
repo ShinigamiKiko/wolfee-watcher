@@ -47,6 +47,17 @@ func database(t *testing.T) fixture {
 	if err = st.EnsureCluster(context.Background(), cluster); err != nil {
 		t.Fatal(err)
 	}
+	policyID := "scope-" + cluster
+	_, err = pool.Exec(context.Background(), `INSERT INTO runtime_policies(id,data,updated_at)
+	VALUES($1,'{"detType":"Audit","auditChecks":["pod-create","pod-delete","secret-delete","exec-pod","vwh-update","mwh-update"]}',NOW()-interval '30 days')`, policyID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if _, err := pool.Exec(context.Background(), `DELETE FROM runtime_policies WHERE id=$1`, policyID); err != nil {
+			t.Error(err)
+		}
+	})
 	t.Cleanup(func() {
 		for _, table := range []string{"audit_inbox", "audit_ingest_state", "audit_thresholds", "kvisior_violations", "audit_events", "audit_violations", "alerts"} {
 			if _, err := pool.Exec(context.Background(), "DELETE FROM "+table+" WHERE cluster_id=$1", cluster); err != nil {
@@ -58,7 +69,7 @@ func database(t *testing.T) fixture {
 	return fixture{st, pool, cluster, auditengine.New(st, nil)}
 }
 func rawEvent(id string) json.RawMessage {
-	raw, _ := json.Marshal(auditrules.Event{ID: id, Timestamp: time.Now().UTC(), Kind: auditrules.KindCreate, Resource: "configmaps", Namespace: "delivery-tests", Name: id, User: "alice"})
+	raw, _ := json.Marshal(auditrules.Event{ID: id, Timestamp: time.Now().UTC(), Kind: auditrules.KindCreate, Resource: "pods", Namespace: "delivery-tests", Name: id, User: "alice"})
 	return raw
 }
 func (f fixture) request(body string) *http.Request {
@@ -381,5 +392,40 @@ func TestTimedOutBatchRecordsTheAttempt(t *testing.T) {
 	}
 	if attempts != 1 || !strings.Contains(lastError, "deadline") {
 		t.Fatalf("a timed-out batch must record its attempt: attempts=%d error=%q", attempts, lastError)
+	}
+}
+
+func TestUnselectedEventNeverEntersInbox(t *testing.T) {
+	f := database(t)
+	receiver := NewReceiver(f.st, 1)
+	raw := strings.Replace(string(rawEvent("skip")), `"resource":"pods"`, `"resource":"unselected"`, 1)
+	w := httptest.NewRecorder()
+	receiver.Events(w, f.request(`{"events":[`+raw+`]}`))
+	if w.Code != http.StatusNoContent {
+		t.Fatalf("status %d: %s", w.Code, w.Body.String())
+	}
+	var count int
+	if err := f.pool.QueryRow(context.Background(), "SELECT COUNT(*) FROM audit_inbox WHERE cluster_id=$1", f.cluster).Scan(&count); err != nil || count != 0 {
+		t.Fatalf("queued %d: %v", count, err)
+	}
+}
+
+func TestAcceptedBatchSurvivesPolicyRemoval(t *testing.T) {
+	f := database(t)
+	ctx := context.Background()
+	w := httptest.NewRecorder()
+	NewReceiver(f.st, 5).Events(w, f.request(`{"events":[`+string(rawEvent("accepted-before-removal"))+`]}`))
+	if w.Code != 202 {
+		t.Fatalf("status %d: %s", w.Code, w.Body.String())
+	}
+	if _, err := f.pool.Exec(ctx, `DELETE FROM runtime_policies WHERE id=$1`, "scope-"+f.cluster); err != nil {
+		t.Fatal(err)
+	}
+	worked, err := f.st.ProcessAuditBatch(ctx, func(ctx context.Context, b store.AuditBatch) error { return Process(ctx, f.engine, b) })
+	if err != nil || !worked {
+		t.Fatalf("process %v %v", worked, err)
+	}
+	if n, _, _ := f.counts(t); n != 1 {
+		t.Fatalf("accepted events persisted: %d", n)
 	}
 }

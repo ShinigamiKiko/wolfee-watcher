@@ -105,34 +105,8 @@ func (s *Server) handleAnomalyIngest(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, "id required")
 		return
 	}
-	kind, _ := ev["kind"].(string)
-	ts := time.Now()
-	if raw, ok := ev["ts"].(string); ok {
-		for _, layout := range []string{time.RFC3339Nano, time.RFC3339} {
-			if t, err := time.Parse(layout, raw); err == nil {
-				ts = t
-				break
-			}
-		}
-	}
-	data, err := json.Marshal(ev)
-	if err != nil {
-		writeJSONError(w, http.StatusBadRequest, "encode event")
-		return
-	}
-	var id int64
-	err = s.pool.QueryRow(r.Context(),
-		`INSERT INTO anomaly_events (ts, kind, data, ext_id)
- VALUES ($1, $2, $3, $4)
- ON CONFLICT (ext_id) DO UPDATE SET data = EXCLUDED.data
- RETURNING id`,
-		ts, kind, data, extID,
-	).Scan(&id)
-	if err != nil {
-		writeJSONError(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	json.NewEncoder(w).Encode(map[string]any{"id": strconv.FormatInt(id, 10)})
+	// UI-derived events are transient. Authoritative detections arrive from the sensor consumer.
+	json.NewEncoder(w).Encode(map[string]any{"id": extID, "persisted": false})
 }
 
 func (s *Server) handleAnomaliesSilent(w http.ResponseWriter, r *http.Request) {

@@ -86,7 +86,7 @@ func handleAlertLog(st *store.Store, w http.ResponseWriter, r *http.Request) {
 			ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
 			defer cancel()
 			st.EnsureClusterCached(cl)
-			if err := st.Cluster(cl).InsertAlerts(ctx, persist); err != nil {
+			if err := st.Cluster(cl).InsertPolicyAlerts(ctx, persist); err != nil {
 				slog.Error("alerts_persist_failed", "component", "kvisior/alert-log", "count", len(persist), "error", err)
 				http.Error(w, `{"error":"persist failed"}`, http.StatusInternalServerError)
 				return

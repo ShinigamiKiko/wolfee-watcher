@@ -3,7 +3,6 @@ package push
 import (
 	"context"
 	"encoding/json"
-	"log/slog"
 	"net/http"
 	"time"
 
@@ -29,22 +28,7 @@ func (h *Handler) HandleForensicEvents(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, `{"error":"ns, pod and entries required"}`, http.StatusBadRequest)
 		return
 	}
-	if h.store == nil {
-		http.Error(w, `{"error":"postgresql not configured"}`, http.StatusServiceUnavailable)
-		return
-	}
-
-	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
-	defer cancel()
-	if err := h.cluster(r).InsertForensicEvents(ctx, body.NS, body.Pod, body.Entries); err != nil {
-		slog.Error("forensic_events_insert_failed",
-			"component", "kvisior/push",
-			"namespace", body.NS,
-			"pod", body.Pod,
-			"error", err)
-		http.Error(w, `{"error":"insert failed"}`, http.StatusInternalServerError)
-		return
-	}
+	// Acknowledge legacy agents without archiving the payload.
 	w.WriteHeader(http.StatusNoContent)
 }
 

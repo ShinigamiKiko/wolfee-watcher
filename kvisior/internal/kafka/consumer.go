@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -29,16 +30,16 @@ const (
 )
 
 type Consumer struct {
-	client  *kgo.Client
-	pub     hub.Publisher
-	matcher *rules.Matcher
-	store   *store.Store
-	watch   *podwatch.Manager
+	refreshMu sync.Mutex
+	client    *kgo.Client
+	pub       hub.Publisher
+	matcher   *rules.Matcher
+	store     *store.Store
+	watch     *podwatch.Manager
 
 	debugLogs        bool
 	rulesLoaded      atomic.Bool
 	lastSyscallRules atomic.Int64
-	lastTotalRules   atomic.Int64
 	lastRulesOK      atomic.Int64
 
 	dlqTopic     string
@@ -267,6 +268,13 @@ func (c *Consumer) Run(ctx context.Context) {
 			return
 		}
 		fetches := c.client.PollRecords(ctx, 256)
+		for !fetches.Empty() && !c.refreshRules(ctx) {
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(time.Second):
+			}
+		}
 		if errs := fetches.Errors(); len(errs) > 0 {
 			for _, e := range errs {
 				if ctx.Err() == nil {
@@ -333,9 +341,9 @@ func (c *Consumer) processRecord(ctx context.Context, raw []byte) error {
 	sc := stringField(ev, "syscall")
 	ns := stringField(ev, "namespace")
 	pod := stringField(ev, "pod")
-	watched := c.watch != nil && ns != "" && pod != "" && c.watch.ShouldCapture(ns, pod, eventKindFromMap(ev, sc), sc)
+
 	matches := c.matcher.Match(ev)
-	selected := shouldPersistRuntimeEvent(sc, watched, len(matches) > 0)
+	selected := shouldPersistRuntimeEvent(sc, len(matches) > 0)
 	if selected && c.store != nil {
 		if err := c.retryWrite(ctx, "binary_event_write_failed", []any{"namespace", ns, "pod", pod}, func(wCtx context.Context) error {
 			return c.store.Cluster(clusterctx.Local()).InsertBinaryExecEvent(wCtx, json.RawMessage(raw))
@@ -371,8 +379,8 @@ func (c *Consumer) processRecord(ctx context.Context, raw []byte) error {
 	return nil
 }
 
-func shouldPersistRuntimeEvent(syscall string, watched, matchesPolicy bool) bool {
-	return rules.IsBinaryExec(syscall) || watched || matchesPolicy
+func shouldPersistRuntimeEvent(syscall string, matchesPolicy bool) bool {
+	return rules.IsBinaryExec(syscall) || matchesPolicy
 }
 
 func stringField(ev map[string]any, key string) string {
@@ -412,13 +420,15 @@ func (c *Consumer) retryWrite(ctx context.Context, what string, attrs []any, wri
 	}
 }
 
-func (c *Consumer) refreshRules(ctx context.Context) {
+func (c *Consumer) refreshRules(ctx context.Context) bool {
+	c.refreshMu.Lock()
+	defer c.refreshMu.Unlock()
 	if c.store == nil {
-		return
+		return false
 	}
 	rCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	rows, err := c.store.LoadRules(rCtx)
+	syscallRules, err := c.store.LoadRuntimeRules(rCtx)
 	if err != nil {
 		stale := c.RulesStaleFor()
 		if stale >= rulesStaleWarnAfter {
@@ -428,43 +438,26 @@ func (c *Consumer) refreshRules(ctx context.Context) {
 				"syscall_rules", c.lastSyscallRules.Load(),
 				"error", err,
 				"impact", "disabled_or_deleted_policies_still_enforced")
-			return
+			return false
 		}
 		slog.Warn("rules_load_failed",
 			"component", "kvisior/kafka",
 			"error", err)
-		return
+		return false
 	}
 
-	var syscallRules []rules.Rule
-	for _, r := range rows {
-		var base struct {
-			DetType string `json:"detType"`
-		}
-		if json.Unmarshal(r.Data, &base) != nil {
-			continue
-		}
-		switch base.DetType {
-		case "Syscall", "Binary", "LSM", "Tracepoint", "":
-			var rule rules.Rule
-			if json.Unmarshal(r.Data, &rule) == nil {
-				syscallRules = append(syscallRules, rule)
-			}
-		}
-	}
 	c.matcher.Replace(syscallRules)
 	c.lastRulesOK.Store(time.Now().UnixNano())
 	firstLoad := !c.rulesLoaded.Swap(true)
 	prevSyscall := c.lastSyscallRules.Swap(int64(len(syscallRules)))
-	prevTotal := c.lastTotalRules.Swap(int64(len(rows)))
-	changed := prevSyscall != int64(len(syscallRules)) || prevTotal != int64(len(rows))
+	changed := prevSyscall != int64(len(syscallRules))
 	if firstLoad || changed || c.debugLogs {
 		slog.Info("rules_refreshed",
 			"component", "kvisior/kafka",
 			"syscall_rules", len(syscallRules),
-			"total_policies", len(rows),
 			"changed", changed)
 	}
+	return true
 }
 
 func eventTime(ev map[string]any) time.Time {

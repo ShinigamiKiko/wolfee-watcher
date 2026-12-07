@@ -1,6 +1,8 @@
+import { startPageReads } from './data/pageReads.mjs';
 import './styles/main.scss';
+import { usePerms } from './context/PermissionsContext';
 
-import { lazy, Suspense } from 'react';
+import { lazy, Suspense, useEffect } from 'react';
 import { BrowserRouter, Routes, Route, Navigate } from 'react-router-dom';
 import { ForensicOverviewProvider } from './pages/forensics/OverviewProvider';
 import { Topbar } from './components/Topbar';
@@ -19,8 +21,10 @@ import { Login } from './pages/Login';
 
 const RELOAD_KEY = 'kvisior.chunk-reload';
 
-const page = (load, name) =>
-  lazy(() =>
+const pageModules = [];
+const page = (load, name) => {
+  pageModules.push(load);
+  return lazy(() =>
     load()
       .then(m => {
         try {
@@ -39,6 +43,7 @@ const page = (load, name) =>
         throw err;
       }),
   );
+};
 
 const Dashboard = page(() => import('./pages/Dashboard'), 'Dashboard');
 const Violations = page(() => import('./pages/violations'), 'Violations');
@@ -64,6 +69,8 @@ const Lsm = page(() => import('./pages/lsm'), 'Lsm');
 const RBAC = page(() => import('./pages/rbac'), 'RBAC');
 const Settings = page(() => import('./pages/Settings'), 'Settings');
 
+const initialPageReads = ['/anomaly/api/stats'];
+
 function AuthedShell() {
   return (
     <ClusterProvider>
@@ -73,7 +80,19 @@ function AuthedShell() {
 }
 
 function ClusteredShell() {
+  const { me, role } = usePerms();
   const { current } = useClusters();
+  useEffect(
+    () =>
+      startPageReads(
+        initialPageReads,
+        {
+          headers: { 'X-Cluster-ID': current },
+        },
+        pageModules,
+      ),
+    [current, me?.id, role],
+  );
   return (
     <BridgeProvider key={current}>
       <ForensicOverviewProvider>

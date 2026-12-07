@@ -11,7 +11,8 @@ from history import WORKER, FAIR_BATCH_SQL, destination_sql, source_sql
 class HistoryRetryTest(unittest.TestCase):
     def test_history_import_and_recent_selection_configuration(self):
         sql = destination_sql()
-        self.assertIn("doc->>'op',doc->>'snapped_at')", sql)
+        self.assertNotIn("WHEN 'forensic_events' THEN", sql)
+        self.assertIn("WHEN b.kind = 'forensic_events' THEN NULL", FAIR_BATCH_SQL)
         self.assertNotIn("(doc->>'snapped_at')::timestamptz", sql)
         self.assertIn("IN ('apilog','audit-log')", sql)
         self.assertIn("ORDER BY revision LIMIT 100", FAIR_BATCH_SQL)

@@ -63,6 +63,7 @@ var Grants = map[string][]TableGrant{
 	},
 
 	RoleAnomaly: {
+		{"runtime_policies", "SELECT"},
 		{"anomaly_delivery_outbox", "SELECT, INSERT, DELETE, UPDATE (id)"}, // SELECT FOR UPDATE locks rows before delivery.
 		{"integrations", "SELECT, INSERT, UPDATE, DELETE"},
 		{"network_baselines", "SELECT, INSERT, UPDATE"},

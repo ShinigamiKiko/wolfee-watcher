@@ -12,7 +12,6 @@ TABLES = {
     "audit_events": ("id", "ts user kind ns resource data"),
     "anomaly_events": ("id", "ts kind data silenced_at ext_id"),
     "audit_runs": ("id", "tool run_id status started_at done_at created_at data"),
-    "forensic_events": ("id", "ts ns pod path op size mtime sha256 snapped_at"),
     "kvisior_violations": ("id", "ts vtype rule_id rule_name sev namespace pod fingerprint data state state_expires_at state_changed_at last_seen"),
     "honeypot_events": ("namespace honeypot event_id", "ts data created_at"),
     "image_histories": ("image", "updated_at data"),
@@ -35,22 +34,44 @@ def source_sql():
       data jsonb NOT NULL, PRIMARY KEY(kind,identity));
     CREATE INDEX IF NOT EXISTS edge_export_batch ON edge_export.pending(revision);
     CREATE TABLE IF NOT EXISTS edge_export.seeded(kind text PRIMARY KEY);
+    CREATE TABLE IF NOT EXISTS edge_export.policy_cutover (
+      singleton boolean PRIMARY KEY CHECK(singleton), revision bigint NOT NULL);
+    INSERT INTO edge_export.policy_cutover VALUES(true,nextval('edge_export.revision')) ON CONFLICT DO NOTHING;
+    CREATE TABLE IF NOT EXISTS edge_export.selected_identity (
+      kind text NOT NULL, identity jsonb NOT NULL, PRIMARY KEY(kind,identity));
+    GRANT SELECT ON edge_export.policy_cutover TO ww_ui;
     GRANT USAGE ON SCHEMA edge_export TO ww_ui;
     GRANT SELECT, DELETE ON edge_export.pending TO ww_ui;
+    DROP TRIGGER IF EXISTS edge_export_result ON public.forensic_events;
     """
     for table, (key, _) in TABLES.items():
         def key_expr(record):
             return "jsonb_build_array(" + ",".join(record + "." + quoted(c) for c in key.split()) + ")"
+        gate = ""
+        if table in {"audit_events", "alerts", "anomaly_events", "kvisior_violations", "honeypot_events"}:
+            gate = f"""
+            IF TG_OP='DELETE' THEN
+              DELETE FROM edge_export.selected_identity WHERE kind='{table}' AND identity={key_expr('OLD')};
+              RETURN NULL;
+            ELSIF TG_OP='INSERT' THEN
+              INSERT INTO edge_export.selected_identity VALUES ('{table}',{key_expr('NEW')}) ON CONFLICT DO NOTHING;
+            ELSIF NOT EXISTS (SELECT 1 FROM edge_export.selected_identity
+                              WHERE kind='{table}' AND identity={key_expr('NEW')}) THEN
+              RETURN NULL;
+            END IF;
+            """
+        operations = "INSERT OR UPDATE OR DELETE" if gate else "INSERT OR UPDATE"
         sql += f"""
         CREATE OR REPLACE FUNCTION edge_export.enqueue_{table}() RETURNS trigger
         LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
         BEGIN
+          {gate}
           INSERT INTO edge_export.pending(kind,identity,data)
           VALUES ('{table}',{key_expr('NEW')},to_jsonb(NEW))
           ON CONFLICT(kind,identity) DO UPDATE SET data=excluded.data, revision=excluded.revision;
           RETURN NULL;
         END $$;
-        CREATE OR REPLACE TRIGGER edge_export_result AFTER INSERT OR UPDATE ON public.{table}
+        CREATE OR REPLACE TRIGGER edge_export_result AFTER {operations} ON public.{table}
             FOR EACH ROW EXECUTE FUNCTION edge_export.enqueue_{table}();
         """
     sql += """
@@ -70,6 +91,10 @@ def source_sql():
     # Reapplying must not replace newer pending versions with an older snapshot.
     sql += "COMMIT; CREATE INDEX CONCURRENTLY IF NOT EXISTS edge_export_kind_revision ON edge_export.pending(kind, revision DESC);"
     for table, (key, _) in TABLES.items():
+        # Pre-upgrade telemetry has no reliable evidence of policy selection.
+        # New selected rows arrive through the trigger, regardless of seeding.
+        if table in {"audit_events", "alerts", "anomaly_events", "kvisior_violations", "honeypot_events"}:
+            continue
         keycols = ",".join("t." + quoted(c) for c in key.split())
         sql += f"""
         WITH first_seed AS (
@@ -87,6 +112,7 @@ def source_sql():
         INSERT INTO edge_export.pending(kind,identity,data)
         SELECT 'binary_exec_events',jsonb_build_array(t.event_id),to_jsonb(t) FROM public.runtime_events t
         WHERE t.ts > now() - interval '24 hours'
+          AND t.data->>'syscall' IN ('execve','execveat')
           AND coalesce(t.data->>'namespace','') <> '' AND coalesce(t.data->>'pod','') <> ''
           AND EXISTS (SELECT 1 FROM first_seed)
         ON CONFLICT(kind,identity) DO NOTHING;
@@ -108,6 +134,7 @@ def destination_sql():
       SELECT revision,target_id INTO previous,dst_id FROM edge_import.receipts
         WHERE kind=k AND identity=identity_key FOR UPDATE;
       IF previous >= rev THEN RETURN; END IF;
+      IF k = 'forensic_events' THEN RETURN; END IF;
       CASE k
     """
     for table, (key, fields) in TABLES.items():
@@ -120,7 +147,6 @@ def destination_sql():
             matched = {
                 "anomaly_events": "ext_id=doc->>'ext_id'",
                 "kvisior_violations": "fingerprint=nullif(doc->>'fingerprint','')",
-                "forensic_events": "(ns,pod,path,op,snapped_at)=(doc->>'ns',doc->>'pod',doc->>'path',doc->>'op',doc->>'snapped_at')",
             }
             if table in matched:
                 sql += f" IF dst_id IS NULL THEN SELECT id INTO dst_id FROM public.{table} WHERE cluster_id='k8s-test' AND {matched[table]}; END IF;\n"
@@ -138,10 +164,18 @@ def destination_sql():
             conflict = ["id", "ts"]
         mutable = [c for c in columns if c not in conflict]
         assignments = ",".join(f"{quoted(c)}=excluded.{quoted(c)}" for c in mutable)
+        update_filter = ""
+        if table == "image_scans":
+            update_filter = """WHERE (EXCLUDED.scanned_at >= image_scans.scanned_at
+		        OR (image_scans.data->>'status' = 'error' AND EXCLUDED.data->>'status' = 'done'))
+		   AND (COALESCE(image_scans.data->>'status','done') <> 'done'
+		        OR COALESCE(EXCLUDED.data->>'status','done') = 'done')
+		   AND (EXCLUDED.scanned_at, EXCLUDED.data) IS DISTINCT FROM (image_scans.scanned_at, image_scans.data)"""
         sql += f"""
           INSERT INTO public.{table} ({colnames})
           SELECT {','.join(select)} FROM jsonb_populate_record(NULL::public.{table},{payload}) r
-          ON CONFLICT ({','.join(map(quoted, conflict))}) DO UPDATE SET {assignments};
+          ON CONFLICT ({','.join(map(quoted, conflict))}) DO UPDATE SET {assignments}
+          {update_filter};
         """
         if table == "audit_events":
             sql += """PERFORM pg_advisory_xact_lock_shared(hashtext('k8s-test'),floor(extract(epoch from (doc->>'ts')::timestamptz)/3600)::int);
@@ -205,7 +239,7 @@ FAIR_BATCH_SQL = """WITH oldest AS MATERIALIZED (
  WHERE kind='binary_exec_events' ORDER BY revision LIMIT 100
 ), recent AS MATERIALIZED (
  __RECENT_QUERIES__
-)
+), batch AS (
 SELECT kind,identity,revision,data FROM oldest
 UNION ALL
 SELECT b.kind,b.identity,b.revision,b.data FROM binary_oldest b
@@ -214,6 +248,13 @@ UNION ALL
 SELECT r.kind,r.identity,r.revision,r.data FROM recent r
 WHERE NOT EXISTS (SELECT 1 FROM oldest o WHERE o.kind=r.kind AND o.identity=r.identity)
   AND NOT EXISTS (SELECT 1 FROM binary_oldest b WHERE b.kind=r.kind AND b.identity=r.identity)
+ )
+SELECT b.kind,b.identity,b.revision,
+  CASE WHEN b.kind = 'forensic_events' THEN NULL
+       WHEN b.revision > c.revision OR b.kind IN ('audit_runs','image_histories','image_scans','snapshot_cache')
+        OR (b.kind='binary_exec_events' AND b.data#>>'{data,syscall}' IN ('execve','execveat'))
+       THEN b.data END AS data
+FROM batch b CROSS JOIN edge_export.policy_cutover c
 """.replace("__RECENT_QUERIES__", _RECENT_QUERIES)
 
 WORKER = r"""set -u
@@ -231,7 +272,7 @@ BEGIN;
 SELECT pg_advisory_xact_lock(672143381);
 CREATE TEMP TABLE incoming(kind text,identity jsonb,revision bigint,data jsonb) ON COMMIT DROP;
 \copy incoming from '/work/batch' with csv
-SELECT edge_import.receive_checked(kind,identity,revision,data) FROM incoming ORDER BY revision;
+SELECT edge_import.receive_checked(kind,identity,revision,data) FROM incoming WHERE data IS NOT NULL ORDER BY revision;
 COMMIT;
 DEST
   then

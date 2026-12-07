@@ -36,7 +36,6 @@ spec:
             - "-addr=0.0.0.0:9090"
             - "-containerd-root=/host-containerd"
             {{- if .Values.forensicWatcher.archiveContainerLogs }}
-            - "-pod-logs-root=/host-pod-logs"
             {{- end }}
           ports:
             - name: api
@@ -55,8 +54,6 @@ spec:
               value: "http://kvisior-ui.{{ include "kvisior.namespace" . }}.svc.cluster.local:80"
             - name: INTERNAL_PUSH_SECRET
               value: {{ .Values.global.internalPushSecret | quote }}
-            - name: LOG_EXCLUDE_NAMESPACES
-              value: {{ .Values.forensicWatcher.logExcludeNamespaces | default "" | quote }}
             - name: FORENSIC_STATE_DIR
               value: /var/lib/forensic-watcher
           volumeMounts:
@@ -67,9 +64,6 @@ spec:
               mountPath: /run/containerd
               readOnly: true
               mountPropagation: HostToContainer
-            - name: pod-logs
-              mountPath: /host-pod-logs
-              readOnly: true
             - name: forensic-state
               mountPath: /var/lib/forensic-watcher
           readinessProbe:
@@ -104,10 +98,6 @@ spec:
         - name: containerd-run
           hostPath:
             path: /run/containerd
-            type: Directory
-        - name: pod-logs
-          hostPath:
-            path: /var/log/pods
             type: Directory
         - name: forensic-state
           hostPath:

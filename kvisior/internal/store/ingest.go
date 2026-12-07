@@ -25,6 +25,31 @@ type IncomingAlert struct {
 	Data        json.RawMessage
 }
 
+// Push alerts carry the policy identifier assigned by the detecting service.
+func (c *Scoped) InsertPolicyAlerts(ctx context.Context, alerts []IncomingAlert) error {
+	tx, err := c.s.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+	scope := *c
+	scope.tx = tx
+	selected := make([]IncomingAlert, 0, len(alerts))
+	for _, alert := range alerts {
+		var active bool
+		if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM runtime_policies WHERE enabled AND id=$1 AND COALESCE(active_from,updated_at) <= $2)`, alert.RuleID, alert.Timestamp).Scan(&active); err != nil {
+			return err
+		}
+		if active {
+			selected = append(selected, alert)
+		}
+	}
+	if err := scope.InsertAlerts(ctx, selected); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
+}
+
 func (c *Scoped) InsertAlerts(ctx context.Context, alerts []IncomingAlert) error {
 	if len(alerts) == 0 {
 		return nil

@@ -1,7 +1,8 @@
+import { pageFetch } from '../../data/pageReads.mjs';
 import { actingHeaders } from '../../context/PermissionsContext';
 
 export async function apiJSON(path, opts = {}) {
-  const res = await fetch(path, {
+  const res = await pageFetch(path, {
     ...opts,
     credentials: 'same-origin',
     headers: actingHeaders({

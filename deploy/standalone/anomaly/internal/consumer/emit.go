@@ -67,8 +67,10 @@ func (c *Consumer) emit(ctx context.Context, a *AnomalyEvent, extID string) erro
 
 	alert := alertspkg.AlertLog{
 		DeliveryID:  extID,
+		Timestamp:   &a.Ts,
 		DetType:     "Anomaly",
 		Source:      "anomaly-detector",
+		RuleID:      a.PolicyID,
 		RuleName:    string(a.Kind),
 		Namespace:   a.SrcNamespace,
 		Target:      target,

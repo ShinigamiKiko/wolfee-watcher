@@ -145,13 +145,13 @@ func main() {
 
 	if clusterctx.Hub() {
 		slog.Info("grpc_push_disabled", "component", "kvisior/main")
-	} else if _, err := grpcserver.Start(ctx, envOr("KVISIOR_GRPC_ADDR", ":9091"), backendCfg.grpcCreds, uiBus, evHub, matcher, auditEng, st); err != nil {
+	} else if _, err := grpcserver.Start(ctx, envOr("KVISIOR_GRPC_ADDR", ":9091"), backendCfg.grpcCreds, uiBus, evHub, auditEng, st); err != nil {
 		fatal("grpc_server_failed", "error", err)
 	}
 
 	mux := http.NewServeMux()
 
-	pushH := push.New(uiBus, evHub, matcher, auditEng, st)
+	pushH := push.New(uiBus, evHub, auditEng, st)
 	pods := podindex.New(podIndexKeep)
 	pushH.SetPodIndex(ctx, pods)
 	go runPodIndex(ctx, evHub, pods)
@@ -166,6 +166,8 @@ func main() {
 	registerViolationRoutes(mux, st, authed)
 	registerAccountRoutes(mux, authMgr, st, authed)
 	registerBlockPolicies(mux, st, authed, fed)
+	drainTerminals := registerPodTerminal(ctx, mux, authMgr, fed)
+	defer drainTerminals()
 	if st != nil {
 		registerStoreRoutes(mux, st, auditEng, authed)
 	}

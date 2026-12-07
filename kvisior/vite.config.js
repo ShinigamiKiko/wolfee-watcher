@@ -1,5 +1,6 @@
 import { defineConfig } from 'vite';
 import react from '@vitejs/plugin-react';
+import { gzipSync } from 'node:zlib';
 
 const devHub = process.env.KVISIOR_DEV_HUB;
 const hubPrefixes = ['/v1/', '/auth/', '/api/', '/sensor/', '/sentry/', '/anomaly/', '/audit/', '/scanner/', '/honey/'];
@@ -12,7 +13,27 @@ export default defineConfig({
       },
     },
   },
-  plugins: [react()],
+  plugins: [
+    react(),
+    {
+      name: 'precompress-ui-assets',
+      apply: 'build',
+      enforce: 'post',
+      generateBundle: {
+        order: 'post',
+        handler(_, bundle) {
+          for (const entry of Object.values(bundle)) {
+            if (!/\.(js|css)$/.test(entry.fileName)) continue;
+            const source = entry.type === 'chunk' ? entry.code : entry.source;
+            const gzip = gzipSync(source);
+            if (gzip.length < Buffer.byteLength(source)) {
+              this.emitFile({ type: 'asset', fileName: entry.fileName + '.gz', source: gzip });
+            }
+          }
+        },
+      },
+    },
+  ],
   build: {
     rollupOptions: {
       output: {

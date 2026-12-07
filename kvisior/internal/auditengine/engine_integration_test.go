@@ -47,6 +47,17 @@ func database(t *testing.T) *fixture {
 	if err := st.EnsureCluster(ctx, f.cluster); err != nil {
 		t.Fatal(err)
 	}
+	policyID := "scope-" + f.cluster
+	_, err = pool.Exec(context.Background(), `INSERT INTO runtime_policies(id,data,updated_at)
+	VALUES($1,'{"detType":"Audit","auditChecks":["pod-create","pod-delete","secret-delete","exec-pod","vwh-update","mwh-update"]}',NOW()-interval '30 days')`, policyID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if _, err := pool.Exec(context.Background(), `DELETE FROM runtime_policies WHERE id=$1`, policyID); err != nil {
+			t.Error(err)
+		}
+	})
 	t.Cleanup(func() {
 		for _, table := range []string{"audit_ingest_state", "audit_thresholds", "audit_events", "audit_violations", "alerts", "kvisior_violations", "clusters"} {
 			column := "cluster_id"
@@ -80,7 +91,7 @@ func (f *fixture) counts(t *testing.T, events, hits, alerts int) {
 	}
 }
 func event(id string) auditrules.Event {
-	return auditrules.Event{ID: id, Timestamp: time.Now().UTC(), Kind: auditrules.KindCreate, Resource: "configmaps", Namespace: "prod", Name: "api", User: "alice"}
+	return auditrules.Event{ID: id, Timestamp: time.Now().UTC(), Kind: auditrules.KindCreate, Resource: "pods", Namespace: "prod", Name: "api", User: "alice"}
 }
 func rawEvent(ev auditrules.Event) json.RawMessage { raw, _ := json.Marshal(ev); return raw }
 func eachRule() auditrules.Rule {

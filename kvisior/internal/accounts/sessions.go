@@ -2,7 +2,9 @@ package accounts
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
+	"fmt"
 	"strings"
 	"time"
 
@@ -38,6 +40,11 @@ func (s *Store) VerifyPassword(ctx context.Context, username, password string) (
 	if !userFound || bcryptErr != nil {
 		return User{}, errors.New("invalid credentials")
 	}
+	// bcrypt's public salt identifies the credential generation; the verifier
+	// itself never leaves the account store.
+	if len(hash) == 60 {
+		u.TerminalSubject = fmt.Sprintf("%x", sha256.Sum256([]byte(u.ID+":"+hash[:29])))
+	}
 	u.EffectiveRole = authz.EffectiveRole(u.Role, u.GroupRole)
 	return u, nil
 }
@@ -60,7 +67,12 @@ func (s *Store) SetPassword(ctx context.Context, userID, newPassword string) err
 	if err != nil {
 		return err
 	}
-	tag, err := s.pool.Exec(ctx,
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+	tag, err := tx.Exec(ctx,
 		`UPDATE admin_users SET password_hash = $1 WHERE id = $2`, string(h), userID)
 	if err != nil {
 		return err
@@ -69,8 +81,10 @@ func (s *Store) SetPassword(ctx context.Context, userID, newPassword string) err
 		return errors.New("user not found")
 	}
 
-	_, _ = s.pool.Exec(ctx, `DELETE FROM admin_sessions WHERE user_id = $1`, userID)
-	return nil
+	if _, err = tx.Exec(ctx, `DELETE FROM admin_sessions WHERE user_id = $1`, userID); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
 }
 
 func (s *Store) ChangePassword(ctx context.Context, username, current, newPassword string) error {
@@ -91,7 +105,7 @@ type Session struct {
 
 const maxSessionTTL = 24 * time.Hour
 
-func (s *Store) CreateSession(ctx context.Context, userID string, ttl time.Duration) (Session, error) {
+func (s *Store) CreateSession(ctx context.Context, userID, credential string, ttl time.Duration) (Session, error) {
 	if ttl <= 0 {
 		ttl = 12 * time.Hour
 	}
@@ -103,39 +117,33 @@ func (s *Store) CreateSession(ctx context.Context, userID string, ttl time.Durat
 	var sess Session
 	err := s.pool.QueryRow(ctx, `
 		INSERT INTO admin_sessions (id, user_id, expires_at)
-		VALUES ($1, $2, $3)
-		RETURNING id, user_id, created_at, expires_at, last_seen_at`,
-		id, userID, expires,
+		SELECT $1,id,$3 FROM admin_users WHERE id=$2 AND length(password_hash)=60
+          AND encode(sha256(convert_to(id || ':' || left(password_hash,29),'UTF8')),'hex')=$4 FOR SHARE
+        RETURNING id, user_id, created_at, expires_at, last_seen_at`,
+		id, userID, expires, credential,
 	).Scan(&sess.ID, &sess.UserID, &sess.CreatedAt, &sess.ExpiresAt, &sess.LastSeenAt)
 	return sess, err
 }
 
 func (s *Store) LookupSession(ctx context.Context, id string) (User, error) {
-	var userID string
-	var expires time.Time
-	err := s.pool.QueryRow(ctx,
-		`SELECT user_id, expires_at FROM admin_sessions WHERE id = $1`, id,
-	).Scan(&userID, &expires)
-	if err != nil {
-		return User{}, errors.New("session not found")
-	}
-	if time.Now().After(expires) {
-		_, _ = s.pool.Exec(ctx, `DELETE FROM admin_sessions WHERE id = $1`, id)
-		return User{}, errors.New("session not found")
-	}
-	_, _ = s.pool.Exec(ctx,
-		`UPDATE admin_sessions SET last_seen_at = NOW() WHERE id = $1`, id)
 	var u User
-	err = s.pool.QueryRow(ctx, `
-		SELECT u.id, u.username, u.email, u.full_name, u.role, u.created_at,
-		       COALESCE(u.group_id, ''), COALESCE(g.name, ''), COALESCE(g.role, '')
-		FROM admin_users u
-		LEFT JOIN admin_groups g ON g.id = u.group_id
-		WHERE u.id = $1`, userID,
+	err := s.pool.QueryRow(ctx, `
+        WITH active AS (
+           UPDATE admin_sessions SET last_seen_at=NOW()
+           WHERE id=$1 AND expires_at>NOW() RETURNING user_id
+        ), expired AS (
+           DELETE FROM admin_sessions WHERE id=$1 AND expires_at<=NOW()
+        )
+        SELECT u.id, u.username, u.email, u.full_name, u.role, u.created_at,
+		       COALESCE(u.group_id, ''), COALESCE(g.name, ''), COALESCE(g.role, ''),
+		       CASE WHEN length(u.password_hash) = 60 THEN
+		         encode(sha256(convert_to(u.id || ':' || left(u.password_hash,29), 'UTF8')), 'hex') ELSE '' END
+		FROM active JOIN admin_users u ON u.id=active.user_id
+		LEFT JOIN admin_groups g ON g.id = u.group_id`, id,
 	).Scan(&u.ID, &u.Username, &u.Email, &u.FullName, &u.Role, &u.CreatedAt,
-		&u.GroupID, &u.GroupName, &u.GroupRole)
+		&u.GroupID, &u.GroupName, &u.GroupRole, &u.TerminalSubject)
 	if err != nil {
-		return User{}, errors.New("session user missing")
+		return User{}, errors.New("session not found")
 	}
 	u.EffectiveRole = authz.EffectiveRole(u.Role, u.GroupRole)
 	return u, nil

@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/wolfee-watcher/kvisior/internal/rules"
+	"github.com/wolfee-watcher/pkg/alerts/runtimepolicy"
 	"log/slog"
 	"sync"
 	"time"
@@ -88,7 +90,7 @@ func Fingerprint(cluster, ruleID, ns, pod string, nodes ...string) string {
 }
 
 const writeViolationSQL = `INSERT INTO kvisior_violations(cluster_id,vtype,rule_id,rule_name,sev,namespace,pod,fingerprint,data,last_seen)
-		 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,NOW())
+		 SELECT $1,$2,$3,$4,$5,$6,$7,$8,$9,NOW() WHERE $2 NOT IN ('build','deploy') OR EXISTS (SELECT 1 FROM runtime_policies WHERE enabled AND id=$3 AND lower(det_type)=lower($2))
 		 ON CONFLICT (cluster_id,fingerprint) WHERE fingerprint != '' DO UPDATE SET
 		    data      = EXCLUDED.data,
 		    last_seen = NOW(),
@@ -356,7 +358,12 @@ func (c *Scoped) UpsertImageScan(ctx context.Context, image string, scannedAt ti
 		 ON CONFLICT (cluster_id, image) DO UPDATE SET
 		    scanned_at = EXCLUDED.scanned_at,
 		    data       = EXCLUDED.data,
-		    updated_at = NOW()`,
+		    updated_at = NOW()
+		 WHERE (EXCLUDED.scanned_at >= image_scans.scanned_at
+		        OR (image_scans.data->>'status' = 'error' AND EXCLUDED.data->>'status' = 'done'))
+		   AND (COALESCE(image_scans.data->>'status','done') <> 'done'
+		        OR COALESCE(EXCLUDED.data->>'status','done') = 'done')
+		   AND (EXCLUDED.scanned_at, EXCLUDED.data) IS DISTINCT FROM (image_scans.scanned_at, image_scans.data)`,
 		c.id, image, scannedAt, data)
 	return err
 }
@@ -554,11 +561,6 @@ func (s *Store) listJSONBlobs(ctx context.Context, query string, args ...any) ([
 	return out, rows.Err()
 }
 
-type RuleRow struct {
-	ID   string          `json:"id"`
-	Data json.RawMessage `json:"data"`
-}
-
 type PodWatchSelection struct {
 	Syscalls    []string `json:"syscalls"`
 	LSMHooks    []string `json:"lsm_hooks"`
@@ -714,22 +716,22 @@ func (c *Scoped) HiddenHoneypotEvents(ctx context.Context, ns, honeypot string) 
 	return ids, rows.Err()
 }
 
-func (s *Store) LoadRules(ctx context.Context) ([]RuleRow, error) {
-	rows, err := s.pool.Query(ctx,
-		`SELECT id, data FROM runtime_policies WHERE enabled = TRUE ORDER BY id`,
-	)
+func (s *Store) LoadRuntimeRules(ctx context.Context) ([]rules.Rule, error) {
+	if s == nil {
+		return nil, fmt.Errorf("policy storage unavailable")
+	}
+	return runtimepolicy.Load(ctx, s.pool)
+}
+
+func (c *Scoped) RuntimeMatcher(ctx context.Context) (*rules.Matcher, error) {
+	if c == nil {
+		return nil, fmt.Errorf("policy storage unavailable")
+	}
+	active, err := c.s.LoadRuntimeRules(ctx)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-
-	var out []RuleRow
-	for rows.Next() {
-		var r RuleRow
-		if err := rows.Scan(&r.ID, &r.Data); err != nil {
-			return nil, err
-		}
-		out = append(out, r)
-	}
-	return out, rows.Err()
+	m := rules.New()
+	m.Replace(active)
+	return m, nil
 }

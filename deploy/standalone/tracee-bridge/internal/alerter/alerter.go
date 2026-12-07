@@ -90,7 +90,7 @@ func (a *Alerter) Evaluate(ev *mapper.UIEvent) error {
 		Args:      ev.Args,
 	}
 	for _, r := range rules {
-		if !matcher.Matches(me, r) {
+		if ev.Ts.Before(r.ActiveFrom) || !matcher.Matches(me, r) {
 			continue
 		}
 		fp := strings.Join([]string{"rt", r.ID, ev.Node, ev.Namespace, ev.Pod, ev.Syscall}, "|")
@@ -130,6 +130,7 @@ func (a *Alerter) Evaluate(ev *mapper.UIEvent) error {
 		}
 		id := sha256.Sum256(append([]byte(r.ID+"\x00"), payload...))
 		al := alertspkg.AlertLog{
+			Timestamp:   &ev.Ts,
 			DeliveryID:  fmt.Sprintf("%x", id[:]),
 			DetType:     detType,
 			Source:      sourceTag,
@@ -169,9 +170,9 @@ func (a *Alerter) persist(al alertspkg.AlertLog) {
 	_, err := a.pool.Exec(ctx, `
 		INSERT INTO alerts
 		  (source, det_type, rule_id, rule_name, severity, namespace, target, syscall, detail, fingerprint, data)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
+		SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11 WHERE EXISTS (SELECT 1 FROM runtime_policies WHERE enabled AND alert_only AND id=$3 AND COALESCE(active_from,updated_at) <= $12)`,
 		al.Source, al.DetType, al.RuleID, al.RuleName, al.Severity, al.Namespace,
-		al.Target, al.Syscall, al.Detail, al.Fingerprint, al.Data,
+		al.Target, al.Syscall, al.Detail, al.Fingerprint, al.Data, al.Timestamp,
 	)
 	if err != nil {
 		log.Printf("[alerter] fallback persist error: %v", err)
@@ -197,7 +198,7 @@ func (a *Alerter) refresh(ctx context.Context) error {
 	loadCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	rows, err := a.pool.Query(loadCtx, `
-		SELECT data FROM runtime_policies
+		SELECT data, COALESCE(active_from,updated_at) FROM runtime_policies
 		WHERE alert_only = TRUE
 		  AND enabled    = TRUE
 		  AND (det_type IS NULL OR det_type IN ('', 'Runtime', 'Syscall', 'Binary', 'LSM', 'Tracepoint'))`)
@@ -208,13 +209,15 @@ func (a *Alerter) refresh(ctx context.Context) error {
 	var fresh []matcher.Rule
 	for rows.Next() {
 		var raw []byte
-		if err := rows.Scan(&raw); err != nil {
+		var activeFrom time.Time
+		if err := rows.Scan(&raw, &activeFrom); err != nil {
 			continue
 		}
 		var r matcher.Rule
 		if err := json.Unmarshal(raw, &r); err != nil {
 			continue
 		}
+		r.ActiveFrom = activeFrom
 		fresh = append(fresh, r)
 	}
 	if err := rows.Err(); err != nil {

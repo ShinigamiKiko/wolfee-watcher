@@ -236,6 +236,38 @@ export const AUDIT_CHECKS = [
   },
 
   {
+    id: 'get-secrets',
+    group: 'Reads',
+    label: 'Get secrets',
+    desc: 'Collect Kubernetes API get operations on secrets',
+    kind: 'get',
+    resource: 'secrets',
+  },
+  {
+    id: 'list-secrets',
+    group: 'Reads',
+    label: 'List secrets',
+    desc: 'Collect Kubernetes API list operations on secrets',
+    kind: 'list',
+    resource: 'secrets',
+  },
+  {
+    id: 'get-pods',
+    group: 'Reads',
+    label: 'Get pods',
+    desc: 'Collect Kubernetes API get operations on pods',
+    kind: 'get',
+    resource: 'pods',
+  },
+  {
+    id: 'list-pods',
+    group: 'Reads',
+    label: 'List pods',
+    desc: 'Collect Kubernetes API list operations on pods',
+    kind: 'list',
+    resource: 'pods',
+  },
+  {
     id: 'secret-create',
     group: 'Secrets',
     label: 'Secret created',

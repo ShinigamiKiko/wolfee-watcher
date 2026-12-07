@@ -46,6 +46,10 @@ export const AUDIT_CHECKS = [
   { id: 'job-create',        group: 'Workloads',    label: 'Job created',            desc: 'A Job was created — could be used for lateral movement or data exfil',     kind: 'create', resource: 'jobs' },
   { id: 'cronjob-create',    group: 'Workloads',    label: 'CronJob created',        desc: 'A CronJob was created — persistent scheduled execution',                   kind: 'create', resource: 'cronjobs' },
 
+  { id: 'get-secrets', group: 'Reads', label: 'Get secrets', desc: 'Collect Kubernetes API get operations on secrets', kind: 'get', resource: 'secrets' },
+  { id: 'list-secrets', group: 'Reads', label: 'List secrets', desc: 'Collect Kubernetes API list operations on secrets', kind: 'list', resource: 'secrets' },
+  { id: 'get-pods', group: 'Reads', label: 'Get pods', desc: 'Collect Kubernetes API get operations on pods', kind: 'get', resource: 'pods' },
+  { id: 'list-pods', group: 'Reads', label: 'List pods', desc: 'Collect Kubernetes API list operations on pods', kind: 'list', resource: 'pods' },
   { id: 'secret-create',    group: 'Secrets',       label: 'Secret created',         desc: 'A new Secret was created — watch for unexpected secrets in sensitive NS',  kind: 'create', resource: 'secrets' },
   { id: 'secret-delete',    group: 'Secrets',       label: 'Secret deleted',         desc: 'A Secret was deleted — potential evidence cleanup',                        kind: 'delete', resource: 'secrets' },
   { id: 'configmap-update', group: 'Secrets',       label: 'ConfigMap updated',      desc: 'A ConfigMap was modified — could inject malicious config into workloads',  kind: 'update', resource: 'configmaps' },

@@ -1,3 +1,4 @@
+import { pageFetch } from './pageReads.mjs';
 const STORAGE_KEY = 'ww.cluster';
 const DEFAULT_CLUSTER = 'default';
 
@@ -28,7 +29,7 @@ export function setCluster(id) {
 
 export function apiFetch(url, opts = {}) {
   const headers = { ...(opts.headers || {}), 'X-Cluster-ID': current };
-  return fetch(url, { credentials: 'same-origin', ...opts, headers });
+  return pageFetch(url, { credentials: 'same-origin', ...opts, headers });
 }
 
 export function sseUrl(path) {

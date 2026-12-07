@@ -1,6 +1,8 @@
 package collector
 
 import (
+	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -79,7 +81,47 @@ func New(
 	}
 }
 
+// The history poll recovers committed records. Live-only detections have no
+// database cursor and are delivered by the detector's authenticated stream.
+func (a *Aggregator) streamAnomalies(ctx context.Context) {
+	for ctx.Err() == nil {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, a.anomaly.base+"/api/events/stream", nil)
+		if err != nil {
+			return
+		}
+		client := *a.anomaly.client
+		client.Timeout = 0
+		resp, err := client.Do(req)
+		if err == nil {
+			if resp.StatusCode == http.StatusOK {
+				sc := bufio.NewScanner(resp.Body)
+				sc.Buffer(make([]byte, 16<<10), 1<<20)
+				for sc.Scan() {
+					raw, ok := bytes.CutPrefix(sc.Bytes(), []byte("data: "))
+					if !ok {
+						continue
+					}
+					var ev struct {
+						ID       string `json:"id"`
+						PolicyID string `json:"policy_id"`
+					}
+					if json.Unmarshal(raw, &ev) != nil || ev.ID == "" || !strings.Contains(ev.ID, ":") {
+						continue
+					}
+					a.hub.Publish(hub.Event{Cluster: clusterctx.Local(), Type: "anomaly_event", Data: append(json.RawMessage(nil), raw...)})
+				}
+			}
+			resp.Body.Close()
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(2 * time.Second):
+		}
+	}
+}
 func (a *Aggregator) Run(ctx context.Context) {
+	go a.streamAnomalies(ctx)
 	a.pollAnomaly(ctx)
 	a.pollSensor(ctx)
 

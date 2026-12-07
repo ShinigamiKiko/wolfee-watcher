@@ -8,6 +8,7 @@ type BuiltinRuleAddition struct {
 }
 
 var BuiltinRuleAdditions = []BuiltinRuleAddition{
+	{Version: "0028-builtin-reads", IDs: []string{"get-pods", "list-pods", "get-secrets", "list-secrets"}},
 	{Version: "0016-builtin-forwarded-spoof", IDs: []string{"forwarded-spoof"}},
 }
 
@@ -29,6 +30,7 @@ var v0013DDL = []string{
 	created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
 	updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 )`,
+	`ALTER TABLE audit_rules ADD COLUMN IF NOT EXISTS active_from timestamptz`,
 	`CREATE INDEX IF NOT EXISTS idx_audit_rules_updated ON audit_rules(updated_at)`,
 
 	`CREATE TABLE IF NOT EXISTS audit_violations (

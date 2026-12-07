@@ -1,0 +1,51 @@
+{{- $terminal := .Values.ui.terminal | default dict }}
+{{- if and .Values.ui.enabled $terminal.grants }}
+{{- $grants := $terminal.grants }}
+{{- $home := include "kvisior.namespace" . }}
+{{- $base := printf "%s-term-%s" (.Release.Name | trunc 40 | trimSuffix "-") (printf "%s/%s" $home .Release.Name | sha256sum | trunc 10) }}
+{{- $prefix := printf "wolfee-terminal:%s:%s:" $home .Release.Name }}
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata: { name: {{ $base }} }
+rules:
+  - apiGroups: [""]
+    resources: ["users"]
+    verbs: ["impersonate"]
+    resourceNames:
+    {{- range $user, $_ := $grants }}
+      {{- if not (regexMatch "^(hub|edge):[a-f0-9]{64}$" $user) }}{{ fail "terminal grants require an issuer-qualified terminal subject" }}{{ end }}
+      - {{ printf "%s%s" $prefix $user | quote }}
+    {{- end }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata: { name: {{ $base }} }
+roleRef: { apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: {{ $base }} }
+subjects:
+  - { kind: ServiceAccount, name: kvisior, namespace: {{ $home | quote }} }
+{{- $namespaces := dict }}
+{{- range $user, $list := $grants }}
+  {{- range $ns := uniq $list }}
+    {{- if or (gt (len $ns) 63) (not (regexMatch "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$" $ns)) }}{{ fail "terminal grants require explicit namespace names" }}{{ end }}
+    {{- $_ := set $namespaces $ns (append (get $namespaces $ns | default (list)) $user) }}
+  {{- end }}
+{{- end }}
+{{- range $ns,$users := $namespaces }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata: { name: {{ $base }}, namespace: {{ $ns | quote }} }
+rules:
+  - { apiGroups: [""], resources: ["pods"], verbs: ["get"] }
+  - { apiGroups: [""], resources: ["pods/exec"], verbs: ["create"] }
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: { name: {{ $base }}, namespace: {{ $ns | quote }} }
+roleRef: { apiGroup: rbac.authorization.k8s.io, kind: Role, name: {{ $base }} }
+subjects:
+  {{- range $user := $users }}
+  - { kind: User, apiGroup: rbac.authorization.k8s.io, name: {{ printf "%s%s" $prefix $user | quote }} }
+  {{- end }}
+{{- end }}
+{{- end }}
