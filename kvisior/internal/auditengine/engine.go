@@ -3,6 +3,7 @@ package auditengine
 import (
 	"context"
 	"fmt"
+	"github.com/wolfee-watcher/kvisior/internal/blockpolicy/activity"
 	"log/slog"
 	"net"
 	"sync"
@@ -29,8 +30,9 @@ var sevRank = map[string]int{
 }
 
 type LogRecord struct {
-	EventUID string           `json:"eventUid,omitempty"`
-	Event    auditrules.Event `json:"event"`
+	PolicyHits []activity.Hit   `json:"blockPolicyHits,omitempty"`
+	EventUID   string           `json:"eventUid,omitempty"`
+	Event      auditrules.Event `json:"event"`
 }
 
 type Engine struct {

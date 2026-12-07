@@ -149,3 +149,16 @@ func assertEvent(t *testing.T, events <-chan webhook.AuditEvent, kind webhook.Ev
 		t.Fatalf("timed out waiting for %s %s/%s", kind, resource, name)
 	}
 }
+
+func TestDelayedInitialAddDoesNotEmit(t *testing.T) {
+	var got []webhook.AuditEvent
+	w := New(nil, func(e webhook.AuditEvent) { got = append(got, e) })
+	w.ready.Store(true)
+	handler := w.handlers("validatingwebhookconfigurations")
+	obj := &admissionv1.ValidatingWebhookConfiguration{ObjectMeta: metav1.ObjectMeta{Name: "example"}}
+	handler.OnAdd(obj, true)
+	handler.OnAdd(obj, false)
+	if len(got) != 1 || got[0].Kind != "create" {
+		t.Fatal(got)
+	}
+}

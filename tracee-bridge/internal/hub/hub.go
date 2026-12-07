@@ -2,15 +2,16 @@ package hub
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"os"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/twmb/franz-go/pkg/kadm"
+	"github.com/twmb/franz-go/pkg/kerr"
 	"github.com/twmb/franz-go/pkg/kgo"
 	"github.com/wolfee-watcher/pkg/env"
 	"github.com/wolfee-watcher/tracee-bridge/internal/alerter"
@@ -28,6 +29,7 @@ const (
 type Hub struct {
 	mu              sync.RWMutex
 	memHistory      [][]byte
+	historyStart    int
 	ctx             context.Context
 	producer        *kgo.Client
 	historyConsumer *kgo.Client
@@ -118,23 +120,13 @@ func New(ctx context.Context, brokers []string, topic string, pgDSN string) *Hub
 		"delivery_timeout", deliveryTimeout.String(),
 		"max_buffered_records", maxBuffered)
 
-	go func() {
-		ctxC, cancel := context.WithTimeout(ctx, 10*time.Second)
-		defer cancel()
-		adm := kadm.NewClient(producer)
-		partitions := int32(env.Int("KAFKA_TOPIC_PARTITIONS", 6))
-		replicas := int16(env.Int("KAFKA_TOPIC_REPLICATION", -1))
-		if _, err := adm.CreateTopic(ctxC, partitions, replicas, nil, topic); err != nil {
-			if !strings.Contains(err.Error(), "TOPIC_ALREADY_EXISTS") {
-				slog.Warn("kafka_topic_ensure_failed",
-					"component", "tracee-bridge/hub",
-					"topic", topic,
-					"partitions", partitions,
-					"replication_factor", replicas,
-					"error", err)
-			}
-		}
-	}()
+	partitions := int32(env.Int("KAFKA_TOPIC_PARTITIONS", 6))
+	replicas := int16(env.Int("KAFKA_TOPIC_REPLICATION", -1))
+	adm := kadm.NewClient(producer)
+	go ensureTopic(ctx, adm, topic, partitions, replicas)
+	if pgDSN != "" {
+		go ensureTopic(ctx, adm, topic+"-quarantine", partitions, replicas)
+	}
 
 	backfill := env.NonNegInt("SSE_HISTORY_BACKFILL", defaultHistoryBackfill)
 	startOffset := kgo.NewOffset().AtEnd()
@@ -185,7 +177,7 @@ func New(ctx context.Context, brokers []string, topic string, pgDSN string) *Hub
 	}
 	h.pool = pool
 	h.alerter = alerter.New(ctx, pool)
-	alertClient, err := kgo.NewClient(kgo.SeedBrokers(brokers...), kgo.ConsumerGroup("tracee-bridge-alerts"), kgo.AllowAutoTopicCreation(), kgo.ConsumeTopics(topic), kgo.ConsumeResetOffset(kgo.NewOffset().AtStart()), kgo.DisableAutoCommit(), kgo.BlockRebalanceOnPoll())
+	alertClient, err := kgo.NewClient(kgo.SeedBrokers(brokers...), kgo.ConsumerGroup("tracee-bridge-alerts"), kgo.ConsumeTopics(topic), kgo.ConsumeResetOffset(kgo.NewOffset().AtStart()), kgo.DisableAutoCommit(), kgo.BlockRebalanceOnPoll())
 	if err != nil {
 		slog.Error("alert_consumer_init_failed", "error", err)
 		os.Exit(1)
@@ -198,4 +190,24 @@ func New(ctx context.Context, brokers []string, topic string, pgDSN string) *Hub
 		"history_available", true)
 
 	return h
+}
+
+func ensureTopic(ctx context.Context, adm *kadm.Client, topic string, partitions int32, replicas int16) {
+	for ctx.Err() == nil {
+		attempt, cancel := context.WithTimeout(ctx, 10*time.Second)
+		_, err := adm.CreateTopic(attempt, partitions, replicas, nil, topic)
+		cancel()
+		if err == nil || errors.Is(err, kerr.TopicAlreadyExists) {
+			return
+		}
+		if ctx.Err() != nil {
+			return
+		}
+		slog.Warn("kafka_topic_ensure_failed", "topic", topic, "partitions", partitions, "replication_factor", replicas, "error", err)
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(30 * time.Second):
+		}
+	}
 }

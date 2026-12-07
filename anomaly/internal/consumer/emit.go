@@ -5,65 +5,96 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/wolfee-watcher/pkg/mtls"
 	"log/slog"
 	"strconv"
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/twmb/franz-go/pkg/kgo"
 	alertspkg "github.com/wolfee-watcher/pkg/alerts"
+	"github.com/wolfee-watcher/pkg/mtls"
 )
 
-const emitDBAttempts = 3
-
-func (c *Consumer) insertAnomaly(ctx context.Context, a *AnomalyEvent, data []byte, extID string) (int64, bool, error) {
-	backoff := 200 * time.Millisecond
-	var lastErr error
-	for attempt := 1; attempt <= emitDBAttempts; attempt++ {
+func (c *Consumer) emit(ctx context.Context, event *AnomalyEvent, r *kgo.Record) error {
+	// Each evaluator emits at most one event of a given kind per source record.
+	prefix := fmt.Sprintf("%d:%d:", r.Partition, r.Offset)
+	extID := r.Topic + ":" + prefix + string(event.Kind)
+	cluster := mtls.ClusterID()
+	var alert alertspkg.AlertLog
+	err := pgx.BeginFunc(ctx, c.pool, func(tx pgx.Tx) error {
+		a := *event
 		var id int64
-		err := c.pool.QueryRow(ctx,
-			`INSERT INTO anomaly_events (cluster_id, ts, kind, data, ext_id)
-			 VALUES ($1,$2,$3,$4,$5)
-			 ON CONFLICT (cluster_id, ext_id) DO NOTHING
-			 RETURNING id`,
-			mtls.ClusterID(), a.Ts, string(a.Kind), data, extID,
-		).Scan(&id)
-		if err == nil {
-			return id, true, nil
+		// The old single-topic consumer produced at most four results per record.
+		// Match their kind as well as their offset before adopting a positional ID.
+		legacyIDs := []string{prefix + "0", prefix + "1", prefix + "2", prefix + "3"}
+		var original []byte
+		err := tx.QueryRow(ctx, `SELECT id, data FROM anomaly_events
+    WHERE cluster_id=$1 AND ext_id=ANY($2) AND kind=$3
+      AND NOT EXISTS (SELECT 1 FROM anomaly_events WHERE cluster_id=$1 AND ext_id=$4)
+    ORDER BY id LIMIT 1 FOR UPDATE`, cluster, legacyIDs, string(a.Kind), extID).Scan(&id, &original)
+		switch {
+		case err == nil:
+			a = AnomalyEvent{}
+			if err := json.Unmarshal(original, &a); err != nil {
+				return err
+			}
+			if _, err := tx.Exec(ctx, `UPDATE anomaly_events SET ext_id=$1 WHERE cluster_id=$2 AND id=$3`, extID, cluster, id); err != nil {
+				return err
+			}
+			var delivered bool
+			if err := tx.QueryRow(ctx, `SELECT EXISTS (
+     SELECT 1 FROM alerts WHERE cluster_id=$1 AND ts=$2
+     AND source='anomaly-detector' AND data->>'id'=$3)`, cluster, a.Ts, strconv.FormatInt(id, 10)).Scan(&delivered); err != nil {
+				return err
+			}
+			if delivered {
+				return nil
+			}
+		case errors.Is(err, pgx.ErrNoRows):
+			data, err := json.Marshal(a)
+			if err != nil {
+				return err
+			}
+			err = tx.QueryRow(ctx, `INSERT INTO anomaly_events(cluster_id,ts,kind,data,ext_id)
+     VALUES($1,$2,$3,$4,$5) ON CONFLICT(cluster_id,ext_id) DO NOTHING RETURNING id`, cluster, a.Ts, string(a.Kind), data, extID).Scan(&id)
+			if errors.Is(err, pgx.ErrNoRows) {
+				return nil
+			}
+			if err != nil {
+				return err
+			}
+		default:
+			return err
 		}
-		if errors.Is(err, pgx.ErrNoRows) {
-			return 0, false, nil
+		a.ID = strconv.FormatInt(id, 10)
+		alert, err = makeAlert(&a)
+		if err != nil {
+			return err
 		}
-		lastErr = err
-		if attempt == emitDBAttempts {
-			break
+		tag, err := tx.Exec(ctx, `INSERT INTO alerts
+   (cluster_id,ts,source,det_type,rule_id,rule_name,severity,namespace,target,syscall,detail,fingerprint,data,source_delivery_id)
+   VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)
+   ON CONFLICT(cluster_id,source_delivery_id) WHERE source_delivery_id IS NOT NULL DO NOTHING`,
+			cluster, alert.Timestamp, alert.Source, alert.DetType, alert.RuleID, alert.RuleName, alert.Severity,
+			alert.Namespace, alert.Target, alert.Syscall, alert.Detail, alert.Fingerprint, alert.Data, "anomaly:"+extID)
+		if err == nil && tag.RowsAffected() == 0 {
+			alert = alertspkg.AlertLog{}
 		}
-		select {
-		case <-ctx.Done():
-			return 0, false, ctx.Err()
-		case <-time.After(backoff):
-		}
-		backoff *= 2
+		return err
+	})
+	if err != nil {
+		return err
 	}
-	return 0, false, lastErr
+	if alert.Data != nil {
+		slog.Warn("anomaly_detected", "component", "anomaly-detector/consumer", "kind", alert.RuleName, "src_namespace", alert.Namespace, "target", alert.Target, "detail", alert.Detail)
+		// Kvisior only needs the log notification. Its alerts table was written above.
+		c.fwd.Send(alert)
+		c.bcast.Broadcast(alert.Data)
+	}
+	return nil
 }
 
-func (c *Consumer) emit(ctx context.Context, a *AnomalyEvent, extID string) error {
-	data, marshalErr := json.Marshal(a)
-	if marshalErr != nil {
-		slog.Error("anomaly_marshal_failed", "component", "anomaly-detector/consumer", "error", marshalErr)
-		return nil
-	}
-	id, inserted, err := c.insertAnomaly(ctx, a, data, extID)
-	if err != nil {
-		slog.Error("anomaly_insert_failed", "component", "anomaly-detector/consumer", "attempts", emitDBAttempts, "error", err)
-		return fmt.Errorf("insert anomaly_events ext_id=%s: %w", extID, err)
-	}
-	if !inserted {
-		return nil
-	}
-	a.ID = strconv.FormatInt(id, 10)
-
+func makeAlert(a *AnomalyEvent) (alertspkg.AlertLog, error) {
 	dst := a.DstIP
 	if a.DstService != "" {
 		dst = a.DstService + " (" + a.DstIP + ")"
@@ -71,8 +102,6 @@ func (c *Consumer) emit(ctx context.Context, a *AnomalyEvent, extID string) erro
 	if dst == "" {
 		dst = a.Detail
 	}
-	slog.Debug("anomaly_emitted", "component", "anomaly-detector/consumer", "kind", a.Kind, "src_namespace", a.SrcNamespace, "src_deployment", a.SrcDeployment, "dst", dst)
-
 	target := a.SrcPod
 	if target == "" {
 		target = a.SrcDeployment
@@ -81,14 +110,11 @@ func (c *Consumer) emit(ctx context.Context, a *AnomalyEvent, extID string) erro
 	if detail == "" {
 		detail = dst
 	}
-	slog.Warn("anomaly_detected", "component", "anomaly-detector/consumer", "kind", a.Kind, "src_namespace", a.SrcNamespace, "target", target, "detail", detail)
 	payload, err := json.Marshal(a)
 	if err != nil {
-		slog.Warn("alert_marshal_failed", "component", "anomaly-detector/consumer", "error", err)
-		payload = data
+		return alertspkg.AlertLog{}, err
 	}
-
-	c.fwd.Send(alertspkg.AlertLog{
+	return alertspkg.AlertLog{
 		Timestamp:   a.Ts,
 		DetType:     "Anomaly",
 		Source:      "anomaly-detector",
@@ -97,18 +123,9 @@ func (c *Consumer) emit(ctx context.Context, a *AnomalyEvent, extID string) erro
 		Target:      target,
 		Syscall:     a.Syscall,
 		Detail:      detail,
-		Persist:     true,
 		Fingerprint: a.SrcNamespace + "/" + a.SrcPod + "/" + string(a.Kind) + "/" + a.DstIP + a.dedupExtra(),
 		Data:        payload,
-	})
-
-	rawWithID, marshalErr := json.Marshal(a)
-	if marshalErr != nil {
-		slog.Error("broadcast_marshal_failed", "component", "anomaly-detector/consumer", "error", marshalErr)
-		return nil
-	}
-	c.bcast.Broadcast(rawWithID)
-	return nil
+	}, nil
 }
 
 const dedupWindow = 5 * time.Minute

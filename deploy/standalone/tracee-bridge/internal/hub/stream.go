@@ -1,6 +1,7 @@
 package hub
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"log"
@@ -27,14 +28,7 @@ func (h *Hub) sseFanOutLoop() {
 		fetches.EachRecord(func(r *kgo.Record) {
 			data := r.Value
 
-			h.mu.Lock()
-			h.memHistory = append(h.memHistory, data)
-			if int64(len(h.memHistory)) > streamMaxMem {
-				trimmed := make([][]byte, streamMaxMem)
-				copy(trimmed, h.memHistory[len(h.memHistory)-int(streamMaxMem):])
-				h.memHistory = trimmed
-			}
-			h.mu.Unlock()
+			h.remember(data)
 
 			h.mu.RLock()
 			clients := make([]*client, 0, len(h.clients))
@@ -113,10 +107,9 @@ func (h *Hub) ServeSSE(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Hub) GetEventsSince(_ string) ([]StreamEvent, error) {
-	h.mu.RLock()
-	defer h.mu.RUnlock()
-	out := make([]StreamEvent, len(h.memHistory))
-	for i, d := range h.memHistory {
+	history := h.getHistory()
+	out := make([]StreamEvent, len(history))
+	for i, d := range history {
 		out[i] = StreamEvent{Data: d}
 	}
 	return out, nil
@@ -163,13 +156,14 @@ func (h *Hub) GetWindowHistory(ctx context.Context, hours int, limit int64, name
 		}
 		return out, truncated, nil
 	}
-	h.mu.RLock()
-	defer h.mu.RUnlock()
 	type eventTs struct {
 		Ts time.Time `json:"ts"`
 	}
 	var out [][]byte
-	for _, raw := range h.memHistory {
+	for _, raw := range h.getHistory() {
+		if err := ctx.Err(); err != nil {
+			return nil, false, err
+		}
 		var e eventTs
 		if err := json.Unmarshal(raw, &e); err != nil {
 			continue
@@ -196,10 +190,35 @@ func (h *Hub) GetWindowHistory(ctx context.Context, hours int, limit int64, name
 	return out, false, nil
 }
 
-func (h *Hub) getHistory() [][]byte {
+func (h *Hub) remember(data []byte) {
+	// Kafka may retain the entire fetch buffer through a single record value.
+	raw := bytes.Clone(data)
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if len(h.memHistory) < int(streamMaxMem) {
+		h.memHistory = append(h.memHistory, raw)
+		return
+	}
+	h.memHistory[h.historyStart] = raw
+	h.historyStart = (h.historyStart + 1) % len(h.memHistory)
+}
+
+// Return immutable records in arrival order. Decoding happens outside the lock.
+func (h *Hub) historySnapshot(limit int) [][]byte {
 	h.mu.RLock()
 	defer h.mu.RUnlock()
-	hist := make([][]byte, len(h.memHistory))
-	copy(hist, h.memHistory)
-	return hist
+	n := len(h.memHistory)
+	if n == 0 {
+		return nil
+	}
+	count := min(n, limit)
+	first := (h.historyStart + n - count) % n
+	tail := min(count, n-first)
+	out := make([][]byte, 0, count)
+	out = append(out, h.memHistory[first:first+tail]...)
+	return append(out, h.memHistory[:count-tail]...)
+}
+
+func (h *Hub) getHistory() [][]byte {
+	return h.historySnapshot(int(streamMaxMem))
 }

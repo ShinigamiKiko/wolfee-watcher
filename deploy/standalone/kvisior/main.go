@@ -52,7 +52,7 @@ var backends = []backend{
 	{"/api/", "tracee-bridge.wolfee-watcher.svc.cluster.local:8081", 0},
 	{"/scanner/", "scanner-agent.wolfee-watcher.svc.cluster.local:9090", 10 * time.Minute},
 	{"/sensor/", "sensor.wolfee-watcher.svc.cluster.local:8080", 5 * time.Minute},
-	{"/sentry/", "sentry-audit.wolfee-watcher.svc.cluster.local:8080", 30 * time.Second},
+	{"/sentry/", "sentry-audit:8080", 30 * time.Second},
 	{"/anomaly/", "anomaly-detector.wolfee-watcher.svc.cluster.local:8080", 0},
 	{"/honey/", "honey-operator.wolfee-watcher.svc.cluster.local:9095", 0},
 	{"/audit/", "audit-runner.wolfee-watcher.svc.cluster.local:8080", 2 * time.Minute},
@@ -71,6 +71,7 @@ func main() {
 	scheme := "http"
 	var baseTransport http.RoundTripper = http.DefaultTransport
 	var grpcCreds credentials.TransportCredentials
+	var receiverTLS *tls.Config
 
 	if os.Getenv("CERT_SERVER_ADDR") != "" {
 		holder, err := mtls.NewCertHolder(ctx, mtls.Kvisior)
@@ -86,12 +87,14 @@ func main() {
 
 		caPool := x509.NewCertPool()
 		caPool.AppendCertsFromPEM(holder.CA())
-		grpcCreds = credentials.NewTLS(&tls.Config{
+		tlsCfg := &tls.Config{
 			GetCertificate: holder.GetCertificate,
 			ClientAuth:     tls.RequireAndVerifyClientCert,
 			ClientCAs:      caPool,
 			MinVersion:     tls.VersionTLS13,
-		})
+		}
+		receiverTLS = tlsCfg.Clone()
+		grpcCreds = credentials.NewTLS(tlsCfg)
 		log.Printf("[kvisior] dynamic mTLS enabled via cert-server (https, rotation every 3h)")
 	} else {
 		certs, err := mtls.TryLoad()
@@ -110,6 +113,7 @@ func main() {
 			if err != nil {
 				log.Fatalf("[kvisior] build gRPC TLS config: %v", err)
 			}
+			receiverTLS = tlsCfg.Clone()
 			grpcCreds = credentials.NewTLS(tlsCfg)
 			log.Printf("[kvisior] static mTLS enabled — presenting Wolfee-Watcher cert to all backends (https)")
 		} else {
@@ -235,7 +239,17 @@ func main() {
 	pushH := push.New(uiBus, evHub, matcher, auditMatcher, st)
 	pushWrap := pushSecretMiddleware(os.Getenv("INTERNAL_PUSH_SECRET"))
 	mux.HandleFunc("/internal/push/events", pushWrap(pushH.HandleEvents))
-	mux.HandleFunc("/internal/push/audit", pushWrap(pushH.HandleAuditEvents))
+	auditAddr := os.Getenv("AUDIT_HTTPS_ADDR")
+	auditMux := http.NewServeMux()
+	auditEvents := pushWrap(pushH.HandleAuditEvents)
+	auditMux.HandleFunc("/internal/push/audit", auditEvents)
+	if auditAddr == "" {
+		mux.HandleFunc("/internal/push/audit", auditEvents)
+	} else {
+		mux.HandleFunc("/internal/push/audit", func(w http.ResponseWriter, _ *http.Request) {
+			http.Error(w, "use the audit HTTPS listener", http.StatusUpgradeRequired)
+		})
+	}
 	mux.HandleFunc("/internal/push/sensor", pushWrap(pushH.HandleSensorSnapshot))
 	mux.HandleFunc("/internal/push/anomaly", pushWrap(pushH.HandleAnomalyEvents))
 	mux.HandleFunc("/internal/push/honeypot", pushWrap(pushH.HandleHoneypotEvents))
@@ -250,7 +264,9 @@ func main() {
 	mux.HandleFunc("/internal/push/logs-v3", pushWrap(pushH.HandleLogs))
 	mux.HandleFunc("/internal/push/logs-v4", pushWrap(pushH.HandleLogs))
 	mux.HandleFunc("/internal/pull/forensic", pushWrap(pushH.HandleForensicDiff))
-	mux.HandleFunc("/internal/pull/alert-rules", pushWrap(pushH.HandleAlertRules))
+	alertRules := pushWrap(pushH.HandleAlertRules)
+	mux.HandleFunc("/internal/pull/alert-rules", alertRules)
+	auditMux.HandleFunc("/internal/pull/alert-rules", alertRules)
 	mux.HandleFunc("/internal/push/logs", pushWrap(pushH.HandleLogs))
 	mux.HandleFunc("/internal/pull/logs", pushWrap(pushH.HandleLogsPull))
 	mux.HandleFunc("/internal/pull/log-cursors", pushWrap(pushH.HandleLogCursors))
@@ -523,7 +539,9 @@ func main() {
 	mux.Handle("/api/tokens/", adminMut(authMgr.HandleTokenItem))
 
 	internalSecret := os.Getenv("INTERNAL_PUSH_SECRET")
-	mux.Handle("/internal/alert-log", internalPushAuth(internalSecret)(makeAlertLogHandler(st)))
+	alertLog := internalPushAuth(internalSecret)(makeAlertLogHandler(st))
+	mux.Handle("/internal/alert-log", alertLog)
+	auditMux.Handle("/internal/alert-log", alertLog)
 	if internalSecret != "" {
 		log.Printf("[kvisior] alert-log endpoint: POST /internal/alert-log (auth via X-Internal-Push-Secret)")
 	} else {
@@ -576,6 +594,29 @@ func main() {
 		w.Header().Set("X-XSS-Protection", "1; mode=block")
 		http.ServeFileFS(w, r, distFS, "index.html")
 	})
+
+	if auditAddr != "" {
+		if receiverTLS == nil {
+			log.Fatal("[kvisior] audit HTTPS requires a serving certificate")
+		}
+		// These handlers authenticate the shared push secret. The reader needs
+		// only the public CA, including on control-plane nodes.
+		receiverTLS.ClientAuth = tls.NoClientCert
+		srv := &http.Server{
+			Addr:              auditAddr,
+			Handler:           auditMux,
+			TLSConfig:         receiverTLS,
+			ReadHeaderTimeout: 5 * time.Second,
+			ReadTimeout:       30 * time.Second,
+			WriteTimeout:      30 * time.Second,
+			IdleTimeout:       60 * time.Second,
+		}
+		go func() {
+			if err := srv.ListenAndServeTLS("", ""); err != nil {
+				log.Fatalf("[kvisior] audit HTTPS: %v", err)
+			}
+		}()
+	}
 
 	log.Printf("[kvisior] listening on %s", addr)
 	if err := http.ListenAndServe(addr, mux); err != nil {

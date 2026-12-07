@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/wolfee-watcher/tracee-bridge/internal/hub"
 	"github.com/wolfee-watcher/tracee-bridge/internal/k8s"
 )
 
@@ -214,77 +215,16 @@ func (s *Server) handleEventsQuery(w http.ResponseWriter, r *http.Request) {
 		limit = 50000
 	}
 
-	nsFilter := q.Get("namespace")
-	podFilter := q.Get("pod")
-	containerFilter := q.Get("container")
-
 	ctx, cancel := context.WithTimeout(r.Context(), s.queryTimeout)
 	defer cancel()
-	type queryResult struct {
-		raw       [][]byte
-		truncated bool
-		err       error
-	}
-	resCh := make(chan queryResult, 1)
-	go func() {
-		raw, truncated, err := s.hub.GetWindowHistory(hours, limit)
-		resCh <- queryResult{raw: raw, truncated: truncated, err: err}
-	}()
-
-	var (
-		rawEvents [][]byte
-		truncated bool
-	)
-	select {
-	case <-ctx.Done():
+	filtered, truncated, err := s.hub.GetWindowHistory(ctx, hours, limit, hub.HistoryFilter{
+		Namespace: q.Get("namespace"), Pod: q.Get("pod"), Container: q.Get("container"),
+	})
+	if err != nil {
 		s.eventsRejected.Add(1)
 		s.queryTimeouts.Add(1)
 		http.Error(w, "query timeout", http.StatusGatewayTimeout)
 		return
-	case res := <-resCh:
-		if res.err != nil {
-			http.Error(w, "history read failed", http.StatusInternalServerError)
-			return
-		}
-		rawEvents = res.raw
-		truncated = res.truncated
-	}
-
-	if len(rawEvents) == 0 {
-		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(map[string]any{
-			"events":    []json.RawMessage{},
-			"hours":     hours,
-			"truncated": false,
-			"count":     0,
-			"pg_mode":   s.hub.PGMode(),
-		})
-		return
-	}
-
-	filtered := make([]json.RawMessage, 0, len(rawEvents))
-	needFilter := nsFilter != "" || podFilter != "" || containerFilter != ""
-	for _, raw := range rawEvents {
-		if needFilter {
-			var ev struct {
-				Namespace string `json:"namespace"`
-				Pod       string `json:"pod"`
-				Container string `json:"container"`
-			}
-			if err := json.Unmarshal(raw, &ev); err != nil {
-				continue
-			}
-			if nsFilter != "" && ev.Namespace != nsFilter {
-				continue
-			}
-			if podFilter != "" && ev.Pod != podFilter {
-				continue
-			}
-			if containerFilter != "" && ev.Container != containerFilter {
-				continue
-			}
-		}
-		filtered = append(filtered, json.RawMessage(raw))
 	}
 
 	w.Header().Set("Content-Type", "application/json")

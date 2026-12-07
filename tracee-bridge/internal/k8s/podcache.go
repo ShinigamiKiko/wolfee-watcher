@@ -23,16 +23,27 @@ type PodInfo struct {
 	PodIP     string
 }
 
+// AgreesWith prevents filling a partial event with metadata from a different pod incarnation.
+func (info PodInfo) AgreesWith(pod, ns, node, uid string) bool {
+	return (pod == "" || pod == info.PodName) && (ns == "" || ns == info.Namespace) &&
+		(node == "" || node == info.NodeName) && (uid == "" || uid == info.PodUID)
+}
+
 type PodCache struct {
 	mu         sync.RWMutex
 	cache      map[string]PodInfo
 	learned    map[string]learnedInfo
-	pidCache   map[int]learnedInfo
+	pidCache   map[nodePID]learnedInfo
 	fallbackMu sync.Mutex
 	fallbackAt map[string]time.Time
 	cs         *kubernetes.Clientset
 	mc         *metricsclient.Clientset
 	restCfg    *rest.Config
+}
+
+type nodePID struct {
+	node string
+	pid  int
 }
 
 type learnedInfo struct {
@@ -61,7 +72,7 @@ func New(ctx context.Context) *PodCache {
 	pc := &PodCache{
 		cache:      make(map[string]PodInfo),
 		learned:    make(map[string]learnedInfo),
-		pidCache:   make(map[int]learnedInfo),
+		pidCache:   make(map[nodePID]learnedInfo),
 		fallbackAt: make(map[string]time.Time),
 	}
 
@@ -178,14 +189,17 @@ func (pc *PodCache) Lookup(containerID string) (PodInfo, bool) {
 	return info, ok
 }
 
-func (pc *PodCache) LookupPID(pids ...int) (PodInfo, bool) {
+func (pc *PodCache) LookupPID(node string, pids ...int) (PodInfo, bool) {
+	if node == "" {
+		return PodInfo{}, false
+	}
 	pc.mu.RLock()
 	defer pc.mu.RUnlock()
 	for _, pid := range pids {
 		if pid <= 0 {
 			continue
 		}
-		if l, ok := pc.pidCache[pid]; ok && time.Since(l.at) < pidTTL {
+		if l, ok := pc.pidCache[nodePID{node, pid}]; ok && time.Since(l.at) < pidTTL {
 			return l.info, true
 		}
 	}
@@ -208,9 +222,9 @@ func (pc *PodCache) Remember(containerID string, pid int, info PodInfo) {
 			pc.learned[key] = learnedInfo{info: info, at: now}
 		}
 	}
-	if pid > 0 {
+	if pid > 0 && info.NodeName != "" {
 		if pc.pidCache == nil {
-			pc.pidCache = make(map[int]learnedInfo)
+			pc.pidCache = make(map[nodePID]learnedInfo)
 		}
 		if len(pc.pidCache) >= pidCacheMax {
 			for k, v := range pc.pidCache {
@@ -219,7 +233,7 @@ func (pc *PodCache) Remember(containerID string, pid int, info PodInfo) {
 				}
 			}
 		}
-		pc.pidCache[pid] = learnedInfo{info: info, at: now}
+		pc.pidCache[nodePID{info.NodeName, pid}] = learnedInfo{info: info, at: now}
 	}
 }
 
@@ -262,7 +276,7 @@ func (pc *PodCache) Enrich(containerID string, podName, namespace, node, podUID,
 	if !ok && *podName != "" && *namespace != "" {
 		pc.mu.RLock()
 		for _, candidate := range pc.cache {
-			if candidate.PodName == *podName && candidate.Namespace == *namespace {
+			if candidate.AgreesWith(*podName, *namespace, *node, *podUID) {
 				info, ok = candidate, true
 				break
 			}
@@ -284,12 +298,14 @@ func (pc *PodCache) Enrich(containerID string, podName, namespace, node, podUID,
 			cancel()
 			if err == nil {
 				info = PodInfo{PodName: pod.Name, Namespace: pod.Namespace, NodeName: pod.Spec.NodeName, PodUID: string(pod.UID), PodIP: pod.Status.PodIP}
-				ok = true
-				pc.Remember(containerID, 0, info)
+				ok = info.AgreesWith(*podName, *namespace, *node, *podUID)
+				if ok {
+					pc.Remember(containerID, 0, info)
+				}
 			}
 		}
 	}
-	if !ok {
+	if !ok || !info.AgreesWith(*podName, *namespace, *node, *podUID) {
 		return false
 	}
 	pc.Apply(info, podName, namespace, node, podUID, podIP)

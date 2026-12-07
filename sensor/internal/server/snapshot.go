@@ -9,6 +9,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -33,15 +34,16 @@ func (s *Server) SetSnapshot(snap *collector.Snapshot) {
 		return
 	}
 
-	etag := `"` + snap.CollectedAt.Format("20060102150405") + `"`
+	etag := `"` + snap.CollectedAt.UTC().Format(time.RFC3339Nano) + `"`
+	podNode := snapshotPodNode(snap)
 	s.mu.Lock()
-	s.snapGzip = gz
-	s.snapETag = etag
-	s.snapStruct = snap
-	s.podNode = snapshotPodNode(snap)
-	s.podCount = len(snap.Pods)
+	if snap.CollectedAt.Before(s.snapshotAt) {
+		s.mu.Unlock()
+		return
+	}
+	s.snapGzip, s.snapETag, s.snapshotAt = gz, etag, snap.CollectedAt
+	s.snapStruct, s.podNode = snap, podNode
 	s.mu.Unlock()
-
 	s.storeSnapshotInPG(gz, etag)
 }
 
@@ -59,23 +61,29 @@ func (s *Server) handleSnapshot(w http.ResponseWriter, r *http.Request) {
 	etag := s.snapETag
 	s.mu.RUnlock()
 	if len(gzSnap) == 0 {
-		loadedGz, loadedETag, err := s.loadSnapshotFromPG(r.Context())
-		if err != nil || len(loadedGz) == 0 {
+		var err error
+		gzSnap, etag, err = s.refreshSnapshotFromPG(r.Context(), true)
+		if err != nil {
 			w.WriteHeader(http.StatusServiceUnavailable)
 			json.NewEncoder(w).Encode(map[string]any{"error": "snapshot not ready yet"})
 			return
 		}
-		gzSnap, etag = s.cacheSnapshotFromPG(loadedGz, loadedETag)
 	}
+	gzipOK, identityOK := snapshotEncoding(strings.Join(r.Header.Values("Accept-Encoding"), ","))
+	w.Header().Add("Vary", "Accept-Encoding")
+	if !gzipOK && !identityOK {
+		w.WriteHeader(http.StatusNotAcceptable)
+		return
+	}
+	w.Header().Set("ETag", etag)
 	if r.Header.Get("If-None-Match") == etag {
 		w.WriteHeader(http.StatusNotModified)
 		return
 	}
 
 	w.Header().Set("Content-Type", "application/json")
-	w.Header().Set("ETag", etag)
 	w.Header().Set("Cache-Control", "no-cache")
-	if strings.Contains(r.Header.Get("Accept-Encoding"), "gzip") {
+	if gzipOK {
 		w.Header().Set("Content-Encoding", "gzip")
 		_, _ = w.Write(gzSnap)
 		return
@@ -89,19 +97,59 @@ func (s *Server) handleSnapshot(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write(raw)
 }
 
-func (s *Server) cacheSnapshotFromPG(loadedGz []byte, loadedETag string) ([]byte, string) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.snapGzip = loadedGz
-	s.snapETag = loadedETag
-	if raw, err := gunzipBytes(loadedGz); err == nil {
-		var snap collector.Snapshot
-		if err := json.Unmarshal(raw, &snap); err == nil {
-			s.podNode = snapshotPodNode(&snap)
-			s.podCount = len(snap.Pods)
+func snapshotEncoding(header string) (gzipPreferred, identityAllowed bool) {
+	qualities := map[string]float64{}
+	for _, entry := range strings.Split(header, ",") {
+		coding, param, hasParam := strings.Cut(entry, ";")
+		q := 1.0
+		if hasParam {
+			name, value, ok := strings.Cut(param, "=")
+			parsed, err := strconv.ParseFloat(strings.TrimSpace(value), 64)
+			if !ok || !strings.EqualFold(strings.TrimSpace(name), "q") || err != nil || !(parsed >= 0 && parsed <= 1) {
+				parsed = 0
+			}
+			q = parsed
+		}
+		qualities[strings.ToLower(strings.TrimSpace(coding))] = q
+	}
+	gz, ok := qualities["gzip"]
+	if !ok {
+		gz = qualities["*"]
+	}
+	identity, explicit := qualities["identity"]
+	wild, wildcard := qualities["*"]
+	identityAllowed = identity > 0 || !explicit && (!wildcard || wild > 0)
+	return gz > 0 && (!explicit || gz >= identity), identityAllowed
+}
+
+func (s *Server) refreshSnapshotFromPG(ctx context.Context, onlyIfEmpty bool) ([]byte, string, error) {
+	gz, etag, err := s.loadSnapshotFromPG(ctx)
+	var snap collector.Snapshot
+	var index map[string]string
+	if err == nil {
+		var raw []byte
+		raw, err = gunzipBytes(gz)
+		if err == nil {
+			err = json.Unmarshal(raw, &snap)
+		}
+		if err == nil {
+			index = snapshotPodNode(&snap)
 		}
 	}
-	return s.snapGzip, s.snapETag
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	// Recheck after the read and decode: a local collection may have finished first.
+	if len(s.snapGzip) > 0 && (onlyIfEmpty || !snap.CollectedAt.After(s.snapshotAt)) {
+		return s.snapGzip, s.snapETag, nil
+	}
+	if err != nil {
+		return nil, "", err
+	}
+	s.snapGzip, s.snapETag, s.snapshotAt = gz, etag, snap.CollectedAt
+	s.podNode = index
+	// Only a locally collected snapshot drives the leader's deploy alerts.
+	s.snapStruct = nil
+	return gz, etag, nil
 }
 
 func (s *Server) syncPodNodeFromPG() {
@@ -110,26 +158,9 @@ func (s *Server) syncPodNodeFromPG() {
 	}
 	ctx, cancel := context.WithTimeout(s.ctx, 15*time.Second)
 	defer cancel()
-	gz, _, err := s.loadSnapshotFromPG(ctx)
-	if err != nil || len(gz) == 0 {
-		return
+	if _, _, err := s.refreshSnapshotFromPG(ctx, false); err != nil {
+		slog.Debug("snapshot_sync_failed", "component", "sensor/snapshot", "error", err)
 	}
-	raw, err := gunzipBytes(gz)
-	if err != nil {
-		return
-	}
-	var snap collector.Snapshot
-	if err := json.Unmarshal(raw, &snap); err != nil {
-		return
-	}
-	podNode := snapshotPodNode(&snap)
-	s.mu.Lock()
-	if s.podCount == 0 || len(podNode) >= s.podCount {
-		s.podNode = podNode
-		s.podCount = len(snap.Pods)
-	}
-	s.mu.Unlock()
-	slog.Info("pod_nodes_synced", "component", "sensor/snapshot", "pods", len(podNode))
 }
 
 func (s *Server) storeSnapshotInPG(gz []byte, etag string) {

@@ -367,3 +367,39 @@ func TestEvalSendto_EmitsBothSuspiciousAndPortScan(t *testing.T) {
 		t.Fatalf("want both suspicious_port and port_scan, got %d event(s): %+v", len(got), got)
 	}
 }
+
+func TestCommandLineEndpoint(t *testing.T) {
+	for _, tc := range []struct {
+		cmd, ip string
+		port    uint32
+	}{
+		{"192.0.2.1:1234", "192.0.2.1", 1234}, {"[2001:db8::1]:5432", "2001:db8::1", 5432},
+		{"2001:db8::1", "2001:db8::1", 0}, {"192.0.2.1", "192.0.2.1", 0}, {"invalid.host:123", "", 0}, {"192.0.2.1:99999", "", 0},
+	} {
+		ev := map[string]any{"cmdline": tc.cmd}
+		if ip, port := endpoint(ev); ip != tc.ip || port != tc.port {
+			t.Errorf("%q: got %s %d", tc.cmd, ip, port)
+		}
+	}
+}
+
+func TestInodeTarget(t *testing.T) {
+	c := testConsumer()
+	defer c.recon.Stop()
+	for _, tc := range []struct {
+		args map[string]any
+		want bool
+	}{
+		{map[string]any{"pathname": "/tmp/data"}, false},
+		{map[string]any{"other": "/usr/bin/sh"}, false},
+		{map[string]any{"old_path": "/tmp/file", "new_path": "/bin/sh"}, true},
+		{map[string]any{"file_name": "/usr/bin/test"}, true},
+		{map[string]any{"linkpath": "/tmp/link", "target": "/usr/bin/sh"}, false},
+		{map[string]any{"name": "bash"}, true},
+	} {
+		ev := map[string]any{"execpath": "/bin/rm", "cmdline": "/bin/rm /sbin/foo", "args": tc.args}
+		if got := len(c.evalBinaryTamper(ev, &AnomalyEvent{})) > 0; got != tc.want {
+			t.Errorf("%v: got %t", tc.args, got)
+		}
+	}
+}

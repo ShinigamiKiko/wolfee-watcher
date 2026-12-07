@@ -19,7 +19,6 @@ import (
 	"github.com/wolfee-watcher/pkg/mtls"
 	"github.com/wolfee-watcher/sentry-audit/internal/logsource"
 	"github.com/wolfee-watcher/sentry-audit/internal/logtail"
-	"github.com/wolfee-watcher/sentry-audit/internal/selfregister"
 	"github.com/wolfee-watcher/sentry-audit/internal/server"
 	"github.com/wolfee-watcher/sentry-audit/internal/store"
 	"github.com/wolfee-watcher/sentry-audit/internal/watcher"
@@ -41,7 +40,6 @@ const (
 	leaseRenewTimeout = 10 * time.Second
 	leaseRetryPeriod  = 2 * time.Second
 
-	tailStatusInterval  = 4 * time.Second
 	spoolStatusInterval = 15 * time.Second
 )
 
@@ -80,51 +78,7 @@ func envList(key string, fallback []string) []string {
 }
 
 func tailPath(node string) string {
-	path := envOr("AUDIT_LOG_PATH", defaultAuditLog)
-	for _, pair := range strings.Split(os.Getenv("AUDIT_LOG_NODE_PATHS"), ",") {
-		if name, p, ok := strings.Cut(strings.TrimSpace(pair), "="); ok && name == node && p != "" {
-			path = p
-		}
-	}
-	return path
-}
-
-func reportTailStatus(ctx context.Context, node string, tailer *logtail.Tailer, kv *webhook.KvisiorForwarder) {
-	ticker := time.NewTicker(tailStatusInterval)
-	defer ticker.Stop()
-	type report struct {
-		Node string `json:"node"`
-		logtail.Status
-		ProbeDone   string `json:"probeDone,omitempty"`
-		ProbeOK     bool   `json:"probeOk"`
-		ProbeDetail string `json:"probeDetail,omitempty"`
-	}
-	failed, answered := false, ""
-	for {
-		body := report{Node: node, Status: tailer.Status()}
-		for attempt := 0; attempt < 2; attempt++ {
-			var reply struct {
-				Probe string `json:"probe"`
-			}
-			err := kv.Call(ctx, http.MethodPost, "/internal/push/audit-log-status", body, &reply)
-			if err != nil && !failed && ctx.Err() == nil {
-				slog.Warn("audit_log_status_report_failed", "component", "sentry-audit/main", "error", err)
-			}
-			failed = err != nil
-			if err != nil || reply.Probe == "" || reply.Probe == answered {
-				break
-			}
-			answered = reply.Probe
-			body = report{Node: node, Status: tailer.Status(), ProbeDone: reply.Probe}
-			body.ProbeOK, body.ProbeDetail = logtail.Probe(body.Path)
-			slog.Info("audit_log_probe", "component", "sentry-audit/main", "ok", body.ProbeOK, "detail", body.ProbeDetail)
-		}
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-		}
-	}
+	return logtail.PathForNode(envOr("AUDIT_LOG_PATH", defaultAuditLog), os.Getenv("AUDIT_LOG_NODE_PATHS"), node)
 }
 
 func reportSpoolStatus(ctx context.Context, kv *webhook.KvisiorForwarder) {
@@ -209,6 +163,26 @@ func main() {
 	apiMux := http.NewServeMux()
 	var tailer *logtail.Tailer
 	var auditForwarder *webhook.KvisiorForwarder
+	var holder *mtls.CertHolder
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.TLSClientConfig = &tls.Config{MinVersion: tls.VersionTLS13}
+	if os.Getenv("CERT_SERVER_ADDR") != "" {
+		var err error
+		holder, err = mtls.NewCertHolder(ctx, mtls.SentryAudit)
+		if err != nil {
+			slog.Error("audit_client_identity_failed", "error", err)
+			os.Exit(1)
+		}
+		transport.TLSClientConfig.GetClientCertificate = holder.GetClientCertificate
+	} else if os.Getenv(mtls.EnvCertFile) != "" {
+		cert, err := tls.LoadX509KeyPair(os.Getenv(mtls.EnvCertFile), os.Getenv(mtls.EnvKeyFile))
+		if err != nil {
+			slog.Error("audit_client_identity_failed", "error", err)
+			os.Exit(1)
+		}
+		transport.TLSClientConfig.Certificates = []tls.Certificate{cert}
+	}
+	defer transport.CloseIdleConnections()
 
 	if roles[roleWebhook] {
 		cfg, err := rest.InClusterConfig()
@@ -222,28 +196,22 @@ func main() {
 			os.Exit(1)
 		}
 
-		dnsNames := mtls.ServiceDNSNames("sentry-audit")
-		cert, err := selfregister.LoadOrCreateCert(ctx, client, dnsNames)
+		cert, err := tls.LoadX509KeyPair("/etc/sentry-webhook/tls.crt", "/etc/sentry-webhook/tls.key")
 		if err != nil {
-			slog.Error("tls_cert_setup_failed", "component", "sentry-audit/main", "error", err)
+			slog.Error("webhook_keypair_unavailable", "error", err)
 			os.Exit(1)
 		}
-		if err := selfregister.Register(ctx, client, cert.CAPem); err != nil {
-			slog.Error("webhook_register_failed", "component", "sentry-audit/main", "error", err)
-			os.Exit(1)
-		}
-		slog.Info("webhook_registered", "component", "sentry-audit/main", "dns_names", dnsNames)
-		tlsCfg = cert.TLSConfig
+		tlsCfg = &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS12}
 
 		h := webhook.NewHandler(st, st)
 		capacity := int64(1 << 30)
 		if v, err := strconv.ParseInt(os.Getenv("AUDIT_SPOOL_MAX_BYTES"), 10, 64); err == nil && v > 0 {
 			capacity = v
 		}
-		fwd, spoolErr := webhook.NewDurableForwarder(pushURL, secret, envOr("AUDIT_SPOOL_DIR", "/var/lib/sentry-audit/delivery"), capacity, nil)
+		fwd, spoolErr := webhook.NewDurableForwarder(pushURL, secret, envOr("AUDIT_SPOOL_DIR", "/var/lib/sentry-audit/delivery"), capacity, webhook.DiscoveryTransport{Base: transport})
 		if spoolErr != nil {
 			slog.Error("audit_spool_unavailable", "component", "sentry-audit/main", "error", spoolErr)
-			fwd = webhook.NewKvisiorForwarder(pushURL, secret, nil)
+			fwd = webhook.NewKvisiorForwarder(pushURL, secret, webhook.DiscoveryTransport{Base: transport})
 		}
 		auditForwarder = fwd
 		if fwd != nil {
@@ -272,7 +240,12 @@ func main() {
 	}
 
 	if roles[roleLogTail] {
-		fwd := webhook.NewLogForwarder(pushURL, secret, nil)
+		reader := os.Getenv("AUDIT_READER_SECRET")
+		if reader == "" || reader == secret {
+			slog.Error("dedicated_audit_reader_secret_required")
+			os.Exit(1)
+		}
+		fwd := webhook.NewLogForwarder(pushURL, reader, webhook.ReaderTransport{Base: transport})
 		if fwd == nil {
 			slog.Error("logtail_needs_kvisior", "component", "sentry-audit/main",
 				"reason", "KVISIOR_PUSH_URL unset or invalid")
@@ -296,7 +269,7 @@ func main() {
 				}
 				batch = append(batch, raw)
 			}
-			err := fwd.Send(deliveryCtx, batch)
+			err := fwd.SendBatch(deliveryCtx, batch)
 			if errors.Is(err, webhook.ErrPermanent) {
 				return fmt.Errorf("%w: %v", logtail.ErrRejected, err)
 			}
@@ -309,7 +282,7 @@ func main() {
 		tailDone := make(chan struct{})
 		go func() { defer close(tailDone); tailer.Run(ctx) }()
 		defer func() { <-tailDone }()
-		go reportTailStatus(ctx, node, tailer, fwd)
+		go tailer.ReportStatus(ctx, node, fwd)
 		slog.Info("logtail_started", "component", "sentry-audit/main", "path", path, "node", node)
 	}
 
@@ -336,7 +309,7 @@ func main() {
 	})
 
 	slog.Info("sentry_audit_ready", "component", "sentry-audit/main", "events_persisted_by", "kvisior")
-	if err := server.Run(ctx, tlsCfg, webhookMux, apiMux); err != nil {
+	if err := server.Run(ctx, tlsCfg, webhookMux, apiMux, holder); err != nil {
 		slog.Error("service_failed", "component", "sentry-audit/main", "error", err)
 		os.Exit(1)
 	}

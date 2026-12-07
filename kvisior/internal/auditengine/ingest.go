@@ -298,15 +298,32 @@ func (e *Engine) IngestLog(ctx context.Context, cluster string, records []LogRec
 			continue
 		}
 		sanitize(ev)
-		ev.ClientIP = auditrules.ClientIP(ev.SourceIPs, trusted)
 		rec.EventUID = clean(rec.EventUID)
+		if rec.EventUID == "" && ev.AuditID == "" {
+			ev.AuditID = ev.ID
+		}
+		if len(rec.PolicyHits) > 0 {
+			for j := range rec.PolicyHits {
+				h := &rec.PolicyHits[j]
+				h.Policy, h.Binding, h.Mode, h.Message = clean(h.Policy), clean(h.Binding), clean(h.Mode), clean(h.Message)
+			}
+			if err := scope.RecordPolicyHits(ctx, ev, rec.PolicyHits); err != nil {
+				if !store.IsDataError(err) {
+					return err
+				}
+				// The failed transaction rolled back. Isolate a bad hit without losing its siblings.
+				for j := range rec.PolicyHits {
+					if err := scope.RecordPolicyHits(ctx, ev, rec.PolicyHits[j:j+1]); err != nil && !rejected(err, cluster, ev.AuditID) {
+						return err
+					}
+				}
+			}
+		}
+		ev.ClientIP = auditrules.ClientIP(ev.SourceIPs, trusted)
 		it := item{rec: rec, key: "admission:" + rec.EventUID}
 		if rec.EventUID == "" {
 			it.watched = ev.IsAllowed() && !ev.Unchanged && store.AuditInformerResource(ev.Resource)
 			ev.Source = SourceAPILog
-			if ev.AuditID == "" {
-				ev.AuditID = ev.ID
-			}
 			if ev.AuditID != "" && ev.Timestamp.Before(e.started) {
 				it.legacy = "apilog:" + ev.AuditID
 			}

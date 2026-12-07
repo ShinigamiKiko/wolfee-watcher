@@ -55,6 +55,10 @@ spec:
           port: 8080
     - from:
         - podSelector:
+            {{- include "kvisior.np.selector" (list "sentry-audit" "sentry-audit-logtail") | nindent 12 }}
+      ports: [{protocol: TCP, port: 8444}]
+    - from:
+        - podSelector:
             {{- include "kvisior.np.selector" $grpcClients | nindent 12 }}
       ports:
         - protocol: TCP
@@ -130,8 +134,8 @@ spec:
             {{- include "kvisior.np.selector" $ui | nindent 12 }}
       ports:
         - protocol: TCP
-          port: 8080
-    {{- if and .Values.auditDelivery.ingest.tlsSecret $np.ingressControllerNamespace }}
+          port: 8443
+    {{- if and $np.ingressControllerNamespace (or .Values.auditDelivery.ingest.allowIngressController .Values.auditDelivery.ingest.tlsSecret) }}
     - from:
         - namespaceSelector:
             matchLabels:

@@ -1,68 +1,21 @@
 # Wolfee-Watcher Sensor
 
-K8s CIS compliance sensor — watches the Kubernetes API in real-time and logs security findings.
+Sensor collects Kubernetes resource snapshots, evaluates enabled deployment alert rules, serves pod logs and routes forensic requests to the watcher on the pod's node.
 
-## Quick Start
+## Run locally
 
-### With a real cluster
+From the repository root, use a kubeconfig with permission to list the resources collected by the sensor.
+
 ```bash
-go mod tidy
-go run ./cmd/sensor/
-# or with explicit kubeconfig:
-go run ./cmd/sensor/ -kubeconfig ~/.kube/config
+SENSOR_ROLE=leader go run ./sensor/cmd/sensor -kubeconfig ~/.kube/config
 ```
 
-### Without a cluster (mock mode)
-```bash
-go mod tidy
-go run ./cmd/sensor/ -mock
-```
+`SENSOR_ROLE=leader` runs the collector directly for a single instance. In the default `auto` mode, replicas elect a collector using a Kubernetes Lease. The `follower` role serves requests using the shared snapshot cache. Set `KVISIOR_URL` and the matching `INTERNAL_PUSH_SECRET` to use shared snapshots, historical logs and deployment alert rules. Set `SENSOR_KUBELET_LOGS_ONLY=true` to serve pod log requests and exports directly from kubelet while keeping the shared snapshot cache.
 
-Mock mode spins up a fake K8s client pre-loaded with intentional misconfigs:
-- Privileged pod + hostPID in `prod`
-- hostNetwork + secret as env var in `staging`
-- Dangerous capabilities (NET_ADMIN, SYS_PTRACE) in `monitoring`
-- Wildcard RBAC role + cluster-admin binding
+| Flag | Purpose | Default |
+| --- | --- | --- |
+| `-kubeconfig` | Select one kubeconfig file | Use `KUBECONFIG`, then `~/.kube/config`, then in-cluster credentials |
+| `-addr` | Set the API listen address | `0.0.0.0:8080` |
+| `-interval` | Set the snapshot collection interval | `60s` |
 
-## What it checks
-
-| CIS ID     | Check                                        | Severity |
-|------------|----------------------------------------------|----------|
-| CIS-5.2.1  | Privileged containers                        | CRITICAL |
-| CIS-5.2.2  | hostPID                                      | CRITICAL |
-| CIS-5.2.3  | hostIPC                                      | CRITICAL |
-| CIS-5.2.4  | hostNetwork                                  | HIGH     |
-| CIS-5.2.6  | Running as root                              | HIGH     |
-| CIS-5.2.8  | Dangerous capabilities (NET_ADMIN etc)       | HIGH     |
-| CIS-5.1.1  | cluster-admin bindings                       | CRITICAL |
-| CIS-5.1.2  | Wildcard verbs/resources in RBAC             | HIGH     |
-| CIS-5.1.6  | Default SA automount token                   | MEDIUM   |
-| CIS-5.3.2  | Missing NetworkPolicy in namespace           | HIGH     |
-| CIS-5.4.1  | Secrets mounted as env vars                  | MEDIUM   |
-| CIS-5.7.4  | Read-only root filesystem not set            | LOW      |
-
-## Output format
-
-Two modes:
-- **Human-readable** (default) — colored terminal output
-- **JSON** (`-json` flag) — one JSON line per finding, ready to pipe into NATS
-
-## Project structure
-
-```
-sensor/
-├── cmd/sensor/main.go          — entrypoint, client setup, mock data
-├── internal/
-│   ├── checks/checks.go        — all CIS check functions
-│   ├── watcher/watcher.go      — K8s informers + event handlers
-│   └── logger/logger.go        — colored output + JSON mode
-└── go.mod
-```
-
-## Next step
-
-Replace fake client with real NATS publisher:
-```go
-// in watcher.go, instead of logger.LogFinding(f):
-nats.Publish("compliance.findings", json.Marshal(f))
-```
+The API serves snapshots at `/api/snapshot`, pod logs at `/api/pods/{namespace}/{name}/logs` and statistics at `/stats`. A separate listener exposes `/health` on port 8081.

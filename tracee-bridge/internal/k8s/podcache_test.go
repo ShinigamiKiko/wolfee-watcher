@@ -15,11 +15,11 @@ func TestLookupPID_NoContainerID(t *testing.T) {
 		PodIP:     "10.0.0.42",
 	})
 
-	if _, ok := pc.LookupPID(9999); ok {
+	if _, ok := pc.LookupPID("node-a", 9999); ok {
 		t.Fatal("unknown pid must not resolve")
 	}
 
-	info, ok := pc.LookupPID(7777, 4242)
+	info, ok := pc.LookupPID("node-a", 7777, 4242)
 	if !ok {
 		t.Fatal("expected parent pid to resolve pod identity")
 	}
@@ -46,7 +46,7 @@ func TestRememberedContainerSurvivesCacheRefresh(t *testing.T) {
 
 func TestPruneDropsExpiredLearnedEntries(t *testing.T) {
 	pc := &PodCache{cache: map[string]PodInfo{}}
-	pc.Remember("abcdef123456", 4242, PodInfo{PodName: "worker", Namespace: "default", PodUID: "pod-uid"})
+	pc.Remember("abcdef123456", 4242, PodInfo{PodName: "worker", Namespace: "default", NodeName: "node-a", PodUID: "pod-uid"})
 
 	pc.mu.Lock()
 	for k, v := range pc.learned {
@@ -62,7 +62,7 @@ func TestPruneDropsExpiredLearnedEntries(t *testing.T) {
 	if _, ok := pc.Lookup("abcdef123456"); ok {
 		t.Fatal("expired learned container entry must be pruned")
 	}
-	if _, ok := pc.LookupPID(4242); ok {
+	if _, ok := pc.LookupPID("node-a", 4242); ok {
 		t.Fatal("expired pid entry must be pruned")
 	}
 }
@@ -104,5 +104,13 @@ func TestEnrich_ContainerRotated(t *testing.T) {
 	}
 	if node != "node-a" || uid != "pod-uid" || ip != "10.0.0.42" {
 		t.Fatalf("unexpected fallback enrichment: node=%q uid=%q ip=%q", node, uid, ip)
+	}
+}
+
+func TestNamedPodOnDifferentNodeIsNotApplied(t *testing.T) {
+	pc := &PodCache{cache: map[string]PodInfo{"id": {PodName: "api", Namespace: "default", NodeName: "node-a", PodUID: "uid-a"}}}
+	pod, ns, node, uid, ip := "api", "default", "node-b", "", ""
+	if pc.Enrich("", &pod, &ns, &node, &uid, &ip) || uid != "" {
+		t.Fatalf("cross-node fallback returned %q", uid)
 	}
 }

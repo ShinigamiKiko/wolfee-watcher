@@ -13,6 +13,7 @@ spec:
       labels:
         app.kubernetes.io/name: sentry-audit-log
     spec:
+      automountServiceAccountToken: false
       nodeSelector:
         {{- toYaml .Values.sentryAudit.auditLog.nodeSelector | nindent 8 }}
       tolerations:
@@ -33,8 +34,10 @@ spec:
               value: {{ .Values.sentryAudit.auditLog.startAtEnd | quote }}
             - name: DELIVERY_SPOOL_DIR
               value: /var/lib/sentry-audit-log
+            - name: KVISIOR_CA_FILE
+              value: /etc/kvisior-ca/ca.crt
             - name: KVISIOR_PUSH_URL
-              value: "http://kvisior-ui.{{ include "kvisior.namespace" . }}.svc.cluster.local:80"
+              value: "https://kvisior-ui:8443"
             - name: INTERNAL_PUSH_SECRET
               value: {{ .Values.global.internalPushSecret | quote }}
           securityContext:
@@ -45,6 +48,9 @@ spec:
             capabilities:
               drop: ["ALL"]
           volumeMounts:
+            - name: kvisior-ca
+              mountPath: /etc/kvisior-ca
+              readOnly: true
             - name: audit-log
               mountPath: /host-audit
               readOnly: true
@@ -58,6 +64,12 @@ spec:
               cpu: 500m
               memory: 256Mi
       volumes:
+        - name: kvisior-ca
+          secret:
+            secretName: {{ .Values.certServer.caSecretName }}
+            items:
+              - key: ca.crt
+                path: ca.crt
         - name: audit-log
           hostPath:
             path: {{ .Values.sentryAudit.auditLog.hostDirectory | quote }}

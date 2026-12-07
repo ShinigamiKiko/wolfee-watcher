@@ -2,8 +2,6 @@ package consumer
 
 import (
 	"context"
-	"fmt"
-	"github.com/wolfee-watcher/pkg/mtls"
 	"log/slog"
 	"os"
 	"sync"
@@ -20,6 +18,7 @@ import (
 	"github.com/wolfee-watcher/anomaly-detector/internal/enricher"
 	"github.com/wolfee-watcher/anomaly-detector/internal/recon"
 	"github.com/wolfee-watcher/pkg/env"
+	"github.com/wolfee-watcher/pkg/mtls"
 )
 
 const filelessWindow = 30 * time.Second
@@ -113,10 +112,9 @@ type Consumer struct {
 	processed atomic.Int64
 	anomalies atomic.Int64
 
-	emitFailures    atomic.Int64
-	clusterNames    alertspkg.ClusterNameCache
-	alertsPersisted atomic.Int64
-	alertsLost      atomic.Int64
+	emitFailures   atomic.Int64
+	clusterNames   alertspkg.ClusterNameCache
+	fallbackLogged atomic.Int64
 
 	lastRecordAt  atomic.Int64
 	heartbeatOnce sync.Once
@@ -130,6 +128,7 @@ type Consumer struct {
 }
 
 func (c *Consumer) Close() {
+	c.kafka.CloseAllowingRebalance()
 	c.fwd.Close()
 }
 
@@ -138,10 +137,13 @@ func New(ctx context.Context, brokers []string, topic string, pool *pgxpool.Pool
 	kafkaClient, err := kgo.NewClient(
 		kgo.SeedBrokers(brokers...),
 		kgo.ConsumerGroup("anomaly-v1"),
+		kgo.FetchMaxBytes(8<<20),
+		kgo.MaxConcurrentFetches(2),
 		kgo.ConsumeTopics(topic),
 
 		kgo.ConsumeResetOffset(kgo.NewOffset().AtStart()),
 		kgo.DisableAutoCommit(),
+		kgo.BlockRebalanceOnPoll(),
 
 		kgo.OnPartitionsAssigned(func(_ context.Context, _ *kgo.Client, assigned map[string][]int32) {
 			slog.Info("kafka_partitions_assigned",
@@ -179,40 +181,20 @@ func New(ctx context.Context, brokers []string, topic string, pool *pgxpool.Pool
 		debugLogs: env.Bool("ANOMALY_DEBUG_LOGS", false),
 		ctx:       ctx,
 	}
-	c.fwd.OnDeliveryFailed(c.persistAlertBatch)
+	c.fwd.OnDeliveryFailed(c.logCommittedAlerts)
 	c.fwd.SpillWhenFull()
 	go c.cleanupMemfd()
 	return c
 }
 
-func (c *Consumer) persistAlertBatch(batch []alertspkg.AlertLog) {
-	if c.pool == nil {
-		slog.Error("alert_fallback_unavailable",
-			"component", "anomaly-detector/consumer",
-			"alerts", len(batch),
-			"reason", "no_database_pool")
-		return
-	}
+// The alerts are already durable. Only the structured log needs a local fallback.
+func (c *Consumer) logCommittedAlerts(batch []alertspkg.AlertLog) {
 	clusterID := mtls.ClusterID()
-	errs := alertspkg.InsertFallbackAlerts(c.pool, clusterID, batch)
-	clusterName := ""
-	for i, al := range batch {
-		if err := errs[i]; err != nil {
-			c.alertsLost.Add(1)
-			slog.Error("alert_fallback_persist_failed",
-				"component", "anomaly-detector/consumer",
-				"rule", al.RuleName,
-				"namespace", al.Namespace,
-				"target", al.Target,
-				"error", err)
-			continue
-		}
-		c.alertsPersisted.Add(1)
-		if clusterName == "" {
-			clusterName = c.clusterNames.Resolve(context.Background(), c.pool, clusterID)
-		}
-		al.ClusterID, al.ClusterName = clusterID, clusterName
+	name := c.clusterNames.Resolve(context.Background(), c.pool, clusterID)
+	for _, al := range batch {
+		al.ClusterID, al.ClusterName = clusterID, name
 		alertspkg.LogSecurityAlert(context.Background(), "anomaly-detector/alert-fallback", al)
+		c.fallbackLogged.Add(1)
 	}
 }
 
@@ -264,7 +246,7 @@ func (c *Consumer) Run(ctx context.Context) error {
 		"component", "anomaly-detector/consumer",
 		"group", "anomaly-v1")
 	for {
-		fetches := c.kafka.PollFetches(ctx)
+		fetches := c.kafka.PollRecords(ctx, 1024)
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
@@ -276,62 +258,58 @@ func (c *Consumer) Run(ctx context.Context) error {
 				"partition", e.Partition,
 				"error", e.Err)
 		}
-		records := 0
-		var processErr error
-		fetches.EachRecord(func(r *kgo.Record) {
-			if processErr != nil {
-				return
-			}
-			records++
+		for it := fetches.RecordIter(); !it.Done(); {
+			r := it.Next()
 			c.processed.Add(1)
 			c.lastRecordAt.Store(time.Now().UnixNano())
-			extID := fmt.Sprintf("%d:%d", r.Partition, r.Offset)
-			for i, a := range c.evaluateRaw(ctx, r.Value) {
-				if c.isDuplicate(a) {
-					continue
-				}
-				if err := c.emit(ctx, a, fmt.Sprintf("%s:%d", extID, i)); err != nil {
-					c.emitFailures.Add(1)
-					processErr = fmt.Errorf("partition %d offset %d: %w", r.Partition, r.Offset, err)
-					return
-				}
-				c.markEmitted(a)
-				c.anomalies.Add(1)
+			if err := c.persistRecord(ctx, r); err != nil {
+				c.kafka.AllowRebalance()
+				return err
 			}
-		})
-
-		if processErr != nil {
-			if ctx.Err() != nil {
-				return ctx.Err()
+		}
+		if !fetches.Empty() {
+			if err := c.kafka.CommitUncommittedOffsets(ctx); err != nil && ctx.Err() == nil {
+				slog.Warn("offset_commit_failed", "component", "anomaly-detector/consumer", "error", err)
 			}
-			slog.Error("anomaly_persist_failed",
-				"component", "anomaly-detector/consumer",
-				"action", "leave_offsets_uncommitted",
-				"emit_failures", c.emitFailures.Load(),
-				"error", processErr)
+		}
+		c.kafka.AllowRebalance()
+		if fetches.Empty() && len(errs) > 0 {
 			select {
 			case <-ctx.Done():
 				return ctx.Err()
 			case <-time.After(time.Second):
 			}
-			continue
-		}
-
-		if len(errs) > 0 && records == 0 {
-			select {
-			case <-ctx.Done():
-				return ctx.Err()
-			case <-time.After(time.Second):
-			}
-			continue
-		}
-
-		if err := c.kafka.CommitUncommittedOffsets(ctx); err != nil && ctx.Err() == nil {
-			slog.Warn("offset_commit_failed",
-				"component", "anomaly-detector/consumer",
-				"error", err)
 		}
 	}
+}
+
+func (c *Consumer) persistRecord(ctx context.Context, r *kgo.Record) error {
+	// Evaluation can consume correlation state. Keep its results until every write succeeds.
+	for _, a := range c.evaluateRaw(ctx, r.Value) {
+		if c.isDuplicate(a) {
+			continue
+		}
+		for {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			err := c.emit(ctx, a, r)
+			if err == nil {
+				break
+			}
+
+			c.emitFailures.Add(1)
+			slog.Error("anomaly_persist_failed", "topic", r.Topic, "partition", r.Partition, "offset", r.Offset, "kind", a.Kind, "error", err)
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(time.Second):
+			}
+		}
+		c.markEmitted(a)
+		c.anomalies.Add(1)
+	}
+	return nil
 }
 
 func (c *Consumer) Stats() (processed, anomalies int64) {
@@ -339,5 +317,5 @@ func (c *Consumer) Stats() (processed, anomalies int64) {
 }
 
 func (c *Consumer) DeliveryStats() (emitFailures, alertsPersisted, alertsLost int64) {
-	return c.emitFailures.Load(), c.alertsPersisted.Load(), c.alertsLost.Load()
+	return c.emitFailures.Load(), c.fallbackLogged.Load(), 0
 }

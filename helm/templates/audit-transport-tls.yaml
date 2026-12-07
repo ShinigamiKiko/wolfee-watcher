@@ -1,0 +1,33 @@
+{{- $ns := include "kvisior.namespace" . }}
+{{- range $service, $enabled := dict "kvisior-ui" (and .Values.sentryAudit.enabled .Values.ui.enabled) "kvisior-audit-ingest" (and .Values.auditDelivery.ingest.enabled (not .Values.auditDelivery.ingest.tlsSecret)) }}
+{{- if $enabled }}
+{{- $name := printf "%s-%s-audit-tls" $.Release.Name $service }}
+{{- $existing := lookup "v1" "Secret" $ns $name }}
+{{- $crt := "" }}
+{{- $key := "" }}
+{{- if $existing }}
+{{- $crt = required "existing audit TLS Secret has no certificate" (index $existing.data "tls.crt") }}
+{{- $key = required "existing audit TLS Secret has no key" (index $existing.data "tls.key") }}
+{{- else }}
+{{- $hosts := list $service (printf "%s.%s" $service $ns) (printf "%s.%s.svc" $service $ns) (printf "%s.%s.svc.cluster.local" $service $ns) }}
+{{- $cert := genSelfSignedCert $service nil $hosts 3650 }}
+{{- $crt = $cert.Cert | b64enc }}
+{{- $key = $cert.Key | b64enc }}
+{{- end }}
+---
+apiVersion: v1
+kind: Secret
+metadata: {name: {{ $name }}, namespace: {{ $ns }}}
+type: kubernetes.io/tls
+data:
+  tls.crt: {{ $crt | quote }}
+  tls.key: {{ $key | quote }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata: {name: {{ $name }}-trust, namespace: {{ $ns }}}
+data:
+  ca.crt: |
+    {{- $crt | b64dec | nindent 4 }}
+{{- end }}
+{{- end }}

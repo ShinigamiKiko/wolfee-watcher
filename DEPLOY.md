@@ -10,6 +10,35 @@ The deployment is built for a **single-node cluster running containerd**: the
 containerd (`ctr -n k8s.io images import`), and the Helm chart references those
 images as `localhost/wolfee-watcher/*:latest` with `pullPolicy: Never`.
 
+## Upgrading the audit webhook
+
+Helm now manages the serving Secret and the validating webhook configuration.
+Before upgrading an existing deployment, verify that both resources belong to
+this installation. Assign Helm ownership to these two existing objects once.
+Set RELEASE and RELEASE_NS to the Helm release name and namespace, and APP_NS
+to the namespace containing the sentry-audit Service.
+
+~~~sh
+HOOK="$APP_NS-sentry-audit"
+kubectl -n "$APP_NS" label secret sentry-audit-tls app.kubernetes.io/managed-by=Helm --overwrite
+kubectl -n "$APP_NS" annotate secret sentry-audit-tls meta.helm.sh/release-name="$RELEASE" meta.helm.sh/release-namespace="$RELEASE_NS" --overwrite
+kubectl label validatingwebhookconfiguration "$HOOK" app.kubernetes.io/managed-by=Helm --overwrite
+kubectl annotate validatingwebhookconfiguration "$HOOK" meta.helm.sh/release-name="$RELEASE" meta.helm.sh/release-namespace="$RELEASE_NS" --overwrite
+~~~
+
+Configure the API server's admission webhook client certificate. By default
+the chart trusts ca.crt in the sentry-webhook-client-ca Secret and expects
+the client common name kube-apiserver. Override these using
+sentryAudit.webhookClientAuth.caSecret and commonName. Alternatively, set
+networkPolicy.apiServerCIDRs to the exclusive control-plane source addresses
+observed by the pod. Use certificate authentication when clients share a
+source address through NAT. NetworkPolicy and Cilium filtering still apply.
+
+The file reader keeps its checkpoint when a rotation gap or ambiguous backup
+order prevents recovery. Restore missing backups and decompress the next
+archive if necessary. After an intentional loss, reconcile the audit gap
+before resetting a checkpoint. Reader status and pod logs report the error.
+
 ## 0. Prerequisites
 
 - A **Kubernetes cluster on containerd**, ideally single-node — **k3s** works best.

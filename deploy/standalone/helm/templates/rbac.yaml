@@ -198,64 +198,6 @@ metadata:
   namespace: {{ include "kvisior.namespace" . }}
   labels:
     {{- include "kvisior.labels" . | nindent 4 }}
----
-apiVersion: rbac.authorization.k8s.io/v1
-kind: ClusterRole
-metadata:
-  name: {{ .Release.Name }}-sentry-audit
-  labels:
-    {{- include "kvisior.labels" . | nindent 4 }}
-rules:
-  - apiGroups: ["admissionregistration.k8s.io"]
-    resources: ["validatingwebhookconfigurations"]
-    resourceNames: ["wolfee-watcher-sentry-audit"]
-    verbs: ["get", "update"]
-  - apiGroups: ["admissionregistration.k8s.io"]
-    resources: ["validatingwebhookconfigurations"]
-    verbs: ["create"]
----
-apiVersion: rbac.authorization.k8s.io/v1
-kind: ClusterRoleBinding
-metadata:
-  name: {{ .Release.Name }}-sentry-audit
-  labels:
-    {{- include "kvisior.labels" . | nindent 4 }}
-roleRef:
-  apiGroup: rbac.authorization.k8s.io
-  kind: ClusterRole
-  name: {{ .Release.Name }}-sentry-audit
-subjects:
-  - kind: ServiceAccount
-    name: sentry-audit
-    namespace: {{ include "kvisior.namespace" . }}
----
-apiVersion: rbac.authorization.k8s.io/v1
-kind: Role
-metadata:
-  name: {{ .Release.Name }}-sentry-audit-tls
-  namespace: {{ include "kvisior.namespace" . }}
-rules:
-  - apiGroups: [""]
-    resources: ["secrets"]
-    resourceNames: ["sentry-audit-tls"]
-    verbs: ["get", "update"]
-  - apiGroups: [""]
-    resources: ["secrets"]
-    verbs: ["create"]
----
-apiVersion: rbac.authorization.k8s.io/v1
-kind: RoleBinding
-metadata:
-  name: {{ .Release.Name }}-sentry-audit-tls
-  namespace: {{ include "kvisior.namespace" . }}
-roleRef:
-  apiGroup: rbac.authorization.k8s.io
-  kind: Role
-  name: {{ .Release.Name }}-sentry-audit-tls
-subjects:
-  - kind: ServiceAccount
-    name: sentry-audit
-    namespace: {{ include "kvisior.namespace" . }}
 {{- end }}
 
 {{- if .Values.scannerAgent.enabled }}

@@ -3,10 +3,11 @@ package baseline
 import (
 	"context"
 	"encoding/json"
-	"github.com/wolfee-watcher/pkg/mtls"
 	"log/slog"
 	"strings"
 	"time"
+
+	"github.com/wolfee-watcher/pkg/mtls"
 )
 
 func (s *Store) LockBaseline(ns, depName string) {
@@ -53,29 +54,32 @@ func (s *Store) ensureBaseline(e Entity) string {
 	return key
 }
 
-func (s *Store) persistModified(ctx context.Context, keys map[string]struct{}) {
+func (s *Store) persistModified(ctx context.Context, keys map[string]struct{}) map[string]struct{} {
+	failed := make(map[string]struct{})
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for key := range keys {
 		if b := s.baselines[key]; b != nil {
-			s.persistOne(ctx, key, b)
+			if err := s.persistOne(ctx, key, b); err != nil {
+				slog.Error("baseline_persist_failed", "key", key, "error", err)
+				failed[key] = struct{}{}
+			}
 		}
 	}
+	return failed
 }
 
-func (s *Store) persistOne(ctx context.Context, key string, b *BaselineInfo) {
+func (s *Store) persistOne(ctx context.Context, key string, b *BaselineInfo) error {
 	if s.pool == nil {
-		return
+		return nil
 	}
 	bpJSON, err := json.Marshal(b.BaselinePeers)
 	if err != nil {
-		slog.Error("baseline_marshal_failed", "component", "anomaly-detector/baseline", "key", key, "error", err)
-		return
+		return err
 	}
 	fpJSON, err := json.Marshal(b.ForbiddenPeers)
 	if err != nil {
-		slog.Error("baseline_marshal_failed", "component", "anomaly-detector/baseline", "key", key, "error", err)
-		return
+		return err
 	}
 	binaries := b.BaselineBinaries
 	if binaries == nil {
@@ -83,8 +87,7 @@ func (s *Store) persistOne(ctx context.Context, key string, b *BaselineInfo) {
 	}
 	bbJSON, err := json.Marshal(binaries)
 	if err != nil {
-		slog.Error("baseline_marshal_failed", "component", "anomaly-detector/baseline", "key", key, "error", err)
-		return
+		return err
 	}
 	_, err = s.pool.Exec(ctx, `
 INSERT INTO network_baselines
@@ -100,9 +103,7 @@ updated_at             = NOW()`,
 		mtls.ClusterID(), key, b.Namespace, b.DeploymentName, b.DeploymentID,
 		b.ObservationPeriodEnd, b.UserLocked, bpJSON, fpJSON, bbJSON,
 	)
-	if err != nil {
-		slog.Error("baseline_persist_failed", "component", "anomaly-detector/baseline", "key", key, "error", err)
-	}
+	return err
 }
 
 func (s *Store) markDirty(keys map[string]struct{}) {
@@ -121,17 +122,20 @@ func (s *Store) markDirty(keys map[string]struct{}) {
 }
 
 func (s *Store) persistLoop() {
+	defer func() {
+		ctx, cancel := context.WithTimeout(context.Background(), persistTimeout)
+		defer cancel()
+		s.flushDirty(ctx)
+	}()
 	for {
 		select {
 		case <-s.baseCtx.Done():
-			s.flushDirty(context.Background())
 			return
 		case <-s.notify:
 			timer := time.NewTimer(persistDebounce)
 			select {
 			case <-s.baseCtx.Done():
 				timer.Stop()
-				s.flushDirty(context.Background())
 				return
 			case <-timer.C:
 			}
@@ -151,5 +155,5 @@ func (s *Store) flushDirty(ctx context.Context) {
 	keys := s.dirty
 	s.dirty = make(map[string]struct{})
 	s.dirtyMu.Unlock()
-	s.persistModified(ctx, keys)
+	s.markDirty(s.persistModified(ctx, keys))
 }

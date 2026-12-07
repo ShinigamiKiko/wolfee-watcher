@@ -114,11 +114,48 @@ This deploys the existing kvisior image with `KVISIOR_MODE=ingest` and
 `KVISIOR_MODE=audit-worker`. The UI forwards raw audit pushes to the ingestion
 service, so these pushes no longer write through the edge UI's database pool.
 The default combined deployment remains supported. For a central receiver in
-another network set `auditDelivery.receiverURL` to its HTTPS origin. It must
-use the existing shared INTERNAL_PUSH_SECRET and enable
-KVISIOR_TRUST_CLUSTER_HEADER=true. Provide a server TLS certificate with
-`auditDelivery.ingest.tlsSecret` and expose the HTTPS service through your
-existing ingress. This change retains the current shared-secret identity model.
+another network, set `auditDelivery.receiverURL` on the edge to its HTTPS origin.
+With separate CAs, set `auditDelivery.receiverCAConfigMap` on the edge and
+`auditDelivery.ingest.clientCAConfigMap` on the receiver. Both ConfigMaps use key
+`ca.crt`. The receiver verifies client certificate CN `kvisior`. Use TLS passthrough
+and a serving certificate matching the receiver URL. Supply it with
+`auditDelivery.ingest.tlsSecret`, or enable access to the generated service
+certificate with `auditDelivery.ingest.allowIngressController=true` and
+`networkPolicy.ingressControllerNamespace`.
+
+For raw reader uploads, configure the **receiver release** with the source cluster's
+ID and a Secret containing its Kubernetes API credentials. For example:
+
+```yaml
+auditDelivery:
+  ingest:
+    enabled: true
+    workers: 1
+    remoteReader:
+      clusterId: edge-a
+      namespace: edge-security
+      kubeconfigSecret: edge-a-tokenreview
+```
+
+Create `edge-a-tokenreview` in the receiver namespace with a self-contained
+kubeconfig under key `kubeconfig`. Its API URL must use verified HTTPS. The
+kubeconfig identity only needs `create` on `tokenreviews.authentication.k8s.io`
+in the **source cluster**. With restricted egress, allow the receiver to connect
+to that API address and port (for Cilium, use
+`networkPolicy.cilium.extraEgress.kvisior-audit-ingest`). Restart the ingest
+deployment after replacing inline kubeconfig credentials.
+
+`remoteReader.namespace` identifies the source reader's ServiceAccount namespace
+and defaults to the receiver release namespace. Each receiver validates one source
+cluster. For independent sources, give each its own receiver endpoint. An empty
+`remoteReader` uses the local ServiceAccount and Kubernetes API. The edge and
+receiver must share the same internal push secret and the same dedicated reader
+credential (see `sentryAudit.auditLog.existingReaderSecret`).
+
+When running the binary directly, `KVISIOR_MODE=ingest` requires
+`KVISIOR_TLS_ADDR`, `KVISIOR_TLS_CERT_FILE`, and `KVISIOR_TLS_KEY_FILE`. The
+receiver loads its serving identity and binds the HTTPS port before serving
+readiness. The chart sets these variables and `KVISIOR_TRUST_CLUSTER_HEADER`.
 
 The processor publishes live audit updates over the existing Kafka UI bus when
 KAFKA_BROKERS is configured. Without a shared bus, separate processes still

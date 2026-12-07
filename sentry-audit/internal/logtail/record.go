@@ -54,8 +54,9 @@ type apiEvent struct {
 }
 
 type Record struct {
-	EventUID string             `json:"eventUid,omitempty"`
-	Event    webhook.AuditEvent `json:"event"`
+	PolicyHits []policyHit        `json:"blockPolicyHits,omitempty"`
+	EventUID   string             `json:"eventUid,omitempty"`
+	Event      webhook.AuditEvent `json:"event"`
 }
 
 type Filter struct {
@@ -158,8 +159,8 @@ func dryRun(uri string) bool {
 	if i < 0 {
 		return false
 	}
-	query, err := url.ParseQuery(uri[i+1:])
-	return err == nil && len(query["dryRun"]) > 0
+	query, _ := url.ParseQuery(uri[i+1:])
+	return len(query["dryRun"]) > 0
 }
 
 func (a *apiEvent) identify(ev *webhook.AuditEvent) {
@@ -250,20 +251,24 @@ func (f Filter) Parse(line []byte) (Record, bool) {
 		ev.ImpersonatedGroups = a.ImpersonatedUser.Groups
 	}
 
+	if ref.Subresource != "" && !connect {
+		ev.Resource = ref.Resource + "/" + ref.Subresource
+	}
+	hits := policyHits(a.Annotations)
 	for key, uid := range a.Annotations {
 		if strings.HasSuffix(key, eventIDAnnotation) && uid != "" {
-			return Record{EventUID: uid, Event: ev}, true
+			return Record{EventUID: uid, Event: ev, PolicyHits: hits}, true
 		}
 	}
 
+	if len(hits) > 0 {
+		return Record{Event: ev, PolicyHits: hits}, true
+	}
 	if code >= 400 && code != 401 && code != 403 {
 		return Record{}, false
 	}
-	if ref.Subresource != "" && !connect {
-		if ref.Subresource == "status" {
-			return Record{}, false
-		}
-		ev.Resource = ref.Resource + "/" + ref.Subresource
+	if ref.Subresource == "status" && !connect {
+		return Record{}, false
 	}
 	watched := watchedResources[ref.Resource] && ref.Subresource == "" && !isRead(kind) && code < 400
 	if watched {

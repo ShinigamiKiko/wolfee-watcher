@@ -137,3 +137,11 @@ func TestArchiveIncludesAllContainerRoots(t *testing.T) {
 		t.Fatalf("container files missing: %+v", found)
 	}
 }
+
+func TestMissingArchiveRootFails(t *testing.T) {
+	var buf bytes.Buffer
+	err := streamTar(context.Background(), &buf, filepath.Join(t.TempDir(), "missing"))
+	if !os.IsNotExist(err) || buf.Len() != 0 {
+		t.Fatalf("missing root produced %d bytes: %v", buf.Len(), err)
+	}
+}

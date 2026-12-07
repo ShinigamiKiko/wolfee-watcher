@@ -20,27 +20,32 @@ func startCentral(t *testing.T, fail func(req int) bool) (*[][]fswatch.LogEntry,
 	t.Helper()
 	var mu sync.Mutex
 	batches := &[][]fswatch.LogEntry{}
+	offsets := map[string]int64{}
 	req := 0
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		var body struct {
-			Node    string             `json:"node"`
-			Entries []fswatch.LogEntry `json:"entries"`
+		mu.Lock()
+		defer mu.Unlock()
+		if r.Method == http.MethodGet {
+			_ = json.NewEncoder(w).Encode(map[string]int64{"offset": offsets[r.URL.Query().Get("source")]})
+			return
 		}
+		var body fswatch.LogFileBatch
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 			t.Errorf("decode push body: %v", err)
 		}
 		if body.Node != "node-test" {
 			t.Errorf("push body node = %q, want %q", body.Node, "node-test")
 		}
-		mu.Lock()
-		defer mu.Unlock()
 		req++
 		if fail != nil && fail(req) {
 			http.Error(w, "boom", http.StatusInternalServerError)
 			return
 		}
-		*batches = append(*batches, body.Entries)
-		w.WriteHeader(http.StatusNoContent)
+		if offsets[body.Source] == body.Start || (body.ResetFrom != nil && *body.ResetFrom == offsets[body.Source]) {
+			*batches = append(*batches, body.Entries)
+			offsets[body.Source] = body.End
+		}
+		_ = json.NewEncoder(w).Encode(map[string]int64{"offset": offsets[body.Source]})
 	}))
 	t.Cleanup(srv.Close)
 	t.Setenv("KVISIOR_URL", srv.URL)
@@ -90,10 +95,15 @@ func TestCollectContainer_AllLinesBeforeCursor(t *testing.T) {
 	}
 
 	c := New(root, "node-test", fswatch.NewCentralClient(), nil)
-	cursor := time.Date(2026, 6, 10, 12, 0, 0, 0, time.UTC)
-	c.cursors["ns/pod/app"] = cursor
-
 	ct := container{ns: "ns", pod: "pod", name: "app", dir: dir}
+	if err := c.collectContainer(context.Background(), ct); err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	*batches = nil
+	mu.Unlock()
+	c = New(root, "node-test", fswatch.NewCentralClient(), nil)
+
 	if err := c.collectContainer(context.Background(), ct); err != nil {
 		t.Fatalf("collectContainer: %v", err)
 	}
@@ -163,9 +173,7 @@ func TestCollectContainer_Burst(t *testing.T) {
 	if st := c.files[logPath]; st == nil || st.offset != int64(size) {
 		t.Fatalf("offset = %+v after full drain, want %d", st, size)
 	}
-	if want := base.Add(time.Duration(total-1) * time.Millisecond); !c.cursors["ns/pod/app"].Equal(want) {
-		t.Fatalf("cursor = %v, want %v", c.cursors["ns/pod/app"], want)
-	}
+
 }
 
 func TestCollectContainerSplitsChunksByBytes(t *testing.T) {
@@ -203,10 +211,11 @@ func TestCollectContainerSplitsChunksByBytes(t *testing.T) {
 	for i, b := range *batches {
 		raw := 0
 		for _, e := range b {
-			raw += len(e.Log) + logEntryJSONOverhead
+			rawEntry, _ := json.Marshal(e)
+			raw += len(rawEntry) + 1
 		}
 
-		if raw > maxChunkBytes+maxLineBytes+logEntryJSONOverhead {
+		if raw > maxChunkBytes {
 			t.Fatalf("chunk %d carries %d raw bytes, over the byte budget", i, raw)
 		}
 		delivered += len(b)
@@ -230,8 +239,8 @@ func TestCollectContainer_ResumeAfterFailure(t *testing.T) {
 	if err := c.collectContainer(context.Background(), ct); err == nil {
 		t.Fatal("collectContainer must report the failed chunk")
 	}
-	if st := c.files[logPath]; st == nil || st.offset != 0 {
-		t.Fatalf("offset = %+v after failed drain, want rollback to 0", st)
+	if st := c.files[logPath]; st == nil || st.offset <= 0 {
+		t.Fatalf("offset = %+v after failed drain, want first acknowledged chunk", st)
 	}
 
 	if err := c.collectContainer(context.Background(), ct); err != nil {

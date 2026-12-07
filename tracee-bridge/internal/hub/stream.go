@@ -1,8 +1,11 @@
 package hub
 
 import (
+	"bytes"
+	"context"
 	"encoding/json"
 	"log/slog"
+	"slices"
 	"strconv"
 	"time"
 
@@ -29,66 +32,95 @@ func (h *Hub) historyLoop() {
 				h.cntBackfilled.Add(1)
 			}
 
-			h.mu.Lock()
-			h.memHistory = append(h.memHistory, data)
-			if int64(len(h.memHistory)) > streamMaxMem {
-				trimmed := make([][]byte, streamMaxMem)
-				copy(trimmed, h.memHistory[len(h.memHistory)-int(streamMaxMem):])
-				h.memHistory = trimmed
-			}
-			h.mu.Unlock()
+			h.remember(data)
 
 		})
 	}
 }
 
-func (h *Hub) GetWindowHistory(hours int, limit int64) ([][]byte, bool, error) {
+func (h *Hub) remember(data []byte) {
+	// Kafka may retain the entire fetch buffer through a single record value.
+	raw := bytes.Clone(data)
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if len(h.memHistory) < int(streamMaxMem) {
+		h.memHistory = append(h.memHistory, raw)
+		return
+	}
+	h.memHistory[h.historyStart] = raw
+	h.historyStart = (h.historyStart + 1) % len(h.memHistory)
+}
+
+// Return immutable records in arrival order. Decoding happens outside the lock.
+func (h *Hub) historySnapshot(limit int) [][]byte {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	n := len(h.memHistory)
+	if n == 0 {
+		return nil
+	}
+	count := min(n, limit)
+	first := (h.historyStart + n - count) % n
+	tail := min(count, n-first)
+	out := make([][]byte, 0, count)
+	out = append(out, h.memHistory[first:first+tail]...)
+	return append(out, h.memHistory[:count-tail]...)
+}
+
+type HistoryFilter struct{ Namespace, Pod, Container string }
+
+func (h *Hub) GetWindowHistory(ctx context.Context, hours int, limit int64, filter HistoryFilter) ([]json.RawMessage, bool, error) {
 	if hours <= 0 {
 		hours = 6
-	}
-	if hours > 24 {
-		hours = 24
 	}
 	if limit <= 0 {
 		limit = historyReplayCap
 	}
-	cutoff := time.Now().Add(-time.Duration(hours) * time.Hour)
-	h.mu.RLock()
-	defer h.mu.RUnlock()
-	type eventTs struct {
-		Ts time.Time `json:"ts"`
+	cutoff := time.Now().Add(-time.Duration(min(hours, 24)) * time.Hour)
+	if err := ctx.Err(); err != nil {
+		return nil, false, err
 	}
-	var out [][]byte
-	for _, raw := range h.memHistory {
-		var e eventTs
+	records := h.historySnapshot(int(streamMaxMem))
+	out := make([]json.RawMessage, 0)
+	truncated := false
+	for i := len(records) - 1; i >= 0; i-- {
+		if err := ctx.Err(); err != nil {
+			return nil, false, err
+		}
+		raw := records[i]
+		var e struct {
+			Ts                        time.Time
+			Namespace, Pod, Container string
+		}
 		if err := json.Unmarshal(raw, &e); err != nil {
 			continue
 		}
 		if !e.Ts.IsZero() && e.Ts.Before(cutoff) {
 			continue
 		}
+		if filter.Namespace != "" && filter.Namespace != e.Namespace ||
+			filter.Pod != "" && filter.Pod != e.Pod ||
+			filter.Container != "" && filter.Container != e.Container {
+			continue
+		}
+		if int64(len(out)) == limit {
+			truncated = true
+			break
+		}
 		out = append(out, raw)
 	}
-	if int64(len(out)) > limit {
-		out = out[len(out)-int(limit):]
-		return out, true, nil
-	}
-	return out, false, nil
+	slices.Reverse(out)
+	return out, truncated, nil
 }
 
 func (h *Hub) RecentEvents(limit int64) ([][]byte, string) {
 	if limit <= 0 || limit > historyReplayCap {
 		limit = historyReplayCap
 	}
-	h.mu.RLock()
-	defer h.mu.RUnlock()
-	start := 0
-	if int64(len(h.memHistory)) > limit {
-		start = len(h.memHistory) - int(limit)
-	}
-	out := make([][]byte, 0, len(h.memHistory)-start)
+	records := h.historySnapshot(int(limit))
+	out := make([][]byte, 0, len(records))
 	lastID := "0"
-	for _, raw := range h.memHistory[start:] {
+	for _, raw := range records {
 		if !json.Valid(raw) {
 			continue
 		}

@@ -11,6 +11,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -19,16 +20,14 @@ import (
 )
 
 type Forwarder interface{ Forward([]json.RawMessage) error }
-type cursor struct {
-	Device uint64 `json:"device"`
-	Inode  uint64 `json:"inode"`
-	Offset int64  `json:"offset"`
-}
 type Reader struct {
 	Path, StateDir string
 	Forwarder      Forwarder
 	StartAtEnd     bool
 	state          cursor
+	sealed         cursor
+	sealedMtime    time.Time
+	sealedSince    time.Time
 }
 
 func identity(fi os.FileInfo) (uint64, uint64, error) {
@@ -56,7 +55,7 @@ func (r *Reader) load() error {
 	if err := json.Unmarshal(b, &r.state); err != nil {
 		return fmt.Errorf("invalid audit cursor: %w", err)
 	}
-	if r.state.Offset < 0 {
+	if r.state.Offset < 0 || r.state.Start < 0 || r.state.Start > r.state.Offset {
 		return errors.New("invalid audit cursor offset")
 	}
 	return nil
@@ -97,27 +96,100 @@ func (r *Reader) save(next cursor) error {
 	return nil
 }
 
-// findPrevious locates the previously open inode after rename-based rotation.
-func (r *Reader) findPrevious() (string, error) {
-	entries, err := os.ReadDir(filepath.Dir(r.Path))
+// Kubernetes uses timestamped backups. Also support numbered logrotate files.
+func rotationOrder(base, name string) (string, int64) {
+	name = strings.TrimSuffix(name, ".gz")
+	if suffix, ok := strings.CutPrefix(name, base+"."); ok {
+		if n, err := strconv.ParseInt(suffix, 10, 64); err == nil && n > 0 {
+			return "number", -n
+		}
+	}
+	ext := filepath.Ext(base)
+	stamp, ok := strings.CutPrefix(name, strings.TrimSuffix(base, ext)+"-")
+	if ok && strings.HasSuffix(stamp, ext) {
+		t, err := time.Parse("2006-01-02T15-04-05.000", strings.TrimSuffix(stamp, ext))
+		if err == nil {
+			return "time", t.UnixMilli()
+		}
+	}
+	return "", 0
+}
+
+// Return the saved file and its immediate successor from one directory snapshot.
+func (r *Reader) rotation(active os.FileInfo) (string, cursor, error) {
+	dir, base := filepath.Dir(r.Path), filepath.Base(r.Path)
+	entries, err := os.ReadDir(dir)
 	if err != nil {
-		return "", err
+		return "", cursor{}, err
 	}
+	type backup struct {
+		path, scheme string
+		order        int64
+		id           cursor
+	}
+	var files []backup
+	var previous backup
 	for _, e := range entries {
-		if e.IsDir() || strings.HasSuffix(e.Name(), ".gz") || !strings.HasPrefix(e.Name(), "audit") {
+		name := e.Name()
+		if name == base || e.IsDir() {
 			continue
 		}
-		p := filepath.Join(filepath.Dir(r.Path), e.Name())
-		fi, err := os.Stat(p)
-		if err != nil || !fi.Mode().IsRegular() {
+		raw := strings.TrimSuffix(name, ".gz")
+		// Include unrecognized backup names so mixed rotation schemes stop
+		// the reader instead of silently omitting a generation.
+		stem := strings.TrimSuffix(base, filepath.Ext(base))
+		if !strings.HasPrefix(raw, base+".") && !strings.HasPrefix(raw, base+"-") && !strings.HasPrefix(raw, stem+"-") {
 			continue
 		}
-		dev, ino, err := identity(fi)
-		if err == nil && dev == r.state.Device && ino == r.state.Inode {
-			return p, nil
+		info, err := e.Info()
+		if err != nil {
+			return "", cursor{}, err
+		}
+		if !info.Mode().IsRegular() {
+			continue
+		}
+		dev, ino, err := identity(info)
+		if err != nil {
+			return "", cursor{}, err
+		}
+		scheme, order := rotationOrder(base, name)
+		b := backup{filepath.Join(dir, name), scheme, order, cursor{Device: dev, Inode: ino}}
+		files = append(files, b)
+		if dev == r.state.Device && ino == r.state.Inode {
+			previous = b
 		}
 	}
-	return "", os.ErrNotExist
+	if previous.path == "" {
+		return "", cursor{}, errors.New("audit log rotation gap: saved inode is missing")
+	}
+	latest, err := os.Stat(r.Path)
+	if err != nil || !os.SameFile(active, latest) {
+		return "", cursor{}, errors.New("audit log changed during rotation scan; retrying")
+	}
+	var next *backup
+	for i := range files {
+		b := &files[i]
+		if b.path == previous.path {
+			continue
+		}
+		if previous.scheme == "" || b.scheme != previous.scheme || b.order == previous.order {
+			return "", cursor{}, errors.New("ambiguous audit backup order; manual recovery required")
+		}
+		if b.order > previous.order && (next == nil || b.order < next.order) {
+			next = b
+		}
+	}
+	if previous.scheme == "number" && previous.order < -1 && (next == nil || next.order != previous.order+1) {
+		return "", cursor{}, errors.New("missing numbered audit backup; manual recovery required")
+	}
+	if next != nil {
+		if strings.HasSuffix(next.path, ".gz") {
+			return "", cursor{}, errors.New("next audit backup is compressed; decompress for recovery")
+		}
+		return previous.path, next.id, nil
+	}
+	dev, ino, err := identity(active)
+	return previous.path, cursor{Device: dev, Inode: ino}, err
 }
 
 func (r *Reader) poll() error {
@@ -143,10 +215,11 @@ func (r *Reader) poll() error {
 		log.Printf("audit_log_reader_started path=%s initial_offset=%d", r.Path, offset)
 	}
 	path := r.Path
+	var successor cursor
 	if r.state.Device != dev || r.state.Inode != ino {
-		path, err = r.findPrevious()
+		path, successor, err = r.rotation(active)
 		if err != nil {
-			return fmt.Errorf("audit log rotation gap: previous inode no longer available; manual recovery required: %w", err)
+			return err
 		}
 	}
 	f, err := os.Open(path)
@@ -165,14 +238,29 @@ func (r *Reader) poll() error {
 	if openDev != r.state.Device || openIno != r.state.Inode {
 		return errors.New("audit log rotated while opening; retrying")
 	}
-	if fi.Size() < r.state.Offset {
-		return fmt.Errorf("audit log truncated before cursor: offset=%d size=%d", r.state.Offset, fi.Size())
+	next := r.state
+	if next.Offset > 0 {
+		digest, digestErr := next.fileDigest(f)
+		if digestErr != nil && !errors.Is(digestErr, io.EOF) {
+			return digestErr
+		}
+		if digestErr != nil || fi.Size() < next.Offset || (next.Digest != "" && next.Digest != digest) {
+			log.Printf("audit_log_rewritten inode=%d previous_offset=%d", next.Inode, next.Offset)
+			next = cursor{Device: openDev, Inode: openIno}
+		} else {
+			next.Digest = digest
+		}
+		if next != r.state {
+			if err := r.save(next); err != nil {
+				return err
+			}
+		}
 	}
 	if _, err = f.Seek(r.state.Offset, io.SeekStart); err != nil {
 		return err
 	}
 	br := bufio.NewReaderSize(f, 64<<10)
-	pos := r.state.Offset
+	var partialBytes int64
 	var batch []json.RawMessage
 	bytes := 0
 	flush := func() error {
@@ -181,8 +269,9 @@ func (r *Reader) poll() error {
 				return err
 			}
 		}
-		next := r.state
-		next.Offset = pos
+		if next == r.state {
+			return nil
+		}
 		if err := r.save(next); err != nil {
 			return err
 		}
@@ -191,9 +280,10 @@ func (r *Reader) poll() error {
 		return nil
 	}
 	for {
-		line, err := readLine(br, 8<<20)
+		line, count, digest, err := readLine(br, f, next.Offset)
 		if err == io.EOF {
-			if len(batch) > 0 || pos != r.state.Offset {
+			partialBytes = count
+			if len(batch) > 0 || next != r.state {
 				if err := flush(); err != nil {
 					return err
 				}
@@ -201,17 +291,17 @@ func (r *Reader) poll() error {
 			break
 		}
 		if err != nil {
-			return fmt.Errorf("audit record at offset %d: %w", pos, err)
+			return errors.Join(flush(), fmt.Errorf("audit record at offset %d: %w", next.Offset, err))
 		}
 		ev, include, err := decode(line)
 		if err != nil {
-			return fmt.Errorf("invalid audit record at offset %d: %w", pos, err)
+			return errors.Join(flush(), fmt.Errorf("invalid audit record at offset %d: %w", next.Offset, err))
 		}
 		if include {
 			batch = append(batch, ev)
 			bytes += len(ev)
 		}
-		pos += int64(len(line))
+		next.Start, next.Offset, next.Digest = next.Offset, next.Offset+count, digest
 		if len(batch) >= 100 || bytes >= 512<<10 {
 			if err := flush(); err != nil {
 				return err
@@ -220,7 +310,42 @@ func (r *Reader) poll() error {
 	}
 	if path != r.Path {
 		log.Printf("audit_log_rotation_drained previous=%s", filepath.Base(path))
-		return r.save(cursor{Device: dev, Inode: ino})
+		end, err := f.Stat()
+		if err != nil {
+			return err
+		}
+		if end.Size() != next.Offset+partialBytes {
+			return errors.New("rotated audit file grew while reading")
+		}
+		if partialBytes > 0 {
+			probe := cursor{Device: openDev, Inode: openIno, Offset: end.Size()}
+			if probe != r.sealed || !end.ModTime().Equal(r.sealedMtime) {
+				r.sealed, r.sealedMtime, r.sealedSince = probe, end.ModTime(), time.Now()
+				return nil
+			}
+			if time.Since(r.sealedSince) < 10*time.Second {
+				return nil
+			}
+			line, err := projectAuditLine(io.NewSectionReader(f, next.Offset, partialBytes))
+			if err == nil {
+				ev, include, err := decode(line)
+				if err != nil {
+					return err
+				}
+				if include {
+					if err := r.Forwarder.Forward([]json.RawMessage{ev}); err != nil {
+						return err
+					}
+				}
+			} else {
+				var pathErr *os.PathError
+				if errors.As(err, &pathErr) {
+					return err
+				}
+				log.Printf("audit_partial_tail_rejected inode=%d offset=%d bytes=%d error=%v", openIno, next.Offset, partialBytes, err)
+			}
+		}
+		return r.save(successor)
 	}
 	return nil
 }
@@ -250,21 +375,36 @@ func lastCompleteOffset(path string, size int64) (int64, error) {
 	return 0, errors.New("no complete audit record within 8 MiB")
 }
 
-func readLine(r *bufio.Reader, limit int) ([]byte, error) {
+// Read at most 8 MiB into memory; project only metadata from larger records.
+func readLine(r *bufio.Reader, f *os.File, offset int64) ([]byte, int64, string, error) {
 	var line []byte
+	var previous [sampleBytes]byte
+	var n int64
 	for {
 		part, err := r.ReadSlice('\n')
-		if len(line)+len(part) > limit {
-			return nil, errors.New("record exceeds 8 MiB; manual recovery required")
+		n += int64(len(part))
+		if n <= 8<<20 {
+			line = append(line, part...)
 		}
-		line = append(line, part...)
-		if err == bufio.ErrBufferFull {
+		if errors.Is(err, bufio.ErrBufferFull) {
+			copy(previous[:], part[len(part)-sampleBytes:])
 			continue
 		}
 		if err != nil {
-			return nil, err
+			return nil, n, "", err
 		}
-		return line, nil
+		size := int(min(n, int64(sampleBytes)))
+		var tail []byte
+		if len(part) >= size {
+			tail = part[len(part)-size:]
+		} else {
+			tail = append(previous[sampleBytes-size+len(part):], part...)
+		}
+		digest := fingerprint(line[:size], tail)
+		if n > 8<<20 {
+			line, err = projectAuditLine(io.NewSectionReader(f, offset, n))
+		}
+		return line, n, digest, err
 	}
 }
 

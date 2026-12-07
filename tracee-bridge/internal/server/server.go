@@ -3,7 +3,9 @@ package server
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
 	"sync/atomic"
 	"time"
@@ -127,7 +129,9 @@ func (s *Server) Shutdown(timeout time.Duration) {
 
 func (s *Server) enrich(item queueItem) {
 	ui := item.ev
-	if item.nodeName != "" && ui.Node == "" {
+	// Tracee's hostName can be the container's UTS hostname. The relay
+	// reports the Kubernetes node from spec.nodeName.
+	if item.nodeName != "" {
 		ui.Node = item.nodeName
 	}
 
@@ -136,7 +140,7 @@ func (s *Server) enrich(item queueItem) {
 	}
 
 	if ui.PodUID == "" {
-		if info, ok := s.podCache.LookupPID(item.hostPID, item.hostTID, item.hostPPID); ok {
+		if info, ok := s.podCache.LookupPID(ui.Node, item.hostPID, item.hostTID, item.hostPPID); ok && info.AgreesWith(ui.Pod, ui.Namespace, ui.Node, ui.PodUID) {
 			s.podCache.Apply(info, &ui.Pod, &ui.Namespace, &ui.Node, &ui.PodUID, &ui.PodIP)
 			s.enrichByPID.Add(1)
 		}
@@ -173,7 +177,7 @@ func (s *Server) Run() error {
 	traceMux.HandleFunc("/health", httputil.CORS(s.handleHealth))
 
 	traceeSrv := &http.Server{
-		Addr:              ":8080",
+		Addr:              s.addr,
 		Handler:           traceMux,
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       15 * time.Second,
@@ -181,21 +185,20 @@ func (s *Server) Run() error {
 		IdleTimeout:       60 * time.Second,
 		MaxHeaderBytes:    1 << 20,
 	}
+	listener, err := net.Listen("tcp", traceeSrv.Addr)
+	if err != nil {
+		return fmt.Errorf("start Tracee ingest listener: %w", err)
+	}
 	s.traceeSrv.Store(traceeSrv)
-
+	ctx, cancel := context.WithCancel(s.ctx)
+	defer cancel()
+	ingestDone := make(chan error, 1)
 	go func() {
-		slog.Info("tracee_listener_started",
-			"component", "tracee-bridge/server",
-			"addr", ":8080",
-			"mtls", false)
-		if err := traceeSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			slog.Error("tracee_listener_failed",
-				"component", "tracee-bridge/server",
-				"addr", ":8080",
-				"error", err)
-		}
+		slog.Info("tracee_listener_started", "addr", listener.Addr())
+		err := traceeSrv.Serve(listener)
+		ingestDone <- err
+		cancel()
 	}()
-
 	apiMux := http.NewServeMux()
 
 	apiMux.HandleFunc("/events", httputil.CORS(s.handleEventsList))
@@ -213,7 +216,13 @@ func (s *Server) Run() error {
 		"addr", ":8081",
 		"mtls", true)
 
-	return mtls.ListenAuto(s.ctx, ":8081",
+	apiErr := mtls.ListenAuto(ctx, ":8081",
 		mtls.RequireServiceExcept(apiMux, []mtls.ServiceType{mtls.Kvisior, mtls.AnomalyDetector}, "/health"),
 		mtls.TraceeBridge, true)
+	// An API failure or parent cancellation must also drain the ingest listener.
+	s.Shutdown(15 * time.Second)
+	if err := <-ingestDone; err != nil && !errors.Is(err, http.ErrServerClosed) {
+		return fmt.Errorf("serve Tracee ingest: %w", err)
+	}
+	return apiErr
 }

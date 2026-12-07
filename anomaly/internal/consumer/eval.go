@@ -93,8 +93,7 @@ func (c *Consumer) evaluateRaw(ctx context.Context, data []byte) []*AnomalyEvent
 }
 
 func (c *Consumer) evalConnect(ctx context.Context, ev map[string]any, base *AnomalyEvent, podLabels map[string]string) []*AnomalyEvent {
-	dstIP := extractIP(ev)
-	dstPort := extractPort(ev)
+	dstIP, dstPort := endpoint(ev)
 	if c.debugLogs {
 		slog.Debug("connect_evaluated", "component", "anomaly-detector/consumer", "ns", base.SrcNamespace, "pod", base.SrcPod, "dep", base.SrcDeployment, "dst", dstIP, "dst_port", dstPort)
 	}
@@ -122,7 +121,10 @@ func (c *Consumer) evalConnect(ctx context.Context, ev map[string]any, base *Ano
 	}
 
 	var events []*AnomalyEvent
-	policyResult, _ := c.check.Check(ctx, base.SrcNamespace, podLabels, dstIP, int(dstPort))
+	policyResult, err := c.check.Check(ctx, base.SrcNamespace, podLabels, checker.Destination{IP: dstIP, Port: int(dstPort), Protocol: "TCP", Service: dstService != ""})
+	if err != nil {
+		slog.Debug("egress_policy_unknown", "destination", dstIP, "error", err)
+	}
 	if policyResult == checker.Blocked {
 		events = append(events, connectEvent(base, KindPolicyBlocked, dstIP, dstPort, dstService, dstNS))
 	}
@@ -246,8 +248,7 @@ func stringifySocketType(v any) string {
 }
 
 func (c *Consumer) evalSendto(ev map[string]any, base *AnomalyEvent) []*AnomalyEvent {
-	dstIP := extractIP(ev)
-	dstPort := extractPort(ev)
+	dstIP, dstPort := endpoint(ev)
 	if dstIP == "" {
 		return nil
 	}
@@ -274,14 +275,14 @@ func (c *Consumer) evalSendto(ev map[string]any, base *AnomalyEvent) []*AnomalyE
 }
 
 func (c *Consumer) evalBind(ev map[string]any, base *AnomalyEvent) []*AnomalyEvent {
-	port := extractPort(ev)
+	ip, port := endpoint(ev)
 	if port == 0 {
 		return nil
 	}
 	if label, bad := suspiciousBindPorts()[port]; bad {
 		a := clone(base)
 		a.Kind = KindSuspiciousBind
-		a.DstIP = extractIP(ev)
+		a.DstIP = ip
 		a.DstPort = port
 		a.PortLabel = label
 		a.Detail = "listener opened on suspicious port"
@@ -315,8 +316,7 @@ func (c *Consumer) evalAccept(ev map[string]any, base *AnomalyEvent) []*AnomalyE
 	a := clone(base)
 	a.Kind = KindUnexpectedListen
 
-	a.DstIP = extractIP(ev)
-	a.DstPort = extractPort(ev)
+	a.DstIP, a.DstPort = endpoint(ev)
 	a.Detail = "unexpected incoming connection accepted"
 	if a.DstIP != "" {
 		a.Detail += " from " + a.DstIP
@@ -421,45 +421,19 @@ func isSystemBinaryPath(p string) bool {
 	return false
 }
 
-func tamperTargetPaths(ev map[string]any) []string {
-	var paths []string
-	seen := make(map[string]struct{})
-	add := func(p string) {
-		if !strings.HasPrefix(p, "/") {
-			return
-		}
-		if _, ok := seen[p]; ok {
-			return
-		}
-		seen[p] = struct{}{}
-		paths = append(paths, p)
-	}
-	if args, ok := ev["args"].(map[string]any); ok {
-		for _, v := range args {
-			if s, ok := v.(string); ok {
-				add(s)
-			}
+func tamperTargets(ev map[string]any) (paths, names []string) {
+	args, _ := ev["args"].(map[string]any)
+	// linkpath is the directory entry being created. A symlink's target is only referenced.
+	for _, key := range []string{"pathname", "path", "filepath", "file_name", "linkpath", "old_path", "new_path", "old_pathname", "new_pathname", "name", "old_name", "new_name", "dentry", "old_dentry", "new_dentry", "basename"} {
+		value := strVal(args, key)
+		switch {
+		case strings.HasPrefix(value, "/"):
+			paths = append(paths, value)
+		case value != "" && !strings.Contains(value, "/"):
+			names = append(names, value)
 		}
 	}
-	add(strVal(ev, "execpath"))
-	for _, tok := range strings.Fields(strVal(ev, "cmdline")) {
-		add(tok)
-	}
-	return paths
-}
-
-func tamperTargetNames(ev map[string]any) []string {
-	args, ok := ev["args"].(map[string]any)
-	if !ok {
-		return nil
-	}
-	var names []string
-	for _, k := range []string{"name", "old_name", "new_name", "dentry", "old_dentry", "new_dentry", "basename"} {
-		if v, ok := args[k].(string); ok && v != "" && !strings.Contains(v, "/") {
-			names = append(names, v)
-		}
-	}
-	return names
+	return paths, names
 }
 
 var systemBinaryNames = map[string]struct{}{
@@ -483,7 +457,8 @@ func isSystemBinaryName(name string) bool {
 }
 
 func (c *Consumer) evalBinaryTamper(ev map[string]any, base *AnomalyEvent) []*AnomalyEvent {
-	if paths := tamperTargetPaths(ev); len(paths) > 0 {
+	paths, names := tamperTargets(ev)
+	if len(paths) > 0 {
 		for _, p := range paths {
 			if isSystemBinaryPath(p) {
 				detail := base.Syscall + " - system binary modified/replaced: " + p
@@ -493,7 +468,7 @@ func (c *Consumer) evalBinaryTamper(ev map[string]any, base *AnomalyEvent) []*An
 		return nil
 	}
 
-	for _, n := range tamperTargetNames(ev) {
+	for _, n := range names {
 		if isSystemBinaryName(n) {
 			detail := base.Syscall + " - system binary modified/replaced: " + n
 			return []*AnomalyEvent{withDetail(base, KindBinaryTampering, detail)}

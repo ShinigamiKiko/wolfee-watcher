@@ -20,12 +20,10 @@ import (
 	"path/filepath"
 	"testing"
 	"time"
-
-	"github.com/wolfee-watcher/sentry-audit/internal/selfregister"
 )
 
 func TestWebhookClientAuthenticationConfiguration(t *testing.T) {
-	bundle, err := selfregister.GenerateCert([]string{"localhost"})
+	bundle, err := GenerateCert([]string{"localhost"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -81,7 +79,7 @@ func TestWebhookMTLSRejectsMissingAndWrongClient(t *testing.T) {
 		}
 		return tls.Certificate{Certificate: [][]byte{b}, PrivateKey: ck}
 	}
-	bundle, err := selfregister.GenerateCert([]string{"localhost"})
+	bundle, err := GenerateCert([]string{"localhost"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -112,7 +110,7 @@ func TestWebhookMTLSRejectsMissingAndWrongClient(t *testing.T) {
 }
 
 func TestRunWebhookServerTimesOutIncompleteHeaders(t *testing.T) {
-	bundle, err := selfregister.GenerateCert([]string{"localhost"})
+	bundle, err := GenerateCert([]string{"localhost"})
 	if err != nil {
 		t.Fatalf("generate test certificate: %v", err)
 	}
@@ -150,6 +148,7 @@ func TestRunWebhookServerTimesOutIncompleteHeaders(t *testing.T) {
 	}
 	t.Setenv("CERT_SERVER_ADDR", "")
 	t.Setenv("MTLS_REQUIRED", "false")
+	t.Setenv("WEBHOOK_CLIENT_CIDRS", "127.0.0.1/32")
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -220,5 +219,44 @@ func TestRunWebhookServerTimesOutIncompleteHeaders(t *testing.T) {
 	var netErr net.Error
 	if errors.As(err, &netErr) && netErr.Timeout() {
 		t.Fatal("webhook server did not close incomplete headers before the client deadline")
+	}
+}
+
+func TestWebhookPeerAllowlist(t *testing.T) {
+	next := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNoContent) })
+	for _, invalid := range []string{"", "bad", "0.0.0.0/0", "::/0", "::ffff:0.0.0.0/96"} {
+		if _, err := restrictWebhookPeers(next, invalid); err == nil {
+			t.Fatalf("accepted unsafe or invalid webhook CIDR %q", invalid)
+		}
+	}
+	h, err := restrictWebhookPeers(next, "192.0.2.1/32")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for peer, want := range map[string]int{"192.0.2.1:123": 204, "192.0.2.2:123": 403} {
+		req := httptest.NewRequest(http.MethodPost, "/validate", nil)
+		req.RemoteAddr = peer
+		req.Header.Set("X-Forwarded-For", "192.0.2.1")
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, req)
+		if w.Code != want {
+			t.Errorf("peer %s: got %d want %d", peer, w.Code, want)
+		}
+	}
+}
+
+func TestMappedWebhookPeerCIDR(t *testing.T) {
+	h, err := restrictWebhookPeers(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(204) }), "::ffff:192.0.2.1/128,2001:db8::1/128")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for peer, want := range map[string]int{"192.0.2.1:42": 204, "[::ffff:192.0.2.1]:42": 204, "[2001:db8::1]:42": 204, "192.0.2.2:42": 403} {
+		r := httptest.NewRequest("POST", "/", nil)
+		r.RemoteAddr = peer
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		if w.Code != want {
+			t.Errorf("%s: %d", peer, w.Code)
+		}
 	}
 }

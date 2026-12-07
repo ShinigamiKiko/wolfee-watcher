@@ -1,10 +1,13 @@
 package alerter
 
 import (
+	"net/netip"
+	"slices"
 	"strconv"
 	"strings"
 
 	corev1 "k8s.io/api/core/v1"
+	netv1 "k8s.io/api/networking/v1"
 
 	"github.com/wolfee-watcher/sensor/internal/collector"
 )
@@ -97,14 +100,29 @@ func evalWorkloadCheck(id string, w workloadRef) (string, bool) {
 		}
 	case "no-root":
 		for _, c := range containers {
-			if c.SecurityContext == nil {
-				continue
+			var uid *int64
+			var nonRoot *bool
+			if sc := w.spec.SecurityContext; sc != nil {
+				uid, nonRoot = sc.RunAsUser, sc.RunAsNonRoot
 			}
-			if c.SecurityContext.RunAsUser != nil && *c.SecurityContext.RunAsUser == 0 {
-				return "Container \"" + c.Name + "\" runs as root (runAsUser=0)", true
+			if sc := c.SecurityContext; sc != nil {
+				if sc.RunAsUser != nil {
+					uid = sc.RunAsUser
+				}
+				if sc.RunAsNonRoot != nil {
+					nonRoot = sc.RunAsNonRoot
+				}
 			}
-			if c.SecurityContext.RunAsNonRoot != nil && !*c.SecurityContext.RunAsNonRoot {
-				return "Container \"" + c.Name + "\" runs as root (runAsNonRoot=false)", true
+			if uid != nil {
+				if *uid == 0 {
+					return "Container \"" + c.Name + "\" is configured with runAsUser=0", true
+				}
+				if *uid > 0 {
+					continue
+				}
+			}
+			if nonRoot == nil || !*nonRoot {
+				return "Container \"" + c.Name + "\" has no non-root UID or runAsNonRoot guarantee", true
 			}
 		}
 	case "no-root-group":
@@ -132,13 +150,16 @@ func evalWorkloadCheck(id string, w workloadRef) (string, bool) {
 			}
 		}
 	case "no-seccomp-unconfined":
-		if w.spec.SecurityContext != nil && w.spec.SecurityContext.SeccompProfile != nil &&
-			w.spec.SecurityContext.SeccompProfile.Type == corev1.SeccompProfileTypeUnconfined {
-			return "seccompProfile is Unconfined (pod-level)", true
+		var inherited *corev1.SeccompProfile
+		if sc := w.spec.SecurityContext; sc != nil {
+			inherited = sc.SeccompProfile
 		}
 		for _, c := range containers {
-			if c.SecurityContext != nil && c.SecurityContext.SeccompProfile != nil &&
-				c.SecurityContext.SeccompProfile.Type == corev1.SeccompProfileTypeUnconfined {
+			profile := inherited
+			if sc := c.SecurityContext; sc != nil && sc.SeccompProfile != nil {
+				profile = sc.SeccompProfile
+			}
+			if profile != nil && profile.Type == corev1.SeccompProfileTypeUnconfined {
 				return "Container \"" + c.Name + "\" seccompProfile Unconfined", true
 			}
 		}
@@ -195,15 +216,14 @@ func evalWorkloadCheck(id string, w workloadRef) (string, bool) {
 			}
 		}
 	case "no-latest-tag":
-
 		for _, c := range containers {
-			img := c.Image
-			if !strings.Contains(img, ":") {
-				return "Container \"" + c.Name + "\" uses :latest tag: " + img, true
+			if strings.Contains(c.Image, "@") {
+				continue
 			}
-			tag := img[strings.LastIndex(img, ":")+1:]
-			if tag == "latest" {
-				return "Container \"" + c.Name + "\" uses :latest tag: " + img, true
+			name := c.Image[strings.LastIndexByte(c.Image, '/')+1:]
+			_, tag, tagged := strings.Cut(name, ":")
+			if !tagged || tag == "latest" {
+				return "Container \"" + c.Name + "\" uses :latest tag: " + c.Image, true
 			}
 		}
 	case "no-default-sa":
@@ -227,6 +247,30 @@ func evalWorkloadCheck(id string, w workloadRef) (string, bool) {
 		}
 	}
 	return "", false
+}
+
+func appliesToDirection(spec netv1.NetworkPolicySpec, direction netv1.PolicyType) bool {
+	if len(spec.PolicyTypes) == 0 {
+		return direction == netv1.PolicyTypeIngress || len(spec.Egress) > 0
+	}
+	return slices.Contains(spec.PolicyTypes, direction)
+}
+
+func unrestrictedRule(peers []netv1.NetworkPolicyPeer, ports []netv1.NetworkPolicyPort) bool {
+	if len(ports) != 0 {
+		return false
+	}
+	if len(peers) == 0 {
+		return true
+	}
+	for _, peer := range peers {
+		if block := peer.IPBlock; block != nil && len(block.Except) == 0 {
+			if prefix, err := netip.ParsePrefix(block.CIDR); err == nil && prefix.Bits() == 0 {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func evalClusterChecks(a *Alerter, r deployRule, snap *collector.Snapshot, nsFilter string) {
@@ -262,8 +306,11 @@ func evalClusterChecks(a *Alerter, r deployRule, snap *collector.Snapshot, nsFil
 			if nsFilter != "" && np.Namespace != nsFilter {
 				continue
 			}
+			if !appliesToDirection(np.Spec, netv1.PolicyTypeIngress) {
+				continue
+			}
 			for _, rule := range np.Spec.Ingress {
-				if len(rule.From) == 0 {
+				if unrestrictedRule(rule.From, rule.Ports) {
 					a.emit(r, np.Namespace, np.Name+" (NetworkPolicy)", "allow-all-ingress-rt",
 						"NetworkPolicy \""+np.Name+"\" allows all ingress")
 					break
@@ -280,8 +327,11 @@ func evalClusterChecks(a *Alerter, r deployRule, snap *collector.Snapshot, nsFil
 			if nsFilter != "" && np.Namespace != nsFilter {
 				continue
 			}
+			if !appliesToDirection(np.Spec, netv1.PolicyTypeEgress) {
+				continue
+			}
 			for _, rule := range np.Spec.Egress {
-				if len(rule.To) == 0 {
+				if unrestrictedRule(rule.To, rule.Ports) {
 					a.emit(r, np.Namespace, np.Name+" (NetworkPolicy)", "allow-all-egress-rt",
 						"NetworkPolicy \""+np.Name+"\" allows all egress")
 					break

@@ -4,17 +4,22 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
-	"github.com/wolfee-watcher/tracee-bridge/internal/mapper"
+	"fmt"
 	"io"
+
+	"github.com/wolfee-watcher/tracee-bridge/internal/mapper"
 )
+
+var ErrReadBody = errors.New("reading Tracee request body")
+var ErrTooLarge = errors.New("payload exceeds size limit")
 
 func ParseTraceePayloadStream(r io.Reader, maxBytes int64) ([]*mapper.TraceeEvent, error) {
 	raw, err := io.ReadAll(io.LimitReader(r, maxBytes+1))
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%w: %w", ErrReadBody, err)
 	}
 	if int64(len(raw)) > maxBytes {
-		return nil, errors.New("payload exceeds size limit")
+		return nil, ErrTooLarge
 	}
 	raw = bytes.TrimSpace(raw)
 	if len(raw) == 0 {

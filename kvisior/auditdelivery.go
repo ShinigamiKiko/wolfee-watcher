@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"fmt"
 	"log/slog"
@@ -73,8 +74,14 @@ func newAuditReceiver(st *store.Store) *auditdelivery.Receiver {
 
 func auditRelay(target, secret string, transport http.RoundTripper) (http.HandlerFunc, error) {
 	u, err := url.Parse(target)
-	if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") || (u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.User != nil {
-		return nil, fmt.Errorf("audit receiver URL must be an HTTP(S) origin")
+	if err != nil || u.Host == "" || u.Scheme != "https" || (u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || u.User != nil {
+		return nil, fmt.Errorf("audit receiver URL must be an HTTPS origin")
+	}
+	if ca := os.Getenv("AUDIT_RELAY_CA_FILE"); ca != "" {
+		transport, err = auditRelayTransport(transport, ca)
+		if err != nil {
+			return nil, err
+		}
 	}
 	proxy := httputil.NewSingleHostReverseProxy(u)
 	proxy.Transport = transport
@@ -100,6 +107,26 @@ func auditRelay(target, secret string, transport http.RoundTripper) (http.Handle
 }
 
 func runAuditDelivery(ctx context.Context, mode string) error {
+	tlsAddr := strings.TrimSpace(os.Getenv("KVISIOR_TLS_ADDR"))
+	if mode == "ingest" && tlsAddr == "" {
+		return fmt.Errorf("KVISIOR_MODE=ingest requires KVISIOR_TLS_ADDR")
+	}
+	var servingTLS *tls.Config
+	if tlsAddr != "" {
+		var err error
+		servingTLS, err = auditServingTLS()
+		if err != nil {
+			return err
+		}
+	}
+	var verifier *auditReaderVerifier
+	if mode == "ingest" {
+		var err error
+		verifier, err = newReaderVerifier()
+		if err != nil {
+			return err
+		}
+	}
 	if os.Getenv("POSTGRES_DSN") == "" || os.Getenv("INTERNAL_PUSH_SECRET") == "" {
 		return fmt.Errorf("audit delivery needs POSTGRES_DSN and INTERNAL_PUSH_SECRET")
 	}
@@ -145,9 +172,9 @@ func runAuditDelivery(ctx context.Context, mode string) error {
 	wrap := pushSecretMiddleware(os.Getenv("INTERNAL_PUSH_SECRET"))
 	if mode == "ingest" {
 		mux.HandleFunc("/internal/push/audit", wrap(receiver.Events))
-		mux.HandleFunc("/internal/push/audit-log", wrap(receiver.Log))
+		mux.HandleFunc("/internal/push/audit-log", verifier.protect(auditReaderSecret(), receiver.Log))
 	}
-	mux.HandleFunc("/internal/pull/audit-delivery", wrap(receiver.Status))
+	mux.HandleFunc("/internal/pull/audit-delivery", readerOrPush(os.Getenv("INTERNAL_PUSH_SECRET"), auditReaderSecret(), receiver.Status))
 	mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
 		json.NewEncoder(w).Encode(map[string]string{"status": "ok", "service": "kvisior-audit-" + mode})
 	})
@@ -172,25 +199,33 @@ func runAuditDelivery(ctx context.Context, mode string) error {
 		}
 		return netutil.LimitListener(ln, maxConns), nil
 	}
-	server := &http.Server{Addr: addr, Handler: mux, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 15 * time.Second, IdleTimeout: 60 * time.Second}
+	var httpHandler http.Handler = mux
+	if mode == "ingest" {
+		probes := http.NewServeMux()
+		probes.Handle("/health", mux)
+		probes.Handle("/ready", mux)
+		httpHandler = probes
+	}
+	server := &http.Server{Addr: addr, Handler: httpHandler, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 15 * time.Second, IdleTimeout: 60 * time.Second}
 	ln, err := listen(addr)
 	if err != nil {
 		return err
 	}
 	servers := []*http.Server{server}
 	failures := make(chan error, 2)
-	go func() { failures <- server.Serve(ln) }()
-	if tlsAddr := os.Getenv("KVISIOR_TLS_ADDR"); tlsAddr != "" {
-		tlsServer := &http.Server{Addr: tlsAddr, Handler: mux, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 15 * time.Second, IdleTimeout: 60 * time.Second}
+	if servingTLS != nil {
+		tlsServer := &http.Server{Addr: tlsAddr, TLSConfig: servingTLS, Handler: mux, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 15 * time.Second, IdleTimeout: 60 * time.Second}
 		tlsLn, err := listen(tlsAddr)
 		if err != nil {
-			return err
+			_ = ln.Close()
+			return fmt.Errorf("audit TLS listen %s: %w", tlsAddr, err)
 		}
 		servers = append(servers, tlsServer)
 		go func() {
-			failures <- tlsServer.ServeTLS(tlsLn, os.Getenv("KVISIOR_TLS_CERT_FILE"), os.Getenv("KVISIOR_TLS_KEY_FILE"))
+			failures <- tlsServer.ServeTLS(tlsLn, "", "")
 		}()
 	}
+	go func() { failures <- server.Serve(ln) }()
 	slog.Info("audit_delivery_listening", "component", "kvisior/audit-delivery", "role", mode, "workers", workers, "addr", addr, "max_conns", maxConns)
 	var serveErr error
 	select {

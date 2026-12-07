@@ -176,7 +176,7 @@ func (c *Scoped) InsertContainerLogEntries(ctx context.Context, node, ns, pod, c
 }
 
 func (c *Scoped) LoadLogCursors(ctx context.Context, node string) (map[string]time.Time, error) {
-	q := `SELECT key, cursor_ts FROM log_cursors WHERE cluster_id = $1`
+	q := `SELECT key, cursor_ts FROM log_cursors WHERE cluster_id = $1 AND file_offset IS NULL`
 	args := []any{c.id}
 	if node != "" {
 		args = append(args, node)
@@ -196,4 +196,61 @@ func (c *Scoped) LoadLogCursors(ctx context.Context, node string) (map[string]ti
 		}
 	}
 	return out, rows.Err()
+}
+
+type LogFileBatch struct {
+	Node      string              `json:"node"`
+	NS        string              `json:"ns"`
+	Pod       string              `json:"pod"`
+	Container string              `json:"container"`
+	Source    string              `json:"source"`
+	Start     int64               `json:"start"`
+	End       int64               `json:"end"`
+	ResetFrom *int64              `json:"resetFrom,omitempty"`
+	Entries   []ContainerLogEntry `json:"entries"`
+}
+
+// File keys contain no slash, unlike legacy namespace/pod/container keys.
+// Source hashes include the node, pod UID, container and file identity.
+func (c *Scoped) LogFileOffset(ctx context.Context, node, source string) (int64, error) {
+	var offset int64
+	err := c.s.pool.QueryRow(ctx, `SELECT file_offset FROM log_cursors WHERE cluster_id=$1 AND key=$2 AND node=$3`, c.id, "file:"+source, node).Scan(&offset)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return 0, nil
+	}
+	return offset, err
+}
+
+func (c *Scoped) InsertLogFileBatch(ctx context.Context, b LogFileBatch) (int64, error) {
+	tx, err := c.s.pool.Begin(ctx)
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback(ctx)
+	key := "file:" + b.Source
+	if _, err = tx.Exec(ctx, `INSERT INTO log_cursors(cluster_id,key,node,cursor_ts,file_offset) VALUES($1,$2,$3,NOW(),0) ON CONFLICT(cluster_id,key) DO NOTHING`, c.id, key, b.Node); err != nil {
+		return 0, err
+	}
+	var offset int64
+	if err = tx.QueryRow(ctx, `SELECT file_offset FROM log_cursors WHERE cluster_id=$1 AND key=$2 AND node=$3 FOR UPDATE`, c.id, key, b.Node).Scan(&offset); err != nil {
+		return 0, err
+	}
+	if offset != b.Start && (b.ResetFrom == nil || *b.ResetFrom != offset) {
+		return offset, nil
+	}
+	var rows [][]any
+	for _, entry := range b.Entries {
+		if ts, keep := partitionedTS(entry.Ts, ContainerLogTTL); keep && entry.Log != "" {
+			rows = append(rows, []any{c.id, ts, b.NS, b.Pod, b.Container, entry.Log})
+		}
+	}
+	if len(rows) > 0 {
+		if _, err = tx.CopyFrom(ctx, pgx.Identifier{"container_logs"}, []string{"cluster_id", "ts", "ns", "pod", "container", "log"}, pgx.CopyFromRows(rows)); err != nil {
+			return 0, err
+		}
+	}
+	if _, err = tx.Exec(ctx, `UPDATE log_cursors SET file_offset=$3,updated_at=NOW() WHERE cluster_id=$1 AND key=$2`, c.id, key, b.End); err != nil {
+		return 0, err
+	}
+	return b.End, tx.Commit(ctx)
 }

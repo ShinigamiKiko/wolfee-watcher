@@ -5,7 +5,9 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+	"time"
 )
 
 type fakeForwarder struct {
@@ -147,5 +149,141 @@ func TestStartAtEndKeepsPartialRecordForLater(t *testing.T) {
 	}
 	if len(f.events) != 1 {
 		t.Fatalf("got %d records; wanted completed partial record", len(f.events))
+	}
+}
+
+func TestReaderResumesThroughTwoRotations(t *testing.T) {
+	for _, names := range [][]string{
+		{"audit.log.2", "audit.log.1"},
+		{"audit-2026-12-01T10-00-00.000.log", "audit-2026-12-01T11-00-00.000.log"},
+	} {
+		dir := t.TempDir()
+		path := filepath.Join(dir, "audit.log")
+		f := &fakeForwarder{}
+		r := &Reader{Path: path, StateDir: t.TempDir(), Forwarder: f}
+		if err := r.load(); err != nil {
+			t.Fatal(err)
+		}
+		for i, id := range []string{"a", "b", "c"} {
+			if err := os.WriteFile(path, []byte(sample(id, "get")), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if i == 0 {
+				if err := r.poll(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if i < len(names) {
+				if err := os.Rename(path, filepath.Join(dir, names[i])); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+		for i := 0; i < 3; i++ {
+			if err := r.load(); err != nil {
+				t.Fatal(err)
+			}
+			if err := r.poll(); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if len(f.events) != 3 {
+			t.Fatalf("%v: delivered %d events", names, len(f.events))
+		}
+		for i, want := range []string{"a", "b", "c"} {
+			var ev struct{ ID string }
+			if err := json.Unmarshal(f.events[i], &ev); err != nil || ev.ID != "auditlog:"+want+":ResponseComplete" {
+				t.Fatalf("%v: unexpected event %d: %s", names, i, f.events[i])
+			}
+		}
+	}
+}
+
+func TestRotationGapKeepsSavedInode(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "audit.log")
+	f := &fakeForwarder{}
+	r := &Reader{Path: path, StateDir: t.TempDir(), Forwarder: f}
+	if err := os.WriteFile(path, []byte(sample("a", "get")), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.load(); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.poll(); err != nil {
+		t.Fatal(err)
+	}
+	saved := r.state
+	if err := os.Rename(path, path+".2"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(sample("c", "get")), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.poll(); err == nil || r.state != saved {
+		t.Fatalf("advanced across missing .1 backup: cursor %+v, error %v", r.state, err)
+	}
+}
+
+func TestRewrittenAuditAndLargeRecord(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "audit.log")
+	f := &fakeForwarder{}
+	r := &Reader{Path: path, StateDir: t.TempDir(), Forwarder: f}
+	if err := r.load(); err != nil {
+		t.Fatal(err)
+	}
+	write := func(data string) {
+		t.Helper()
+		if err := os.WriteFile(path, []byte(data), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	poll := func() {
+		t.Helper()
+		if err := r.poll(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(sample("before", "get"))
+	poll()
+	large := strings.Replace(sample("after", "list"), "{", "{\"requestObject\":{\"body\":\""+strings.Repeat("x", 9<<20)+"\"},", 1)
+	write(large)
+	poll()
+	poll()
+	if len(f.events) != 2 || !strings.Contains(string(f.events[1]), "auditlog:after:ResponseComplete") || r.state.Offset != int64(len(large)) {
+		t.Fatalf("events=%d offset=%d", len(f.events), r.state.Offset)
+	}
+}
+func TestSealedUnterminatedRecord(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "audit.log")
+	f := &fakeForwarder{}
+	r := &Reader{Path: path, StateDir: t.TempDir(), Forwarder: f}
+	if err := r.load(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(strings.TrimSuffix(sample("old", "get"), "\n")), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.poll(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(path, path+".1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(sample("new", "list")), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.poll(); err != nil {
+		t.Fatal(err)
+	}
+	r.sealedSince = time.Now().Add(-time.Minute)
+	if err := r.poll(); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.poll(); err != nil {
+		t.Fatal(err)
+	}
+	if len(f.events) != 2 {
+		t.Fatalf("got %d", len(f.events))
 	}
 }

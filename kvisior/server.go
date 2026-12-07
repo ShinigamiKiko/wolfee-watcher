@@ -74,20 +74,39 @@ func serve(ctx context.Context, addr string, handler http.Handler) error {
 		MaxHeaderBytes:    1 << 20,
 	}
 
-	var tlsSrv *http.Server
-	if tlsAddr := os.Getenv("KVISIOR_TLS_ADDR"); tlsAddr != "" {
-		certFile, keyFile := os.Getenv("KVISIOR_TLS_CERT_FILE"), os.Getenv("KVISIOR_TLS_KEY_FILE")
-		if certFile == "" || keyFile == "" {
-			return errors.New("KVISIOR_TLS_ADDR needs KVISIOR_TLS_CERT_FILE and KVISIOR_TLS_KEY_FILE")
+	var tlsServers []*http.Server
+	for _, prefix := range []string{"KVISIOR_TLS", "KVISIOR_AUDIT_TLS"} {
+		tlsAddr := os.Getenv(prefix + "_ADDR")
+		if tlsAddr == "" {
+			continue
 		}
-		tlsSrv = &http.Server{
+		certFile, keyFile := os.Getenv(prefix+"_CERT_FILE"), os.Getenv(prefix+"_KEY_FILE")
+		if certFile == "" || keyFile == "" {
+			return errors.New(prefix + " needs certificate and key files")
+		}
+		tlsHandler := handler
+		listenerTLS := &tls.Config{MinVersion: tls.VersionTLS12}
+		if prefix == "KVISIOR_AUDIT_TLS" {
+			mux := http.NewServeMux()
+			for _, path := range []string{"/internal/push/audit", "/internal/push/audit-log", "/internal/push/audit-log-nodes", "/internal/push/audit-log-status", "/internal/push/audit-spool-status", "/internal/pull/audit-delivery", "/internal/pull/audit-log-config"} {
+				mux.Handle(path, handler)
+			}
+			var err error
+			listenerTLS, err = auditListenerTLS("sentry-audit")
+			if err != nil {
+				return err
+			}
+			tlsHandler = mux
+		}
+		tlsSrv := &http.Server{
 			Addr:              tlsAddr,
-			Handler:           handler,
+			Handler:           tlsHandler,
 			ReadHeaderTimeout: 5 * time.Second,
 			IdleTimeout:       60 * time.Second,
 			MaxHeaderBytes:    1 << 20,
-			TLSConfig:         &tls.Config{MinVersion: tls.VersionTLS12},
+			TLSConfig:         listenerTLS,
 		}
+		tlsServers = append(tlsServers, tlsSrv)
 		go func() {
 			slog.Info("tls_listening", "component", "kvisior/main", "addr", tlsAddr)
 			if err := tlsSrv.ListenAndServeTLS(certFile, keyFile); err != nil && err != http.ErrServerClosed {
@@ -103,7 +122,7 @@ func serve(ctx context.Context, addr string, handler http.Handler) error {
 		<-ctx.Done()
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
-		if tlsSrv != nil {
+		for _, tlsSrv := range tlsServers {
 			_ = tlsSrv.Shutdown(shutdownCtx)
 		}
 		if err := srv.Shutdown(shutdownCtx); err != nil {

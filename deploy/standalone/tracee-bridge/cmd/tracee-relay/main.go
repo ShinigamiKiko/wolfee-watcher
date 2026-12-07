@@ -31,10 +31,10 @@ const (
 // Scan whole JSON lines; Tracee's diagnostics go to stderr. Never skip a
 // complete line just because the bridge is down or the disk is briefly full.
 func capture(r io.Reader, persist func([]json.RawMessage) error) error {
-	return captureWithQuarantine(r, persist, nil)
+	return captureWithQuarantine(context.Background(), r, persist, nil)
 }
 
-func captureWithQuarantine(r io.Reader, persist func([]json.RawMessage) error, quarantine func([]byte, string) error) error {
+func captureWithQuarantine(ctx context.Context, r io.Reader, persist func([]json.RawMessage) error, quarantine func([]byte, string) error) error {
 	lines := make(chan []byte)
 	done := make(chan struct{})
 	defer close(done)
@@ -61,26 +61,24 @@ func captureWithQuarantine(r io.Reader, persist func([]json.RawMessage) error, q
 	defer tick.Stop()
 	var batch []json.RawMessage
 	size := 0
-	flush := func() {
+	flush := func() error {
 		if len(batch) == 0 {
-			return
+			return nil
 		}
-		for {
-			if err := persist(batch); err == nil {
-				break
-			} else {
-				log.Printf("cannot persist Tracee batch (%d events), retrying: %v", len(batch), err)
-			}
-			time.Sleep(time.Second)
+		if err := retryStorage(ctx, "persist Tracee batch", func() error { return persist(batch) }); err != nil {
+			return err
 		}
 		batch = batch[:0]
 		size = 0
+		return nil
 	}
 	for {
 		select {
 		case line, ok := <-lines:
 			if !ok {
-				flush()
+				if err := flush(); err != nil {
+					return err
+				}
 				err := <-readError
 				if errors.Is(err, io.EOF) {
 					return nil
@@ -88,61 +86,134 @@ func captureWithQuarantine(r io.Reader, persist func([]json.RawMessage) error, q
 				return err
 			}
 			if !json.Valid(line) || line[0] != '{' {
-				flush()
-				if quarantine == nil { return fmt.Errorf("incomplete or invalid Tracee JSON record (%d bytes)", len(line)) }
-				for {
-					if err := quarantine(line, "invalid_json"); err == nil { break } else { log.Printf("cannot quarantine invalid Tracee record: %v", err) }
-					time.Sleep(time.Second)
+				if err := flush(); err != nil {
+					return err
+				}
+				if quarantine == nil {
+					return fmt.Errorf("incomplete or invalid Tracee JSON record (%d bytes)", len(line))
+				}
+				if err := retryStorage(ctx, "quarantine invalid Tracee record", func() error { return quarantine(line, "invalid_json") }); err != nil {
+					return err
 				}
 				log.Printf("tracee_record_quarantined reason=invalid_json bytes=%d", len(line))
 				continue
 			}
 			if size+len(line) > batchBytes {
-				flush()
+				if err := flush(); err != nil {
+					return err
+				}
 			}
 			batch = append(batch, json.RawMessage(line))
 			size += len(line)
 			if len(batch) >= batchEvents || size >= batchBytes {
-				flush()
+				if err := flush(); err != nil {
+					return err
+				}
 			}
 		case <-tick.C:
-			flush()
+			if err := flush(); err != nil {
+				return err
+			}
+		}
+	}
+}
+
+// Even on shutdown, attempt the write once so Tracee stdout can drain to disk.
+func retryStorage(ctx context.Context, operation string, write func() error) error {
+	for {
+		err := write()
+		if err == nil {
+			return nil
+		}
+		log.Printf("%s failed: %v", operation, err)
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("%s failed during shutdown: %w", operation, err)
+		case <-time.After(time.Second):
 		}
 	}
 }
 
 func quarantineRecord(base string, raw []byte, reason string) error {
 	dir := filepath.Join(base, "tracee-quarantine")
-	if err := os.MkdirAll(dir, 0700); err != nil { return err }
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return err
+	}
 	f, err := os.CreateTemp(dir, ".pending-")
-	if err != nil { return err }
+	if err != nil {
+		return err
+	}
 	tmp := f.Name()
 	defer os.Remove(tmp)
-	if _, err = f.Write(raw); err == nil { err = f.Sync() }
+	if _, err = f.Write(raw); err == nil {
+		err = f.Sync()
+	}
 	closeErr := f.Close()
-	if err != nil { return err }; if closeErr != nil { return closeErr }
+	if err != nil {
+		return err
+	}
+	if closeErr != nil {
+		return closeErr
+	}
 	name := fmt.Sprintf("%020d-%s-%s.raw", time.Now().UnixNano(), reason, alerts.NewDeliveryID())
-	if err := os.Rename(tmp, filepath.Join(dir, name)); err != nil { return err }
-	d, err := os.Open(dir); if err != nil { return err }; defer d.Close()
+	if err := os.Rename(tmp, filepath.Join(dir, name)); err != nil {
+		return err
+	}
+	d, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	defer d.Close()
 	return d.Sync()
 }
 
 func deliverBatch(ctx context.Context, client *http.Client, endpoint string, batch []json.RawMessage, quarantine func([]byte, string) error) bool {
-	data, err := json.Marshal(batch); if err != nil { return false }
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(data)); if err != nil { return false }
+	data, err := json.Marshal(batch)
+	if err != nil {
+		return false
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(data))
+	if err != nil {
+		return false
+	}
 	req.Header.Set("Content-Type", "application/json")
-	resp, err := client.Do(req); if err != nil { return false }
-	io.Copy(io.Discard, io.LimitReader(resp.Body, 4096)); resp.Body.Close()
-	if resp.StatusCode == http.StatusOK { return true }
-	if resp.StatusCode != http.StatusBadRequest && resp.StatusCode != http.StatusRequestEntityTooLarge { return false }
+	resp, err := client.Do(req)
+	if err != nil {
+		return false
+	}
+	_, readErr := io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+	resp.Body.Close()
+	if readErr != nil {
+		return false
+	}
+	if resp.StatusCode == http.StatusOK {
+		return true
+	}
+	if resp.StatusCode != http.StatusBadRequest && resp.StatusCode != http.StatusRequestEntityTooLarge {
+		return false
+	}
 	if len(batch) > 1 {
-		for _, record := range batch { if !deliverBatch(ctx, client, endpoint, []json.RawMessage{record}, quarantine) { return false } }
+		for _, record := range batch {
+			if !deliverBatch(ctx, client, endpoint, []json.RawMessage{record}, quarantine) {
+				return false
+			}
+		}
 		return true
 	}
 	reason := fmt.Sprintf("bridge_http_%d", resp.StatusCode)
-	if err := quarantine(data, reason); err != nil { log.Printf("tracee_quarantine_write_failed reason=%s error=%v", reason, err); return false }
+	if err := quarantine(data, reason); err != nil {
+		log.Printf("tracee_quarantine_write_failed reason=%s error=%v", reason, err)
+		return false
+	}
 	log.Printf("tracee_batch_quarantined reason=%s events=%d bytes=%d", reason, len(batch), len(data))
 	return true
+}
+
+func newDeliveryClient() *http.Client {
+	return &http.Client{
+		Timeout:       15 * time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
 }
 
 func run() error {
@@ -156,10 +227,12 @@ func run() error {
 	query := endpoint.Query()
 	query.Set("node", os.Getenv("NODE_NAME"))
 	endpoint.RawQuery = query.Encode()
-	client := &http.Client{Timeout: 15 * time.Second}
+	client := newDeliveryClient()
 	queue := alerts.NewPushQueue("tracee-source", 1, 1, 1, time.Second, 2*time.Second,
 		func(ctx context.Context, batches [][]json.RawMessage) bool {
-			return deliverBatch(ctx, client, endpoint.String(), batches[0], func(raw []byte, reason string) error { return quarantineRecord(os.Getenv("DELIVERY_SPOOL_DIR"), raw, reason) })
+			return deliverBatch(ctx, client, endpoint.String(), batches[0], func(raw []byte, reason string) error {
+				return quarantineRecord(os.Getenv("DELIVERY_SPOOL_DIR"), raw, reason)
+			})
 		})
 	defer queue.Close()
 
@@ -170,12 +243,15 @@ func run() error {
 		defer t.Stop()
 		for {
 			select {
-			case <-ctx.Done(): return
+			case <-ctx.Done():
+				return
 			case <-t.C:
 				stats := queue.Stats()
 				files, err := filepath.Glob(filepath.Join(os.Getenv("DELIVERY_SPOOL_DIR"), "tracee-quarantine", "*.raw"))
 				log.Printf("tracee_delivery_backlog records=%d bytes=%d oldest_seconds=%.0f quarantine_records=%d stats_error=%q", stats.Records, stats.Bytes, stats.OldestAgeSeconds, len(files), stats.Error)
-				if err != nil { log.Printf("tracee_quarantine_scan_error: %v", err) }
+				if err != nil {
+					log.Printf("tracee_quarantine_scan_error: %v", err)
+				}
 			}
 		}
 	}()
@@ -189,7 +265,9 @@ func run() error {
 	if err := cmd.Start(); err != nil {
 		return err
 	}
-	if err := captureWithQuarantine(stdout, queue.Push, func(raw []byte, reason string) error { return quarantineRecord(os.Getenv("DELIVERY_SPOOL_DIR"), raw, reason) }); err != nil {
+	if err := captureWithQuarantine(ctx, stdout, queue.Push, func(raw []byte, reason string) error {
+		return quarantineRecord(os.Getenv("DELIVERY_SPOOL_DIR"), raw, reason)
+	}); err != nil {
 		_ = cmd.Process.Kill()
 		_ = cmd.Wait()
 		return err

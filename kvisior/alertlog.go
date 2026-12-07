@@ -6,6 +6,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/wolfee-watcher/kvisior/internal/clusterctx"
@@ -47,6 +48,12 @@ func handleAlertLog(st *store.Store, w http.ResponseWriter, r *http.Request) {
 		alerts = wrapper.Alerts
 	}
 
+	for _, alert := range alerts {
+		if strings.EqualFold(strings.TrimSpace(alert.Source), "block-policy") || strings.HasPrefix(alert.Fingerprint, "block-policy:") {
+			http.Error(w, "reserved audit alert identity", http.StatusForbidden)
+			return
+		}
+	}
 	cl := clusterctx.ForPush(r)
 	if cl == "" {
 		cl = store.DefaultCluster

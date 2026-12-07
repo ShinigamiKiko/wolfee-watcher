@@ -85,6 +85,7 @@ var Grants = map[string][]TableGrant{
 	},
 
 	RoleAnomaly: {
+		{"alerts", "SELECT, INSERT"},
 		{"clusters", "SELECT"},
 		{"integrations", "SELECT, INSERT, UPDATE, DELETE"},
 		{"network_baselines", "SELECT, INSERT, UPDATE"},

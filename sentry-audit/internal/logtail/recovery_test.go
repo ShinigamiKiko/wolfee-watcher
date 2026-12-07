@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/wolfee-watcher/sentry-audit/internal/webhook"
 )
@@ -84,7 +85,13 @@ func TestEveryRotatedFileIsRecoveredAfterOutage(t *testing.T) {
 	appendLine(t, path, record("a1"))
 	_ = step(t, tail)
 	for i, name := range []string{"b1", "c1", "d1"} {
-		if err := os.Rename(path, fmt.Sprintf("%s.%d", path, i+1)); err != nil {
+		// Model a writer that increments its backup number after each rotation.
+		rotated := fmt.Sprintf("%s.%d", path, i+1)
+		stamp := time.Unix(1_700_000_000+int64(i), 0)
+		if err := os.Chtimes(path, stamp, stamp); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Rename(path, rotated); err != nil {
 			t.Fatal(err)
 		}
 		appendLine(t, path, record(name))
@@ -111,7 +118,13 @@ func TestEveryRotatedFileIsRecoveredAfterRestart(t *testing.T) {
 	old.file.Close()
 	appendLine(t, path, record("a-tail"))
 	for i, name := range []string{"b1", "c1"} {
-		if err := os.Rename(path, fmt.Sprintf("%s.%d", path, i+1)); err != nil {
+		// Model a writer that increments its backup number after each rotation.
+		rotated := fmt.Sprintf("%s.%d", path, i+1)
+		stamp := time.Unix(1_700_000_000+int64(i), 0)
+		if err := os.Chtimes(path, stamp, stamp); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Rename(path, rotated); err != nil {
 			t.Fatal(err)
 		}
 		appendLine(t, path, record(name))
@@ -153,15 +166,15 @@ func TestRecovery_CheckpointedFileGone(t *testing.T) {
 	}
 	c := &collector{}
 	restarted := New(path, dir, DefaultFilter(), c.sink)
-	if err := restarted.open(true); err != nil {
-		t.Fatal(err)
+	before, err := restarted.loadCheckpoint()
+	if err != nil {
+		t.Fatal("expected saved checkpoint")
 	}
-	defer func() { restarted.file.Close() }()
-	if err := step(t, restarted); err != nil {
-		t.Fatal(err)
+	if err := restarted.open(true); err == nil {
+		t.Fatal("silently skipped a missing checkpointed file")
 	}
-	if c.names() != "b1,c1" {
-		t.Fatalf("recovered %q when the checkpointed file was already removed", c.names())
+	if after, err := restarted.loadCheckpoint(); err != nil || after != before || c.names() != "" {
+		t.Fatal("checkpoint or receiver advanced across a rotation gap")
 	}
 }
 
@@ -191,7 +204,7 @@ func TestRejectedRecordIsIsolatedAndSkipped(t *testing.T) {
 	if c.names() != "one,two,three,four" || tail.Stats.Rejected.Load() != 1 {
 		t.Fatalf("delivered %q, rejected %d", c.names(), tail.Stats.Rejected.Load())
 	}
-	if tail.committed != tail.offset {
+	if tail.acked.Offset != tail.read.Offset {
 		t.Fatal("the checkpoint must move past a rejected record")
 	}
 }
@@ -227,7 +240,7 @@ func TestRecovery_FailedBatch(t *testing.T) {
 	if tail.Stats.Lines.Load() != read {
 		t.Fatalf("retries re-read the file: %d lines, then %d", read, tail.Stats.Lines.Load())
 	}
-	if tail.committed != 0 {
+	if tail.acked.Offset != 0 {
 		t.Fatal("the checkpoint moved before the batch was acknowledged")
 	}
 	fail = false
@@ -237,5 +250,202 @@ func TestRecovery_FailedBatch(t *testing.T) {
 	}
 	if c.names() != "r0,r1,r2,r3,r4,later" {
 		t.Fatalf("delivered %q", c.names())
+	}
+}
+
+func TestRotationDoesNotCrossMissingNumberedBackup(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "audit.log")
+	appendLine(t, path, record("a"))
+	tail := New(path, dir, DefaultFilter(), (&collector{}).sink)
+	if err := tail.open(true); err != nil {
+		t.Fatal(err)
+	}
+	defer tail.file.Close()
+	if err := os.Rename(path, path+".2"); err != nil {
+		t.Fatal(err)
+	}
+	appendLine(t, path, record("c"))
+	before, _ := tail.loadCheckpoint()
+	if err := tail.open(false); err == nil {
+		t.Fatal("skipped missing audit.log.1")
+	}
+	if after, _ := tail.loadCheckpoint(); after != before {
+		t.Fatal("overwrote the recoverable checkpoint")
+	}
+}
+
+func TestOrderBackupsAcrossRotations(t *testing.T) {
+	older := time.Unix(1, 0)
+	newer := time.Unix(2, 0)
+	for _, tt := range []struct {
+		name  string
+		files []logFile
+		first string
+	}{
+		{"numbered", []logFile{{path: "audit.log.1", mtime: newer}, {path: "audit.log.2", mtime: older}}, "audit.log.2"},
+		{"timestamped", []logFile{{path: "audit-2026-12-01T11-00-00.000.log", mtime: older}, {path: "audit-2026-12-01T10-00-00.000.log", mtime: newer}}, "audit-2026-12-01T10-00-00.000.log"},
+		{"ambiguous", []logFile{{path: "audit.log.1", mtime: older}, {path: "audit.log.2", mtime: older}}, ""},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			err := orderBackups(tt.files, "audit.log")
+			if tt.first == "" {
+				if err == nil {
+					t.Fatal("accepted ambiguous numbered rotation")
+				}
+			} else if err != nil || tt.files[0].path != tt.first {
+				t.Fatalf("first = %s, error = %v", tt.files[0].path, err)
+			}
+		})
+	}
+}
+
+func TestCopyTruncateRegrowsPastCursor(t *testing.T) {
+	for _, restart := range []bool{false, true} {
+		t.Run(fmt.Sprintf("restart=%v", restart), func(t *testing.T) {
+			dir := t.TempDir()
+			path := filepath.Join(dir, "audit.log")
+			appendLine(t, path, "")
+			c := &collector{}
+			tail := New(path, dir, DefaultFilter(), c.sink)
+			if err := tail.open(true); err != nil {
+				t.Fatal(err)
+			}
+			defer func() { tail.file.Close() }()
+			appendLine(t, path, record("old"))
+			if err := step(t, tail); err != nil {
+				t.Fatal(err)
+			}
+			tail.saveCheckpoint(true)
+			if err := os.WriteFile(path, []byte(record("new")+record("following")), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if restart {
+				tail.file.Close()
+				tail = New(path, dir, DefaultFilter(), c.sink)
+				if err := tail.open(true); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := step(t, tail); err != nil {
+				t.Fatal(err)
+			}
+			if c.names() != "old,new,following" {
+				t.Fatal(c.names())
+			}
+		})
+	}
+}
+
+func TestSplitBatchKeepsOnlyUnfinishedSuffix(t *testing.T) {
+	for _, restart := range []bool{false, true} {
+		t.Run(fmt.Sprintf("restart=%v", restart), func(t *testing.T) {
+			dir := t.TempDir()
+			path := filepath.Join(dir, "audit.log")
+			appendLine(t, path, "")
+			c := &collector{}
+			sink := func(ctx context.Context, b []Record) error {
+				if len(b) > 1 {
+					return ErrRejected
+				}
+				if b[0].Event.Name == "later" {
+					return context.DeadlineExceeded
+				}
+				return c.sink(ctx, b)
+			}
+			tail := New(path, dir, DefaultFilter(), sink)
+			if err := tail.open(true); err != nil {
+				t.Fatal(err)
+			}
+			defer func() { tail.file.Close() }()
+			appendLine(t, path, record("accepted")+record("later"))
+			if err := tail.drain(context.Background()); !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("expected retry, got %v", err)
+			}
+			if c.names() != "accepted" || len(tail.pending) != 1 {
+				t.Fatal("accepted prefix not acknowledged")
+			}
+			if restart {
+				tail.file.Close()
+				tail = New(path, dir, DefaultFilter(), c.sink)
+				if err := tail.open(true); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				tail.sink = c.sink
+			}
+			if err := step(t, tail); err != nil {
+				t.Fatal(err)
+			}
+			if c.names() != "accepted,later" {
+				t.Fatal(c.names())
+			}
+		})
+	}
+}
+
+func TestRotationDiscardsOnlySealedPartialTail(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "audit.log")
+	appendLine(t, path, "")
+	c := &collector{}
+	tail := New(path, dir, DefaultFilter(), c.sink)
+	tail.PollInterval = time.Second
+	if err := tail.open(true); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { tail.file.Close() }()
+	appendLine(t, path, record("complete")+"partial")
+	if err := step(t, tail); err != nil {
+		t.Fatal(err)
+	}
+	if tail.Stats.Rejected.Load() != 0 {
+		t.Fatal("live partial rejected")
+	}
+	if err := os.Rename(path, path+".1"); err != nil {
+		t.Fatal(err)
+	}
+	appendLine(t, path, record("next"))
+	appendLine(t, path+".tmp", record("unrelated"))
+	if err := tail.open(false); err == nil {
+		t.Fatal("advanced without stable backup observation")
+	}
+	tail.sealedSince = time.Now().Add(-2 * time.Second)
+	if err := step(t, tail); err != nil {
+		t.Fatal(err)
+	}
+	if c.names() != "complete,next" || tail.Stats.Rejected.Load() != 1 {
+		t.Fatalf("events %s; rejected %d", c.names(), tail.Stats.Rejected.Load())
+	}
+	appendLine(t, path+".2.gz", "")
+	files, err := tail.retained(0)
+	if err != nil || len(files) != 2 {
+		t.Fatalf("unexpected inventory: %v %v", files, err)
+	}
+}
+
+func TestMeasureUsesTimestampRotationOrder(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "audit.log")
+	appendLine(t, path, "")
+	tail := New(path, dir, DefaultFilter(), nil)
+	if err := tail.open(true); err != nil {
+		t.Fatal(err)
+	}
+	defer tail.file.Close()
+	first := filepath.Join(dir, "audit-2026-12-01T10-00-00.000.log")
+	second := filepath.Join(dir, "audit-2026-12-01T11-00-00.000.log")
+	if err := os.Rename(path, first); err != nil {
+		t.Fatal(err)
+	}
+	appendLine(t, second, "next")
+	appendLine(t, path, "live")
+	if err := os.Chtimes(second, time.Unix(1, 0), time.Unix(1, 0)); err != nil {
+		t.Fatal(err)
+	}
+	tail.measure()
+	s := tail.Status()
+	if s.BacklogBytes != 8 || s.BacklogFiles != 2 || s.Headroom == nil || *s.Headroom != 1 {
+		t.Fatalf("wrong backlog: %+v", s)
 	}
 }

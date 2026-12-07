@@ -7,6 +7,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"os"
 	"strings"
 	"time"
 
@@ -17,8 +18,6 @@ import (
 	"github.com/wolfee-watcher/cert-server/internal/issuer"
 	"github.com/wolfee-watcher/pkg/mtls"
 )
-
-const allowedNamespace = "wolfee-watcher"
 
 const (
 	maxIssueBodyBytes = 8 << 10
@@ -179,6 +178,10 @@ func (s *Server) validateToken(ctx context.Context, token string) (string, error
 		return "", fmt.Errorf("token not authenticated")
 	}
 
+	allowedNamespace := os.Getenv("POD_NAMESPACE")
+	if allowedNamespace == "" {
+		allowedNamespace = "wolfee-watcher"
+	}
 	ns := review.Status.User.Extra["authentication.kubernetes.io/namespace"]
 	if len(ns) > 0 && ns[0] == allowedNamespace {
 		sa := review.Status.User.Extra["authentication.kubernetes.io/serviceaccount.name"]

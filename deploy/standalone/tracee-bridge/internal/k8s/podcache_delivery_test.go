@@ -68,3 +68,16 @@ func TestRecreatedPodRetainsDistinctUIDs(t *testing.T) {
 		t.Fatalf("pod UIDs mixed: %+v %+v", old, current)
 	}
 }
+
+func TestEnrichRejectsOtherNode(t *testing.T) {
+	pc := &PodCache{cache: map[string]PodInfo{"id": {PodName: "api", Namespace: "ns-a", NodeName: "node-a", PodUID: "uid-a"}}}
+	var pod, ns, uid string
+	node := "node-b"
+	if pc.Enrich("id", &pod, &ns, &node, &uid) || pod != "" || ns != "" || uid != "" {
+		t.Fatalf("cross-node attribution %s/%s", ns, pod)
+	}
+	node = "node-a"
+	if !pc.Enrich("id", &pod, &ns, &node, &uid) || pod != "api" || ns != "ns-a" || uid != "uid-a" {
+		t.Fatal("matching node did not restore pod identity")
+	}
+}

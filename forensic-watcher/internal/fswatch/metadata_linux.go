@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 	"syscall"
@@ -15,7 +16,14 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-func readMetadata(path string, info os.FileInfo) (*FileMetadata, error) {
+func readMetadata(root *os.Root, name string, info os.FileInfo) (*FileMetadata, error) {
+	parent, err := root.OpenFile(filepath.Dir(name), os.O_RDONLY|unix.O_DIRECTORY, 0)
+	if err != nil {
+		return nil, err
+	}
+	defer parent.Close()
+	// Linux l*xattr operates on a path. Pin its parent and avoid following the final symlink.
+	path := fmt.Sprintf("/proc/self/fd/%d/%s", parent.Fd(), filepath.Base(name))
 	st, ok := info.Sys().(*syscall.Stat_t)
 	if !ok {
 		return nil, fmt.Errorf("missing stat metadata for %s", path)
