@@ -2,6 +2,13 @@
   color: var(--accent);
   border-color: var(--border-active);
 }
+.fns-term-picker,
+.fns-term-session {
+  position: fixed;
+  inset: 0;
+  margin: auto;
+  box-sizing: border-box;
+}
 .fns-term-picker {
   color: var(--text-primary);
   background: var(--bg-surface);
@@ -12,7 +19,8 @@
   max-height: 85dvh;
   overflow: auto;
 }
-.fns-term-picker::backdrop {
+.fns-term-picker::backdrop,
+.fns-term-session::backdrop {
   background: #080b14af;
 }
 .fns-term-picker header,
@@ -65,4 +73,58 @@
 }
 .fns-term-picker footer {
   justify-content: flex-end;
+}
+
+.fns-term-session {
+  width: min(880px, calc(100vw - 24px));
+  height: min(550px, calc(100dvh - 24px));
+  max-width: none;
+  max-height: none;
+  padding: 0;
+  overflow: hidden;
+  color: var(--text-primary);
+  background: var(--bg-surface);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+}
+.fns-term-session[open] {
+  display: grid;
+  grid-template-rows: auto auto minmax(0, 1fr) auto;
+}
+.fns-term-session header,
+.fns-term-session footer {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  justify-content: space-between;
+  padding: 10px 16px;
+}
+.fns-term-session h2 {
+  margin: 0;
+  font-size: 17px;
+}
+.fns-term-context {
+  padding: 6px 16px;
+  color: var(--text-secondary);
+  font: 12px/1.5 var(--font-mono);
+  overflow-wrap: anywhere;
+}
+.fns-term-screen {
+  min-width: 0;
+  overflow: hidden;
+  padding: 8px;
+  background: #0f131a;
+}
+.fns-term-screen .xterm {
+  height: 100%;
+}
+.fns-term-session footer {
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
+.fns-term-session [role='status'] {
+  margin-right: auto;
+  min-width: 0;
+  color: var(--text-secondary);
+  overflow-wrap: anywhere;
 }

@@ -1,31 +1,8 @@
 import { Terminal } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
-import terminalCSS from '@xterm/xterm/css/xterm.css?inline';
-import windowCSS from './window.css?inline';
+import '@xterm/xterm/css/xterm.css';
 
-export function attach(win, target, onEnd) {
-  const doc = win.document;
-  const node = (tag, text) => {
-    const e = doc.createElement(tag);
-    if (text) e.textContent = text;
-    return e;
-  };
-  const style = node('style', terminalCSS + '\n' + windowCSS);
-  doc.head.append(style);
-  doc.documentElement.lang = 'en';
-  doc.title = target.get('container') + ' · Container terminal';
-  const header = node('header'),
-    title = node('h1', 'Container terminal'),
-    state = node('span', 'Connecting…');
-  state.setAttribute('role', 'status');
-  header.append(title, state);
-  const context = node('p', ['cluster', 'ns', 'pod', 'container'].map(k => target.get(k)).join(' / '));
-  const screen = node('main'),
-    footer = node('footer'),
-    disconnect = node('button', 'Disconnect'),
-    close = node('button', 'Close window');
-  footer.append(disconnect, close);
-  doc.body.replaceChildren(header, context, screen, footer);
+export function attach(screen, target, onStatus, onEnd) {
   const term = new Terminal({
     cursorBlink: true,
     scrollback: 1000,
@@ -40,10 +17,16 @@ export function attach(win, target, onEnd) {
   // Container output is untrusted. Do not process clipboard or hyperlink escapes.
   term.parser.registerOscHandler(52, () => true);
   term.parser.registerOscHandler(8, () => true);
-  const socket = new WebSocket(
-    'wss://' + location.host + '/v1/forensics/terminal/stream?' + target.toString(),
-    'wolfee.terminal.v1',
-  );
+  let socket;
+  try {
+    socket = new WebSocket(
+      'wss://' + location.host + '/v1/forensics/terminal/stream?' + target.toString(),
+      'wolfee.terminal.v1',
+    );
+  } catch (error) {
+    term.dispose();
+    throw error;
+  }
   socket.binaryType = 'arraybuffer';
   const encoder = new TextEncoder();
   let pendingOutput = 0;
@@ -56,8 +39,7 @@ export function attach(win, target, onEnd) {
     socket.close();
     observer.disconnect();
     term.options.disableStdin = true;
-    state.textContent = reason;
-    disconnect.disabled = true;
+    onStatus(reason);
     onEnd();
   }
   function size() {
@@ -66,7 +48,7 @@ export function attach(win, target, onEnd) {
     if (socket.readyState === WebSocket.OPEN)
       socket.send(JSON.stringify({ Width: Math.min(500, term.cols), Height: Math.min(200, term.rows) }));
   }
-  const observer = new win.ResizeObserver(size);
+  const observer = new ResizeObserver(size);
   observer.observe(screen);
   const send = bytes => {
     if (!ready || socket.readyState !== WebSocket.OPEN) return;
@@ -79,7 +61,8 @@ export function attach(win, target, onEnd) {
   term.onData(data => send(encoder.encode(data)));
   term.onBinary(data => send(Uint8Array.from(data, c => c.charCodeAt(0))));
   socket.onopen = () => {
-    state.textContent = 'Checking shells…';
+    if (ended) return;
+    onStatus('Checking shells…');
     size();
   };
   socket.onmessage = event => {
@@ -99,9 +82,9 @@ export function attach(win, target, onEnd) {
     try {
       const msg = JSON.parse(event.data);
       if (msg.type === 'shell') {
-        state.textContent = 'Connected · ' + msg.message;
+        onStatus('Connected · ' + msg.message);
         ready = true;
-        term.focus();
+        if (screen.closest('dialog')?.contains(document.activeElement)) term.focus();
       } else if (msg.type === 'error' || msg.type === 'closed') {
         end(msg.message);
       } else end('Unexpected terminal response');
@@ -111,19 +94,21 @@ export function attach(win, target, onEnd) {
   };
   socket.onerror = () => end('Connection failed. Check access and cluster availability.');
   socket.onclose = () => end('Disconnected');
-  disconnect.onclick = () => end();
-  close.onclick = () => {
-    end();
-    win.close();
-  };
-  win.addEventListener(
-    'pagehide',
-    () => {
-      end();
+  size();
+  let disposed = false;
+  return {
+    focus() {
+      if (ready) term.focus();
+    },
+    dispose() {
+      if (disposed) return;
+      disposed = true;
+      ended = true;
+      ready = false;
+      observer.disconnect();
+      socket.onopen = socket.onmessage = socket.onerror = socket.onclose = null;
+      socket.close();
       term.dispose();
     },
-    { once: true },
-  );
-  size();
-  return () => end();
+  };
 }
