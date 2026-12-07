@@ -23,11 +23,11 @@ func TestUnstorableBytesDoNotStallTheBatch(t *testing.T) {
 	e.hub = nil
 	yes := true
 	bad := event("nul-log")
-	bad.Kind = auditrules.KindGet
+	bad.Kind = auditrules.KindDelete
 	bad.Name = "x\x00y"
 	bad.Allowed = &yes
 	good := event("good-log")
-	good.Kind = auditrules.KindGet
+	good.Kind = auditrules.KindDelete
 	good.Allowed = &yes
 	if err := e.IngestLog(f.ctx, f.cluster, []LogRecord{{Event: bad}, {Event: good}}); err != nil {
 		t.Fatalf("a NUL byte in a record failed the batch: %v", err)
@@ -656,7 +656,7 @@ func TestIngest_PreUpgradeRecord(t *testing.T) {
 	yes := true
 	record := func(auditID string, at time.Time) LogRecord {
 		ev := event(auditID)
-		ev.Kind, ev.Resource, ev.Name, ev.User = auditrules.KindGet, "secrets", "db", "a.sokolov"
+		ev.Kind, ev.Resource, ev.Name, ev.User = auditrules.KindDelete, "secrets", "db", "a.sokolov"
 		ev.Timestamp, ev.AuditID, ev.Allowed, ev.StatusCode = at, auditID, &yes, 200
 		return LogRecord{Event: ev}
 	}

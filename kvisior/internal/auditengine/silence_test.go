@@ -13,7 +13,7 @@ func TestSilence_RulesStillRun(t *testing.T) {
 	f := database(t)
 	t.Cleanup(func() { f.pool.Exec(context.Background(), "DELETE FROM audit_silences WHERE cluster_id=$1", f.cluster) })
 	scope := f.st.Cluster(f.cluster)
-	if _, err := scope.CreateAuditSilence(f.ctx, store.AuditSilence{User: "alice", Object: "configmaps/prod/*"}, time.Hour); err != nil {
+	if _, err := scope.CreateAuditSilence(f.ctx, store.AuditSilence{User: "alice", Object: "pods/prod/*"}, time.Hour); err != nil {
 		t.Fatal(err)
 	}
 	e := f.engine(eachRule())

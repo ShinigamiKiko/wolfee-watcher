@@ -19,7 +19,8 @@ func (s *Store) ReplacePolicies(ctx context.Context, ids []string, raws [][]byte
 	for i, raw := range raws {
 		if _, err := tx.Exec(ctx,
 			`INSERT INTO runtime_policies (id, data, updated_at) VALUES ($1, $2, NOW())
-			 ON CONFLICT (id) DO UPDATE SET data = EXCLUDED.data, updated_at = NOW()`,
+			 ON CONFLICT (id) DO UPDATE SET data = EXCLUDED.data, updated_at = NOW()
+			 WHERE runtime_policies.data IS DISTINCT FROM EXCLUDED.data`,
 			ids[i], raw); err != nil {
 			return err
 		}

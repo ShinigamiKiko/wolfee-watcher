@@ -11,7 +11,6 @@ import (
 	"github.com/wolfee-watcher/kvisior/internal/clusterctx"
 	"github.com/wolfee-watcher/kvisior/internal/hub"
 	"github.com/wolfee-watcher/kvisior/internal/podindex"
-	"github.com/wolfee-watcher/kvisior/internal/podwatch"
 	"github.com/wolfee-watcher/kvisior/internal/rules"
 	"github.com/wolfee-watcher/kvisior/internal/store"
 )
@@ -33,7 +32,6 @@ const (
 type Handler struct {
 	hub      hub.Publisher
 	localHub hub.Publisher
-	matcher  *rules.Matcher
 	audit    *auditengine.Engine
 	store    *store.Store
 	writeSem chan struct{}
@@ -62,11 +60,10 @@ func (h *Handler) resolveClient(cluster, ip string, at time.Time) *podindex.Clie
 	return nil
 }
 
-func New(pub, local hub.Publisher, m *rules.Matcher, audit *auditengine.Engine, st *store.Store) *Handler {
+func New(pub, local hub.Publisher, audit *auditengine.Engine, st *store.Store) *Handler {
 	return &Handler{
 		hub:      pub,
 		localHub: local,
-		matcher:  m,
 		audit:    audit,
 		store:    st,
 		writeSem: make(chan struct{}, maxConcurrentWrites),
@@ -132,6 +129,11 @@ func (h *Handler) HandleEvents(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
+	matcher, err := h.store.Cluster(clusterctx.ForPush(r)).RuntimeMatcher(r.Context())
+	if err != nil {
+		http.Error(w, "policy store unavailable", http.StatusServiceUnavailable)
+		return
+	}
 	for _, raw := range body.Events {
 		var ev map[string]any
 		if err := json.Unmarshal(raw, &ev); err != nil || ev == nil {
@@ -140,25 +142,13 @@ func (h *Handler) HandleEvents(w http.ResponseWriter, r *http.Request) {
 		}
 		{
 			sc, _ := ev["syscall"].(string)
-			matches := h.matcher.Match(ev)
-			selected := rules.IsBinaryExec(sc) || len(matches) > 0
-			if !h.syncWrite(w, r, "selected runtime event", func(ctx context.Context) error {
-				scope := h.cluster(r)
-				if !selected {
-					var err error
-					selected, err = podwatch.Selected(ctx, scope, ev)
-					if err != nil {
-						return err
-					}
+			matches := matcher.Match(ev)
+			if rules.IsBinaryExec(sc) || len(matches) > 0 {
+				if !h.syncWrite(w, r, "selected runtime event", func(ctx context.Context) error {
+					return h.cluster(r).InsertBinaryExecEvent(ctx, raw)
+				}) {
+					return
 				}
-				if selected {
-					return scope.InsertBinaryExecEvent(ctx, raw)
-				}
-				return nil
-			}) {
-				return
-			}
-			if selected {
 				h.hub.Publish(hub.Event{Cluster: clusterctx.ForPush(r), Type: "tracee_event", Data: raw})
 			}
 			for _, v := range matches {

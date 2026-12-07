@@ -130,6 +130,7 @@ func (a *Alerter) Evaluate(ev *mapper.UIEvent) error {
 		}
 		id := sha256.Sum256(append([]byte(r.ID+"\x00"), payload...))
 		al := alertspkg.AlertLog{
+			Timestamp:   &ev.Ts,
 			DeliveryID:  fmt.Sprintf("%x", id[:]),
 			DetType:     detType,
 			Source:      sourceTag,
@@ -169,9 +170,9 @@ func (a *Alerter) persist(al alertspkg.AlertLog) {
 	_, err := a.pool.Exec(ctx, `
 		INSERT INTO alerts
 		  (source, det_type, rule_id, rule_name, severity, namespace, target, syscall, detail, fingerprint, data)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
+		SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11 WHERE EXISTS (SELECT 1 FROM runtime_policies WHERE enabled AND alert_only AND id=$3 AND updated_at <= $12)`,
 		al.Source, al.DetType, al.RuleID, al.RuleName, al.Severity, al.Namespace,
-		al.Target, al.Syscall, al.Detail, al.Fingerprint, al.Data,
+		al.Target, al.Syscall, al.Detail, al.Fingerprint, al.Data, al.Timestamp,
 	)
 	if err != nil {
 		log.Printf("[alerter] fallback persist error: %v", err)

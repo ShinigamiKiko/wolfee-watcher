@@ -128,7 +128,7 @@ func (a *Alerter) Evaluate(ctx context.Context, ev *mapper.UIEvent, sourceID str
 		deliveryID := fmt.Sprintf("%x", sha256.Sum256([]byte(sourceID+"\x00"+r.ID)))
 		tag, err := a.pool.Exec(ctx, `INSERT INTO alerts
  (cluster_id,ts,source,det_type,rule_id,rule_name,severity,namespace,target,syscall,detail,fingerprint,data,source_delivery_id)
- VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)
+ SELECT $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14 WHERE EXISTS (SELECT 1 FROM runtime_policies WHERE enabled AND alert_only AND id=$5 AND updated_at <= $2)
  ON CONFLICT(cluster_id,source_delivery_id) WHERE source_delivery_id IS NOT NULL DO NOTHING`,
 			mtls.ClusterID(), al.Timestamp, al.Source, al.DetType, al.RuleID, al.RuleName, al.Severity, al.Namespace, al.Target, al.Syscall, al.Detail, al.Fingerprint, al.Data, deliveryID)
 		if err != nil {

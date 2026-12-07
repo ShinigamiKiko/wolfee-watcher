@@ -37,22 +37,18 @@ const (
 )
 
 type Handler struct {
-	hub          hub.Publisher
-	localHub     hub.Publisher
-	matcher      *rules.Matcher
-	auditMatcher *rules.AuditMatcher
-	store        *store.Store
-	writeSem     chan struct{}
+	hub hub.Publisher
+
+	store    *store.Store
+	writeSem chan struct{}
 }
 
-func New(pub, local hub.Publisher, m *rules.Matcher, am *rules.AuditMatcher, st *store.Store) *Handler {
+func New(pub hub.Publisher, st *store.Store) *Handler {
 	return &Handler{
-		hub:          pub,
-		localHub:     local,
-		matcher:      m,
-		auditMatcher: am,
-		store:        st,
-		writeSem:     make(chan struct{}, maxConcurrentWrites),
+		hub: pub,
+
+		store:    st,
+		writeSem: make(chan struct{}, maxConcurrentWrites),
 	}
 }
 
@@ -109,9 +105,19 @@ func (h *Handler) HandleEvents(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
+	matcher, err := h.store.RuntimeMatcher(r.Context())
+	if err != nil {
+		http.Error(w, "policy store unavailable", http.StatusServiceUnavailable)
+		return
+	}
 	for _, raw := range body.Events {
 		var ev map[string]interface{}
 		if json.Unmarshal(raw, &ev) == nil {
+			matches := matcher.Match(ev)
+			sc, _ := ev["syscall"].(string)
+			if !rules.IsBinaryExec(sc) && len(matches) == 0 {
+				continue
+			}
 
 			if !h.syncWrite(w, r, "runtime event", func(ctx context.Context) error { return h.store.InsertRuntimeEvent(ctx, raw) }) {
 				return
@@ -120,7 +126,7 @@ func (h *Handler) HandleEvents(w http.ResponseWriter, r *http.Request) {
 				http.Error(w, "event journal unavailable", http.StatusServiceUnavailable)
 				return
 			}
-			for _, v := range h.matcher.Match(ev) {
+			for _, v := range matches {
 				ns, _ := ev["namespace"].(string)
 				pod, _ := ev["pod"].(string)
 				node, _ := ev["node"].(string)
@@ -156,7 +162,22 @@ func (h *Handler) HandleAuditEvents(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
+	matcher, err := h.store.ActiveAuditMatcher(r.Context())
+	if err != nil {
+		http.Error(w, "audit policies unavailable", http.StatusServiceUnavailable)
+		return
+	}
 	for _, raw := range body.Events {
+		var ev map[string]interface{}
+		if err := json.Unmarshal(raw, &ev); err != nil {
+			http.Error(w, "invalid audit event", http.StatusBadRequest)
+			return
+		}
+		matches := matcher.Match(ev)
+		if len(matches) == 0 {
+			continue
+		}
+
 		rawEv := append(json.RawMessage(nil), raw...)
 		if !h.syncWrite(w, r, "audit event", func(ctx context.Context) error {
 			return h.store.InsertAuditEvent(ctx, rawEv)
@@ -168,26 +189,23 @@ func (h *Handler) HandleAuditEvents(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
-		var ev map[string]interface{}
-		if json.Unmarshal(raw, &ev) == nil {
-			for _, v := range h.auditMatcher.Match(ev) {
-				evTs := time.Now()
-				if t, err := time.Parse(time.RFC3339, v.Timestamp); err == nil {
-					evTs = t
-				}
-				fp := store.Fingerprint(v.RuleID, v.Namespace, v.Name, evTs)
-				ruleID, policy, sev, ns, name := v.RuleID, v.Policy, v.Sev, v.Namespace, v.Name
-				rawCopy := append(json.RawMessage(nil), raw...)
-				if !h.syncWrite(w, r, "audit violation", func(ctx context.Context) error {
-					return h.store.WriteViolationChecked(ctx, "audit", ruleID, policy, sev, ns, name, fp, rawCopy)
-				}) {
-					return
-				}
-				sseData, _ := json.Marshal(auditViolSSE{AuditViolation: v, Fingerprint: fp})
-				if err := h.hub.Publish(hub.Event{Type: "audit_violation", Data: sseData}); err != nil {
-					http.Error(w, "event journal unavailable", http.StatusServiceUnavailable)
-					return
-				}
+		for _, v := range matches {
+			evTs := time.Now()
+			if t, err := time.Parse(time.RFC3339, v.Timestamp); err == nil {
+				evTs = t
+			}
+			fp := store.Fingerprint(v.RuleID, v.Namespace, v.Name, evTs)
+			ruleID, policy, sev, ns, name := v.RuleID, v.Policy, v.Sev, v.Namespace, v.Name
+			rawCopy := append(json.RawMessage(nil), raw...)
+			if !h.syncWrite(w, r, "audit violation", func(ctx context.Context) error {
+				return h.store.WriteViolationChecked(ctx, "audit", ruleID, policy, sev, ns, name, fp, rawCopy)
+			}) {
+				return
+			}
+			sseData, _ := json.Marshal(auditViolSSE{AuditViolation: v, Fingerprint: fp})
+			if err := h.hub.Publish(hub.Event{Type: "audit_violation", Data: sseData}); err != nil {
+				http.Error(w, "event journal unavailable", http.StatusServiceUnavailable)
+				return
 			}
 		}
 	}
@@ -205,7 +223,7 @@ func (h *Handler) HandleSensorSnapshot(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
-	if err := h.localHub.Publish(hub.Event{Type: "sensor_snapshot", Data: snapshot}); err != nil {
+	if err := h.hub.Publish(hub.Event{Type: "sensor_snapshot", Data: snapshot}); err != nil {
 		http.Error(w, "event journal unavailable", http.StatusServiceUnavailable)
 		return
 	}
@@ -261,15 +279,7 @@ func (h *Handler) HandleHoneypotEvents(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			enriched = raw
 		}
-		if ev.HoneypotName != "" && ev.Namespace != "" {
-			ns, name, id, ts := ev.Namespace, ev.HoneypotName, ev.ID, ev.Timestamp
-			data := append(json.RawMessage(nil), enriched...)
-			if !h.syncWrite(w, r, "honeypot event", func(ctx context.Context) error {
-				return h.store.WriteHoneypotEvent(ctx, ns, name, id, ts, data)
-			}) {
-				return
-			}
-		}
+
 		if err := h.hub.Publish(hub.Event{Type: "honeypot_event", Data: enriched}); err != nil {
 			http.Error(w, "event journal unavailable", http.StatusServiceUnavailable)
 			return
@@ -433,22 +443,7 @@ func (h *Handler) HandleForensicEvents(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, `{"error":"ns, pod and entries required"}`, http.StatusBadRequest)
 		return
 	}
-	if h.store == nil {
-		http.Error(w, `{"error":"postgresql not configured"}`, http.StatusServiceUnavailable)
-		return
-	}
-
-	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
-	defer cancel()
-	if err := h.store.InsertForensicEvents(ctx, body.NS, body.Pod, body.Entries); err != nil {
-		slog.Error("forensic_events_insert_failed",
-			"component", "kvisior/push",
-			"namespace", body.NS,
-			"pod", body.Pod,
-			"error", err)
-		http.Error(w, `{"error":"insert failed"}`, http.StatusInternalServerError)
-		return
-	}
+	// Acknowledge legacy agents without archiving the payload.
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -547,25 +542,10 @@ func (h *Handler) HandleLogs(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, `{"error":"ns, pod, container and entries required"}`, http.StatusBadRequest)
 		return
 	}
-	if h.store == nil {
-		http.Error(w, `{"error":"postgresql not configured"}`, http.StatusServiceUnavailable)
-		return
+	// Acknowledge legacy agents without archiving the payload.
+	if body.Entries[0].DeliveryID != "" {
+		w.Header().Set("X-Log-Delivery-Protocol", "2")
 	}
-
-	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
-	defer cancel()
-	if err := h.store.InsertContainerLogEntries(ctx, body.Node, body.NS, body.Pod, body.Container, body.Entries); err != nil {
-		slog.Error("container_logs_insert_failed",
-			"component", "kvisior/push",
-			"node", body.Node,
-			"namespace", body.NS,
-			"pod", body.Pod,
-			"container", body.Container,
-			"error", err)
-		http.Error(w, `{"error":"insert failed"}`, http.StatusInternalServerError)
-		return
-	}
-	if body.Entries[0].DeliveryID != "" { w.Header().Set("X-Log-Delivery-Protocol", "2") }
 	w.WriteHeader(http.StatusNoContent)
 }
 

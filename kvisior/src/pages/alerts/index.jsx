@@ -13,7 +13,6 @@ import {
   apiSilenceAnomaly,
   apiUnsilenceAnomaly,
   apiGetSilentAnomalies,
-  apiIngestAnomaly,
 } from './alertsApi';
 import { apiList as apiHoneypotList } from '../honeypot/honeypotApi';
 import { BucketsPanel, KindReference } from './AlertsUi';
@@ -48,7 +47,6 @@ export function Alerts() {
   const eventsRef = useRef([]);
   const statsReachableRef = useRef(false);
   const bucketsRef = useRef(buckets);
-  const ingestedRef = useRef(new Set());
 
   bucketsRef.current = buckets;
 
@@ -240,16 +238,7 @@ export function Alerts() {
       }));
   }, [results]);
 
-  useEffect(() => {
-    for (const ev of [...digestEvents, ...honeypotAlerts]) {
-      if (!ev.id || ingestedRef.current.has(ev.id)) continue;
-      ingestedRef.current.add(ev.id);
-      apiIngestAnomaly(ev).catch(e => {
-        ingestedRef.current.delete(ev.id);
-        console.warn('ingest failed:', e);
-      });
-    }
-  }, [digestEvents, honeypotAlerts]);
+
 
   const mergeEvents = useCallback(
     incoming => {

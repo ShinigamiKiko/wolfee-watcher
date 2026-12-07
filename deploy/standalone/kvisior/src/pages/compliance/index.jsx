@@ -1,3 +1,4 @@
+import { pageFetch } from '../../data/pageReads.mjs';
 import { useState, useEffect, useCallback, useRef } from 'react';
 import { useSensor } from '../../context/SensorContext';
 import { FSTEC } from './checksFSTEC';
@@ -66,8 +67,8 @@ export function Compliance() {
     setLoading(true); setError(null);
     try {
       const [scanRes, anomalyRes] = await Promise.all([
-        fetch('/scanner/results', { credentials: 'same-origin' }).catch(()=>null),
-        fetch('/anomaly/api/anomalies?limit=500', { credentials: 'same-origin', signal: AbortSignal.timeout(5000) }).catch(()=>null),
+        pageFetch('/scanner/results', { credentials: 'same-origin' }).catch(()=>null),
+        pageFetch('/anomaly/api/anomalies?limit=500', { credentials: 'same-origin', signal: AbortSignal.timeout(5000) }).catch(()=>null),
       ]);
       const data = {
         snap:    snapshot,

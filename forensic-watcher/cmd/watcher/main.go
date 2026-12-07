@@ -7,7 +7,6 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
-	"strings"
 	"syscall"
 
 	"k8s.io/client-go/kubernetes"
@@ -16,7 +15,6 @@ import (
 	"k8s.io/client-go/util/homedir"
 
 	"github.com/wolfee-watcher/forensic-watcher/internal/fswatch"
-	"github.com/wolfee-watcher/forensic-watcher/internal/logcollect"
 	"github.com/wolfee-watcher/forensic-watcher/internal/server"
 	"github.com/wolfee-watcher/pkg/logging"
 )
@@ -27,8 +25,9 @@ func main() {
 		kubeconfig     = flag.String("kubeconfig", "", "Path to kubeconfig (optional)")
 		addr           = flag.String("addr", "0.0.0.0:9090", "HTTP listen address")
 		containerdRoot = flag.String("containerd-root", "/var/lib/containerd", "Path to containerd root (hostPath mount)")
-		podLogsRoot    = flag.String("pod-logs-root", "", "Path to the kubelet pod log dir (hostPath mount of /var/log/pods); empty disables node-local log collection")
 	)
+	// Accept this retired flag while older manifests are still deployed.
+	flag.String("pod-logs-root", "", "Deprecated: container logs are collected by the SIEM")
 	flag.Parse()
 
 	nodeName := os.Getenv("NODE_NAME")
@@ -42,7 +41,6 @@ func main() {
 		"node", nodeName,
 		"addr", *addr,
 		"containerd_root", *containerdRoot,
-		"pod_logs_enabled", *podLogsRoot != "",
 		"kubeconfig_configured", *kubeconfig != "")
 
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
@@ -66,29 +64,13 @@ func main() {
 	watcher := fswatch.New(nodeName, *containerdRoot, central, client)
 	go watcher.RestoreWatches(ctx)
 
-	if *podLogsRoot != "" {
-		if lc := logcollect.New(*podLogsRoot, nodeName,
-			central, strings.Split(os.Getenv("LOG_EXCLUDE_NAMESPACES"), ",")); lc != nil {
-			go lc.Run(ctx)
-			slog.Info("node_log_collection_enabled",
-				"component", "forensic-watcher/main",
-				"node", nodeName,
-				"exclude_namespaces", os.Getenv("LOG_EXCLUDE_NAMESPACES"))
-		} else {
-			slog.Warn("node_log_collection_disabled",
-				"component", "forensic-watcher/main",
-				"reason", "KVISIOR_URL unset")
-		}
-	}
-
 	srv := server.New(*addr, watcher, nodeName)
 
 	slog.Info("forensic_watcher_ready",
 		"component", "forensic-watcher/main",
 		"node", nodeName,
 		"addr", *addr,
-		"central_configured", central != nil,
-		"log_collection", *podLogsRoot != "")
+		"central_configured", central != nil)
 
 	go func() {
 		if err := srv.Run(ctx); err != nil {

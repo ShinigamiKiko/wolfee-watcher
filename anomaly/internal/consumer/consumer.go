@@ -2,6 +2,9 @@ package consumer
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
+	"github.com/wolfee-watcher/pkg/alerts/runtimepolicy"
 	"log/slog"
 	"os"
 	"sync"
@@ -56,9 +59,10 @@ const (
 )
 
 type AnomalyEvent struct {
-	ID   string      `json:"id"`
-	Ts   time.Time   `json:"ts"`
-	Kind AnomalyKind `json:"kind"`
+	PolicyID string      `json:"policyId,omitempty"`
+	ID       string      `json:"id"`
+	Ts       time.Time   `json:"ts"`
+	Kind     AnomalyKind `json:"kind"`
 
 	SrcNamespace      string `json:"src_namespace"`
 	SrcDeployment     string `json:"src_deployment"`
@@ -293,7 +297,20 @@ func (c *Consumer) persistRecord(ctx context.Context, r *kgo.Record) error {
 			if err := ctx.Err(); err != nil {
 				return err
 			}
-			err := c.emit(ctx, a, r)
+			ruleID, err := runtimepolicy.FirstMatch(ctx, c.pool, r.Value)
+			if err == nil {
+				if ruleID != "" {
+					a.PolicyID = ruleID
+					err = c.emit(ctx, a, r)
+				} else {
+					a.ID = fmt.Sprintf("%s:%d:%d:%s", r.Topic, r.Partition, r.Offset, a.Kind)
+					var data []byte
+					data, err = json.Marshal(a)
+					if err == nil {
+						c.bcast.Broadcast(data)
+					}
+				}
+			}
 			if err == nil {
 				break
 			}

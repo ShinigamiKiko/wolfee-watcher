@@ -3,6 +3,7 @@ package rules
 import (
 	"strings"
 	"sync"
+	"time"
 )
 
 type auditCheck struct {
@@ -48,13 +49,14 @@ var auditChecks = map[string]auditCheck{
 }
 
 type AuditRule struct {
-	ID          string   `json:"id"`
-	Name        string   `json:"name"`
-	Enabled     *bool    `json:"enabled"`
-	Namespace   string   `json:"namespace"`
-	Sev         string   `json:"sev"`
-	Action      string   `json:"action"`
-	AuditChecks []string `json:"auditChecks"`
+	ActiveFrom  time.Time `json:"-"`
+	ID          string    `json:"id"`
+	Name        string    `json:"name"`
+	Enabled     *bool     `json:"enabled"`
+	Namespace   string    `json:"namespace"`
+	Sev         string    `json:"sev"`
+	Action      string    `json:"action"`
+	AuditChecks []string  `json:"auditChecks"`
 }
 
 func (r AuditRule) isEnabled() bool {
@@ -103,16 +105,16 @@ func (m *AuditMatcher) Match(ev map[string]interface{}) []AuditViolation {
 	evName := strField(ev, "name")
 	evUser := strField(ev, "user")
 	evTs := strField(ev, "timestamp")
-	connectKind := evKind == "exec" || evKind == "attach" || evKind == "portforward"
+	occurred, _ := time.Parse(time.RFC3339Nano, evTs)
 
 	var hits []AuditViolation
 	for _, rule := range rules {
-		if !rule.isEnabled() {
+		if !rule.isEnabled() || (!occurred.IsZero() && occurred.Before(rule.ActiveFrom)) {
 			continue
 		}
 		nsFilter := rule.Namespace
 
-		if nsFilter != "" && !connectKind && evNamespace != nsFilter {
+		if nsFilter != "" && evNamespace != nsFilter {
 			continue
 		}
 		for _, checkID := range rule.AuditChecks {

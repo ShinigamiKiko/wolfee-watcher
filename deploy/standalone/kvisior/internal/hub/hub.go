@@ -57,17 +57,34 @@ func (h *Hub) SetJournal(j Journal) {
 }
 func (h *Hub) JournalEnabled() bool { h.mu.Lock(); defer h.mu.Unlock(); return h.journal != nil }
 
+// These views have no independent Policy Management rule. Serve them live.
+func (e Event) LiveOnly() bool {
+	switch e.Type {
+	case "sensor_snapshot", "honeypot_event", "anomaly_event":
+		return true
+	}
+	return false
+}
+
 func (h *Hub) Publish(e Event) error {
 	h.mu.Lock()
 	journal := h.journal
 	h.mu.Unlock()
-	if journal != nil {
+	if journal != nil && !e.LiveOnly() {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		return journal.AppendEvent(ctx, e)
 	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	if e.Type == "sensor_snapshot" {
+		for i, old := range h.buf {
+			if old.Type == e.Type {
+				h.buf = append(h.buf[:i], h.buf[i+1:]...)
+				break
+			}
+		}
+	}
 	if len(h.buf) >= h.bufMax {
 		h.buf = h.buf[1:]
 	}
@@ -159,7 +176,9 @@ func (h *Hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "stream capacity reached", http.StatusServiceUnavailable)
 			return
 		}
-		serveJournal(w, r, journal)
+		ctx, cancel := context.WithCancel(r.Context())
+		defer cancel()
+		serveJournalAndLive(w, r, journal, h.Subscribe(ctx))
 		return
 	}
 	fl, ok := w.(http.Flusher)

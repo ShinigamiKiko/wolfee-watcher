@@ -36,24 +36,7 @@ func (h *Handler) HandleLogs(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, `{"error":"ns, pod, container and entries required"}`, http.StatusBadRequest)
 		return
 	}
-	if h.store == nil {
-		http.Error(w, `{"error":"postgresql not configured"}`, http.StatusServiceUnavailable)
-		return
-	}
-
-	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
-	defer cancel()
-	if err := h.cluster(r).InsertContainerLogEntries(ctx, body.Node, body.NS, body.Pod, body.Container, body.Entries); err != nil {
-		slog.Error("container_logs_insert_failed",
-			"component", "kvisior/push",
-			"node", body.Node,
-			"namespace", body.NS,
-			"pod", body.Pod,
-			"container", body.Container,
-			"error", err)
-		http.Error(w, `{"error":"insert failed"}`, http.StatusInternalServerError)
-		return
-	}
+	// Acknowledge legacy agents without archiving the payload.
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -181,14 +164,8 @@ func (h *Handler) HandleLogFile(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid log file checkpoint", 400)
 		return
 	}
-	if h.store == nil {
-		http.Error(w, "store unavailable", http.StatusServiceUnavailable)
-		return
-	}
-	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
-	defer cancel()
-	offset, err := h.cluster(r).InsertLogFileBatch(ctx, b)
-	writeFileOffset(w, offset, err)
+	// Legacy file shippers advance their local cursor with this acknowledgement.
+	writeFileOffset(w, b.End, nil)
 }
 
 func writeFileOffset(w http.ResponseWriter, offset int64, err error) {

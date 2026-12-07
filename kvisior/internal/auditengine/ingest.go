@@ -61,7 +61,7 @@ func clean(s string) string {
 	if strings.IndexByte(s, 0) < 0 {
 		return s
 	}
-	return strings.ReplaceAll(s, "\x00", "�")
+	return strings.ReplaceAll(s, "\x00", "пїЅ")
 }
 
 func cleanAll(list []string) {
@@ -105,6 +105,10 @@ func (e *Engine) IngestEvents(ctx context.Context, cluster string, raws []json.R
 	items := make([]item, 0, len(raws))
 	keys := make([]string, 0, len(raws))
 	scope := e.store.Cluster(cluster)
+	selection, err := scope.AuditSelection(ctx)
+	if err != nil {
+		return err
+	}
 	trusted, err := e.trusted(ctx, cluster)
 	if err != nil {
 		return err
@@ -113,6 +117,9 @@ func (e *Engine) IngestEvents(ctx context.Context, cluster string, raws []json.R
 		ev := &auditrules.Event{}
 		if err := json.Unmarshal(raw, ev); err != nil {
 			slog.Warn("audit_event_unreadable", "component", "kvisior/audit", "error", err)
+			continue
+		}
+		if !selection.Includes(ev) {
 			continue
 		}
 		sanitize(ev)
@@ -286,6 +293,10 @@ func (e *Engine) IngestLog(ctx context.Context, cluster string, records []LogRec
 	items := make([]item, 0, len(records))
 	keys := make([]string, 0, len(records))
 	scope := e.store.Cluster(cluster)
+	selection, err := scope.AuditSelection(ctx)
+	if err != nil {
+		return err
+	}
 	trusted, err := e.trusted(ctx, cluster)
 	if err != nil {
 		return err
@@ -295,6 +306,9 @@ func (e *Engine) IngestLog(ctx context.Context, cluster string, records []LogRec
 		rec := &record
 		ev := &rec.Event
 		if !ev.Timestamp.IsZero() && ev.Timestamp.Before(time.Now().Add(-store.AuditRetention())) {
+			continue
+		}
+		if !selection.Includes(ev) {
 			continue
 		}
 		sanitize(ev)

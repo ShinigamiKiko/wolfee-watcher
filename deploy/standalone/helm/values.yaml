@@ -54,7 +54,7 @@ centralMigrate:
     repository: localhost/wolfee-watcher/central-migrate
     tag: forensic-page-20261130-2
     pullPolicy: Never
-  schemaVersion: "0017-forensic-history-index"
+  schemaVersion: "0018-policy-retention"
   adminBootstrapPassword: ""
   resources:
     requests:

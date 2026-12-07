@@ -1,3 +1,4 @@
+import { pageFetch } from '../../data/pageReads.mjs';
 import { useState, useEffect, useRef, useCallback, useMemo } from 'react';
 import { useScanner } from '../../context/ScannerContext';
 import { useBridge }  from '../../context/BridgeContext';
@@ -5,7 +6,7 @@ import '../../styles/alerts.scss';
 import { NETWORK_KINDS, EVIL_KINDS, HONEYPOT_KINDS, KIND_META } from './alertsConstants';
 
 import { kindMeta, relTime, fmtPorts, evtPattern, evtSummary } from './alertsUtils';
-import { apiGetSilents, apiPostSilent, apiDeleteSilent, apiSilenceAnomaly, apiUnsilenceAnomaly, apiGetSilentAnomalies, apiIngestAnomaly } from './alertsApi';
+import { apiGetSilents, apiPostSilent, apiDeleteSilent, apiSilenceAnomaly, apiUnsilenceAnomaly, apiGetSilentAnomalies } from './alertsApi';
 import { apiList as apiHoneypotList } from '../honeypot/honeypotApi';
 import { RowActions, BucketsPanel, DetailRow, KindReference } from './AlertsUi';
 import { AlertDetail } from './AlertDetail';
@@ -36,7 +37,6 @@ export function Alerts() {
   const eventsRef = useRef([]);
   const statsReachableRef = useRef(false);
   const bucketsRef        = useRef(buckets);
-  const ingestedRef       = useRef(new Set());
 
   bucketsRef.current = buckets;
 
@@ -200,16 +200,7 @@ export function Alerts() {
       }));
   }, [results]);
 
-  useEffect(() => {
-    for (const ev of [...digestEvents, ...honeypotAlerts]) {
-      if (!ev.id || ingestedRef.current.has(ev.id)) continue;
-      ingestedRef.current.add(ev.id);
-      apiIngestAnomaly(ev).catch(e => {
-        ingestedRef.current.delete(ev.id);
-        console.warn('ingest failed:', e);
-      });
-    }
-  }, [digestEvents, honeypotAlerts]);
+
 
   const mergeEvents = useCallback((incoming) => {
     if (!incoming.length) return;
@@ -231,7 +222,7 @@ export function Alerts() {
 
   const poll = useCallback(async () => {
     try {
-      const res = await fetch(`/anomaly/api/anomalies?since=${lastIDRef.current}&limit=50`, {
+      const res = await pageFetch(`/anomaly/api/anomalies?since=${lastIDRef.current}&limit=50`, {
         credentials: 'same-origin',
       });
       if (!res.ok) throw new Error(res.status);
@@ -245,7 +236,7 @@ export function Alerts() {
 
   const fetchStats = useCallback(async () => {
     try {
-      const res = await fetch('/anomaly/api/stats', { credentials: 'same-origin' });
+      const res = await pageFetch('/anomaly/api/stats', { credentials: 'same-origin' });
       if (!res.ok) return;
       const data = await res.json();
       setStats(data);

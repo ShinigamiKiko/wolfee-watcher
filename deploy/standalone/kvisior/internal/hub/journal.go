@@ -11,6 +11,10 @@ import (
 )
 
 func serveJournal(w http.ResponseWriter, r *http.Request, journal Journal) {
+	serveJournalAndLive(w, r, journal, nil)
+}
+
+func serveJournalAndLive(w http.ResponseWriter, r *http.Request, journal Journal, live <-chan Event) {
 	fl, ok := w.(http.Flusher)
 	if !ok {
 		http.Error(w, "streaming unsupported", 500)
@@ -96,10 +100,29 @@ func serveJournal(w http.ResponseWriter, r *http.Request, journal Journal) {
 			return
 		}
 		fl.Flush()
-		select {
-		case <-r.Context().Done():
-			return
-		case <-tick.C:
+		nextPage := false
+		for !nextPage {
+			select {
+			case <-r.Context().Done():
+				return
+			case ev, ok := <-live:
+				if !ok {
+					return
+				}
+				if _, want := types[ev.Type]; types != nil && !want {
+					continue
+				}
+				data, err := json.Marshal(ev)
+				if err != nil {
+					return
+				}
+				if _, err = fmt.Fprintf(w, "data: %s\n\n", data); err != nil {
+					return
+				}
+				fl.Flush()
+			case <-tick.C:
+				nextPage = true
+			}
 		}
 	}
 }

@@ -1,6 +1,6 @@
 package schema
 
-const Version = "0026-anomaly-alerts"
+const Version = "0027-policy-retention"
 
 var DDL = []string{
 	`CREATE TABLE IF NOT EXISTS schema_migrations (

@@ -71,3 +71,7 @@ replace (
 	github.com/wolfee-watcher/pkg/logging => ../pkg/logging
 	github.com/wolfee-watcher/pkg/mtls => ../pkg/mtls
 )
+
+require github.com/wolfee-watcher/pkg/policy v0.0.0
+
+replace github.com/wolfee-watcher/pkg/policy => ../pkg/policy

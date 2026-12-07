@@ -115,9 +115,9 @@ func main() {
 			}
 			receiverTLS = tlsCfg.Clone()
 			grpcCreds = credentials.NewTLS(tlsCfg)
-			log.Printf("[kvisior] static mTLS enabled — presenting Wolfee-Watcher cert to all backends (https)")
+			log.Printf("[kvisior] static mTLS enabled вЂ” presenting Wolfee-Watcher cert to all backends (https)")
 		} else {
-			log.Printf("[kvisior] no mTLS certs — plain HTTP to backends (dev mode)")
+			log.Printf("[kvisior] no mTLS certs вЂ” plain HTTP to backends (dev mode)")
 		}
 	}
 
@@ -135,7 +135,6 @@ func main() {
 
 	evHub := hub.New(5000)
 	matcher := rules.New()
-	auditMatcher := rules.NewAuditMatcher()
 	mkBkCl := func() *http.Client { return &http.Client{Transport: baseTransport, Timeout: 10 * time.Second} }
 
 	kafkaBrokers := os.Getenv("KAFKA_BROKERS")
@@ -170,19 +169,19 @@ func main() {
 			if err == nil {
 				break
 			}
-			log.Printf("[kvisior] postgres store unavailable: %v — retrying", err)
+			log.Printf("[kvisior] postgres store unavailable: %v вЂ” retrying", err)
 			select {
 			case <-ctx.Done():
 				return
 			case <-time.After(time.Second):
 			}
 		}
-		log.Printf("[kvisior] PostgreSQL connected — serving /api/* directly from DB")
+		log.Printf("[kvisior] PostgreSQL connected вЂ” serving /api/* directly from DB")
 		evHub.SetJournal(st)
 		go st.RunRetention(ctx)
 		go alertspkg.RunCleanup(ctx, pgPool)
 	} else {
-		log.Printf("[kvisior] POSTGRES_DSN not set — /api/* proxied to tracee-bridge")
+		log.Printf("[kvisior] POSTGRES_DSN not set вЂ” /api/* proxied to tracee-bridge")
 	}
 
 	secureCookie := os.Getenv("KVISIOR_SECURE_COOKIE") == "true"
@@ -199,7 +198,6 @@ func main() {
 		evHub,
 		mkBkCl(), mkBkCl(),
 		anomalyBase, sensorBase,
-		auditMatcher, st,
 	)
 	go agg.Run(ctx)
 
@@ -215,7 +213,7 @@ func main() {
 
 		kc, err := kafkaconsumer.New(brokers, kafkaTopic, uiBus, matcher, st, podWatchMgr)
 		if err != nil {
-			log.Printf("[kvisior] kafka consumer init: %v — Forensics live feed disabled", err)
+			log.Printf("[kvisior] kafka consumer init: %v вЂ” Forensics live feed disabled", err)
 		} else {
 			go kc.Run(ctx)
 
@@ -225,18 +223,18 @@ func main() {
 			log.Printf("[kvisior] kafka consumers started: brokers=%v topic=%s (processing group=kvisior-tracee + groupless live feed gated by active policies; binary-exec always streamed for Forensics)", brokers, kafkaTopic)
 		}
 	} else {
-		log.Printf("[kvisior] KAFKA_BROKERS not set — Forensics live feed disabled")
+		log.Printf("[kvisior] KAFKA_BROKERS not set вЂ” Forensics live feed disabled")
 	}
 
 	grpcAddr := os.Getenv("KVISIOR_GRPC_ADDR")
 	if grpcAddr == "" {
 		grpcAddr = ":9091"
 	}
-	if _, err := grpcserver.Start(ctx, grpcAddr, grpcCreds, uiBus, evHub, matcher, auditMatcher, st); err != nil {
+	if _, err := grpcserver.Start(ctx, grpcAddr, grpcCreds, uiBus, st); err != nil {
 		log.Fatalf("[kvisior] grpc: %v", err)
 	}
 
-	pushH := push.New(uiBus, evHub, matcher, auditMatcher, st)
+	pushH := push.New(uiBus, st)
 	pushWrap := pushSecretMiddleware(os.Getenv("INTERNAL_PUSH_SECRET"))
 	mux.HandleFunc("/internal/push/events", pushWrap(pushH.HandleEvents))
 	auditAddr := os.Getenv("AUDIT_HTTPS_ADDR")
@@ -288,7 +286,7 @@ func main() {
 	mux.Handle("/v1/forensics/anomalies", authMgr.RequireAuth(forensicAnomalyHistoryHandler(st)))
 	mux.Handle("/v1/audit/recent", authMgr.RequireAuth(recentAuditEventsHandler(st)))
 	mux.Handle("/v1/audit/history", authMgr.RequireAuth(auditHistoryHandler(st)))
-	log.Printf("[kvisior] /v1/stream → SSE hub (buf=5000)")
+	log.Printf("[kvisior] /v1/stream в†’ SSE hub (buf=5000)")
 
 	if kafkaBrokers != "" {
 		mux.Handle("/v1/binary-backfill", authMgr.RequireAuth(
@@ -545,7 +543,7 @@ func main() {
 	if internalSecret != "" {
 		log.Printf("[kvisior] alert-log endpoint: POST /internal/alert-log (auth via X-Internal-Push-Secret)")
 	} else {
-		log.Printf("[kvisior] !!! SECURITY: INTERNAL_PUSH_SECRET unset — /internal/push/* and " +
+		log.Printf("[kvisior] !!! SECURITY: INTERNAL_PUSH_SECRET unset вЂ” /internal/push/* and " +
 			"/internal/alert-log will reject all requests (fail closed). Set INTERNAL_PUSH_SECRET to enable ingestion.")
 	}
 
@@ -553,7 +551,7 @@ func main() {
 		apihandler.New(st).Register(mux, func(h http.Handler) http.Handler {
 			return authMgr.RequireAuth(mutationsRequireAdmin(h))
 		})
-		log.Printf("[kvisior] /api/{policies,acks,alerts} → direct DB; /api/events proxied to tracee-bridge")
+		log.Printf("[kvisior] /api/{policies,acks,alerts} в†’ direct DB; /api/events proxied to tracee-bridge")
 	}
 
 	if st != nil {
@@ -563,7 +561,7 @@ func main() {
 
 		mux.Handle("/sentry/api/events", authMgr.RequireAuth(auditEventsHandler(st)))
 		mux.Handle("/sensor/api/forensic/diff/", authMgr.RequireAuth(forensicDiffHandler(st)))
-		log.Printf("[kvisior] /scanner/{results,histories}, /audit/runs, /sentry/api/events, /sensor/api/forensic/diff → direct DB; other /scanner/*, /audit/*, /sentry/*, /sensor/* proxied")
+		log.Printf("[kvisior] /scanner/{results,histories}, /audit/runs, /sentry/api/events, /sensor/api/forensic/diff в†’ direct DB; other /scanner/*, /audit/*, /sentry/*, /sensor/* proxied")
 	}
 
 	registerBackendProxies(mux, scheme, baseTransport, authMgr)

@@ -137,8 +137,8 @@ func TestMigrationPreservesUnconvertiblePolicies(t *testing.T) {
 	 (SELECT enabled FROM audit_rules WHERE id=$1)`, check).Scan(&policies, &left, &converted, &builtinEnabled); err != nil {
 		t.Fatal(err)
 	}
-	if policies != 1 || left != "bad" || converted != 1 {
-		t.Fatalf("policies=%d left=%q converted=%d, want the bad policy kept and only the good one converted", policies, left, converted)
+	if policies != 2 || left != "bad" || converted != 1 {
+		t.Fatalf("policies=%d left=%q converted=%d, want both collection policies kept and only the supported one converted", policies, left, converted)
 	}
 	if builtinEnabled {
 		t.Fatal("the built-in rule replaced by a converted policy stayed enabled")

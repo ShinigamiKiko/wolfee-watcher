@@ -17,3 +17,7 @@ require (
 )
 
 replace github.com/wolfee-watcher/pkg/env => ../env
+
+require github.com/wolfee-watcher/pkg/policy v0.0.0
+
+replace github.com/wolfee-watcher/pkg/policy => ../policy

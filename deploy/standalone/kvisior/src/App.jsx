@@ -1,4 +1,6 @@
+import { startPageReads } from './data/pageReads.mjs';
 import './styles/main.scss';
+import { usePerms } from './context/PermissionsContext';
 import { useEffect } from 'react';
 
 import { BrowserRouter, Routes, Route, Navigate } from 'react-router-dom';
@@ -34,8 +36,27 @@ import { Lsm }           from './pages/lsm';
 import { RBAC }          from './pages/rbac';
 import { Settings }      from './pages/Settings';
 
+const initialPageReads = [
+  '/api/policies',
+  '/api/groups',
+  '/api/tokens',
+  '/audit/api/audit/current',
+  '/api/acks',
+  '/honey/api/honeypots',
+  '/v1/violations?state=suppressed&limit=1000',
+  '/anomaly/api/silents',
+  '/anomaly/api/stats',
+  '/anomaly/api/anomalies?limit=200',
+  '/anomaly/api/anomalies?limit=500',
+  '/api/alerts?since=0&limit=200',
+  '/v1/audit/history?limit=100',
+  '/anomaly/api/anomalies?since=0&limit=50',
+];
+
 function AuthedShell() {
+  const { me, role } = usePerms();
   useEffect(() => startForensicsPrefetch(), []);
+  useEffect(() => startPageReads(initialPageReads), [me?.id, role]);
 
   return (
     <BridgeProvider>

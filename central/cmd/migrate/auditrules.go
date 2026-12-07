@@ -221,9 +221,8 @@ func migrateAuditRules(ctx context.Context, pool *pgxpool.Pool) error {
 		convertedIDs = append(convertedIDs, p.ID)
 		convertedChecks = append(convertedChecks, p.AuditChecks...)
 	}
-	if _, err := tx.Exec(ctx, `DELETE FROM runtime_policies WHERE data->>'detType' = 'Audit' AND data->>'id'=ANY($1::text[])`, convertedIDs); err != nil {
-		return fmt.Errorf("remove converted audit policies: %w", err)
-	}
+	// Policy Management retains the collection scope. Converted rules classify admitted audit events.
+
 	if _, err := tx.Exec(ctx,
 		`UPDATE audit_rules SET enabled = FALSE WHERE origin = $1 AND updated_by = 'migration' AND id = ANY($2::text[])`,
 		auditrules.OriginBuiltin, convertedChecks); err != nil {

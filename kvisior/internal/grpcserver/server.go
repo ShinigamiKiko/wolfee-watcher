@@ -13,7 +13,6 @@ import (
 	"github.com/wolfee-watcher/kvisior/internal/auditengine"
 	"github.com/wolfee-watcher/kvisior/internal/clusterctx"
 	"github.com/wolfee-watcher/kvisior/internal/hub"
-	"github.com/wolfee-watcher/kvisior/internal/podwatch"
 	"github.com/wolfee-watcher/kvisior/internal/rules"
 	"github.com/wolfee-watcher/kvisior/internal/store"
 	"github.com/wolfee-watcher/pkg/mtls"
@@ -35,17 +34,15 @@ type PushServer struct {
 	pb.UnimplementedPushServiceServer
 	hub      hub.Publisher
 	localHub hub.Publisher
-	matcher  *rules.Matcher
 	audit    *auditengine.Engine
 	store    *store.Store
 	writeSem chan struct{}
 }
 
-func newPushServer(pub, local hub.Publisher, m *rules.Matcher, audit *auditengine.Engine, st *store.Store) *PushServer {
+func newPushServer(pub, local hub.Publisher, audit *auditengine.Engine, st *store.Store) *PushServer {
 	return &PushServer{
 		hub:      pub,
 		localHub: local,
-		matcher:  m,
 		audit:    audit,
 		store:    st,
 		writeSem: make(chan struct{}, maxConcurrentWrites),
@@ -96,6 +93,10 @@ func (s *PushServer) PushEvents(stream pb.PushService_PushEventsServer) error {
 		if err != nil {
 			return err
 		}
+		matcher, err := s.store.Cluster(clusterctx.ForGRPC(stream.Context())).RuntimeMatcher(stream.Context())
+		if err != nil {
+			return err
+		}
 		for _, raw := range req.Events {
 			var ev map[string]any
 			if err := json.Unmarshal(raw, &ev); err != nil || ev == nil {
@@ -103,26 +104,14 @@ func (s *PushServer) PushEvents(stream pb.PushService_PushEventsServer) error {
 			}
 			{
 				sc, _ := ev["syscall"].(string)
-				matches := s.matcher.Match(ev)
-				selected := rules.IsBinaryExec(sc) || len(matches) > 0
-				cl := clusterctx.ForGRPC(stream.Context())
-				if err := s.syncWrite(stream.Context(), "selected runtime event", func(ctx context.Context) error {
-					scope := s.store.Cluster(cl)
-					if !selected {
-						var err error
-						selected, err = podwatch.Selected(ctx, scope, ev)
-						if err != nil {
-							return err
-						}
+				matches := matcher.Match(ev)
+				if rules.IsBinaryExec(sc) || len(matches) > 0 {
+					cl := clusterctx.ForGRPC(stream.Context())
+					if err := s.syncWrite(stream.Context(), "selected runtime event", func(ctx context.Context) error {
+						return s.store.Cluster(cl).InsertBinaryExecEvent(ctx, raw)
+					}); err != nil {
+						return err
 					}
-					if selected {
-						return scope.InsertBinaryExecEvent(ctx, raw)
-					}
-					return nil
-				}); err != nil {
-					return err
-				}
-				if selected {
 					s.hub.Publish(hub.Event{Cluster: cl, Type: "tracee_event", Data: raw})
 				}
 				for _, v := range matches {
@@ -248,7 +237,7 @@ func streamAuth(srv any, ss grpc.ServerStream, info *grpc.StreamServerInfo, hand
 	return handler(srv, ss)
 }
 
-func Start(ctx context.Context, addr string, tc credentials.TransportCredentials, pub, local hub.Publisher, m *rules.Matcher, audit *auditengine.Engine, st *store.Store) (*grpc.Server, error) {
+func Start(ctx context.Context, addr string, tc credentials.TransportCredentials, pub, local hub.Publisher, audit *auditengine.Engine, st *store.Store) (*grpc.Server, error) {
 	if tc == nil {
 		slog.Warn("grpc_push_service_disabled",
 			"component", "kvisior/grpc-push",
@@ -262,7 +251,7 @@ func Start(ctx context.Context, addr string, tc credentials.TransportCredentials
 		grpc.UnaryInterceptor(unaryAuth),
 		grpc.StreamInterceptor(streamAuth),
 	)
-	pb.RegisterPushServiceServer(srv, newPushServer(pub, local, m, audit, st))
+	pb.RegisterPushServiceServer(srv, newPushServer(pub, local, audit, st))
 
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {

@@ -14,7 +14,7 @@ var journalReferencesEnable string
 //go:embed forensic_history_index.sql
 var forensicHistoryIndex string
 
-const Version = "0017-forensic-history-index"
+const Version = "0018-policy-retention"
 
 var DDL = []string{
 	`CREATE TABLE IF NOT EXISTS ui_event_journal (

@@ -118,6 +118,7 @@ func makeAlert(a *AnomalyEvent) (alertspkg.AlertLog, error) {
 		Timestamp:   a.Ts,
 		DetType:     "Anomaly",
 		Source:      "anomaly-detector",
+		RuleID:      a.PolicyID,
 		RuleName:    string(a.Kind),
 		Namespace:   a.SrcNamespace,
 		Target:      target,

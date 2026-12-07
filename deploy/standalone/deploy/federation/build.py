@@ -34,7 +34,7 @@ def main():
         journalPool, err := pgxpool.New(ctx, os.Getenv("KVISIOR_SOURCE_JOURNAL_DSN"))
         if err != nil { fatal("journal configuration invalid", "error", err) }
         defer journalPool.Close()
-        mux.Handle("/v1/stream", authed(fed.route(edgeJournal(journalPool))))'''))
+        mux.Handle("/v1/stream", authed(fed.route(edgeJournal(journalPool, evHub))))'''))
     journal = work / "kvisior/edge_journal.go"
     shutil.copyfile(Path(__file__).with_name("journal.go.in"), journal)
     journal_test = work / "kvisior/edge_journal_test.go"

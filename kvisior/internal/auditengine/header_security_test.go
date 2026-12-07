@@ -101,11 +101,11 @@ func TestAPILogIdentity_Replay(t *testing.T) {
 func TestIngest_ReusedAuditID(t *testing.T) {
 	f := database(t)
 	rule := eachRule()
-	rule.Spec.Kinds = []string{auditrules.KindGet}
+	rule.Spec.Kinds = []string{auditrules.KindDelete}
 	e := f.engine(rule)
 	e.hub = nil
 	seed := event("client-chosen")
-	seed.AuditID, seed.Kind = seed.ID, auditrules.KindGet
+	seed.AuditID, seed.Kind = seed.ID, auditrules.KindDelete
 	second := seed
 	second.Timestamp = seed.Timestamp.Add(time.Nanosecond)
 	second.Resource, second.Name = "secrets", "db"
