@@ -37,7 +37,9 @@ def main():
         mux.Handle("/v1/stream", authed(fed.route(edgeJournal(journalPool))))'''))
     journal = work / "kvisior/edge_journal.go"
     shutil.copyfile(Path(__file__).with_name("journal.go.in"), journal)
-    subprocess.run(["gofmt", "-w", main_go, journal, adapter, adapter_test, work / "kvisior/forensicapi.go"], check=True)
+    journal_test = work / "kvisior/edge_journal_test.go"
+    shutil.copyfile(Path(__file__).with_name("journal_test.go.in"), journal_test)
+    subprocess.run(["gofmt", "-w", main_go, journal, journal_test, adapter, adapter_test, work / "kvisior/forensicapi.go"], check=True)
     subprocess.run(["podman", "build", "--layers", "--build-arg", "VERSION=1.0.0+delivery-journal",
                     "-f", "kvisior/Dockerfile", "-t", IMAGE, "."], cwd=work, check=True)
     with subprocess.Popen(["podman", "save", IMAGE], stdout=subprocess.PIPE) as export:

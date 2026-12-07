@@ -3,45 +3,16 @@ package main
 import (
 	"context"
 	"crypto/tls"
-	"embed"
 	"encoding/json"
 	"errors"
-	"io/fs"
 	"log/slog"
 	"net/http"
 	"os"
-	"strings"
 	"time"
 
 	kafkaconsumer "github.com/wolfee-watcher/kvisior/internal/kafka"
 	"github.com/wolfee-watcher/kvisior/internal/store"
 )
-
-//go:embed all:dist
-var uiFiles embed.FS
-
-func uiHandler() (http.Handler, error) {
-	distFS, err := fs.Sub(uiFiles, "dist")
-	if err != nil {
-		return nil, err
-	}
-	fileServer := http.FileServer(http.FS(distFS))
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		path := strings.TrimPrefix(r.URL.Path, "/")
-		if path != "" {
-			if _, err := fs.Stat(distFS, path); err == nil {
-				fileServer.ServeHTTP(w, r)
-				return
-			}
-		}
-		w.Header().Set("Cache-Control", "no-store, no-cache")
-		w.Header().Set("Content-Security-Policy", "frame-ancestors 'self'")
-		w.Header().Set("X-Frame-Options", "sameorigin")
-		w.Header().Set("X-Content-Type-Options", "nosniff")
-		w.Header().Set("X-XSS-Protection", "1; mode=block")
-		http.ServeFileFS(w, r, distFS, "index.html")
-	}), nil
-}
 
 func healthHandler(st *store.Store, consumer *kafkaconsumer.Consumer) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
