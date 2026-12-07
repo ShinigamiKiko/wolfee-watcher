@@ -132,8 +132,11 @@ export async function fetchRulesFromAPI(withRevision = false) {
     if (!r.ok) return null;
     const data = await r.json();
     if (!Array.isArray(data.policies)) return null;
-    const rules = data.policies;
-    return withRevision ? {rules, revision: r.headers.get('etag')} : rules;
+    const managed = rule => rule.origin || rule.id?.startsWith('sys-');
+    const rules = data.policies.filter(rule => !managed(rule));
+    return withRevision
+      ? { rules, managedRules: data.policies.filter(managed), revision: r.headers.get('etag') }
+      : rules;
   } catch {
     return null;
   }

@@ -26,6 +26,7 @@ export function PolicyMgmt() {
   const [search, setSearch] = useState('');
 
   const revision = useRef(null);
+  const managedRules = useRef([]);
   const saving = useRef(false);
   useEffect(() => {
     let alive = true;
@@ -34,6 +35,7 @@ export function PolicyMgmt() {
       if (!alive) return;
       if (r !== null) {
         revision.current = r.revision;
+        managedRules.current = r.managedRules;
         setRules(r.rules);
         setLoading(false);
       } else {
@@ -58,13 +60,17 @@ export function PolicyMgmt() {
     saving.current = true;
     try {
       const next = computeNext(rules);
-      const tag = await saveRuntimeRules(next, revision.current);
+      const tag = await saveRuntimeRules([...managedRules.current, ...next], revision.current);
       if (tag) {
         revision.current = tag;
         setRules(next);
       } else {
         const fresh = await fetchRulesFromAPI(true);
-        if (fresh) { revision.current = fresh.revision; setRules(fresh.rules); }
+        if (fresh) {
+          revision.current = fresh.revision;
+          managedRules.current = fresh.managedRules;
+          setRules(fresh.rules);
+        }
       }
     } finally { saving.current = false; }
   }, [rules]);

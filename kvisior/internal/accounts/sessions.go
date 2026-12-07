@@ -126,33 +126,24 @@ func (s *Store) CreateSession(ctx context.Context, userID, credential string, tt
 }
 
 func (s *Store) LookupSession(ctx context.Context, id string) (User, error) {
-	var userID string
-	var expires time.Time
-	err := s.pool.QueryRow(ctx,
-		`SELECT user_id, expires_at FROM admin_sessions WHERE id = $1`, id,
-	).Scan(&userID, &expires)
-	if err != nil {
-		return User{}, errors.New("session not found")
-	}
-	if time.Now().After(expires) {
-		_, _ = s.pool.Exec(ctx, `DELETE FROM admin_sessions WHERE id = $1`, id)
-		return User{}, errors.New("session not found")
-	}
-	_, _ = s.pool.Exec(ctx,
-		`UPDATE admin_sessions SET last_seen_at = NOW() WHERE id = $1`, id)
 	var u User
-	err = s.pool.QueryRow(ctx, `
-		SELECT u.id, u.username, u.email, u.full_name, u.role, u.created_at,
+	err := s.pool.QueryRow(ctx, `
+        WITH active AS (
+           UPDATE admin_sessions SET last_seen_at=NOW()
+           WHERE id=$1 AND expires_at>NOW() RETURNING user_id
+        ), expired AS (
+           DELETE FROM admin_sessions WHERE id=$1 AND expires_at<=NOW()
+        )
+        SELECT u.id, u.username, u.email, u.full_name, u.role, u.created_at,
 		       COALESCE(u.group_id, ''), COALESCE(g.name, ''), COALESCE(g.role, ''),
 		       CASE WHEN length(u.password_hash) = 60 THEN
 		         encode(sha256(convert_to(u.id || ':' || left(u.password_hash,29), 'UTF8')), 'hex') ELSE '' END
-		FROM admin_users u
-		LEFT JOIN admin_groups g ON g.id = u.group_id
-		WHERE u.id = $1`, userID,
+		FROM active JOIN admin_users u ON u.id=active.user_id
+		LEFT JOIN admin_groups g ON g.id = u.group_id`, id,
 	).Scan(&u.ID, &u.Username, &u.Email, &u.FullName, &u.Role, &u.CreatedAt,
 		&u.GroupID, &u.GroupName, &u.GroupRole, &u.TerminalSubject)
 	if err != nil {
-		return User{}, errors.New("session user missing")
+		return User{}, errors.New("session not found")
 	}
 	u.EffectiveRole = authz.EffectiveRole(u.Role, u.GroupRole)
 	return u, nil
