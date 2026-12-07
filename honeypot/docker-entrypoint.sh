@@ -4,7 +4,7 @@ set -eu
 service=""
 port=""
 case "${1:-}" in
-  --*)                exec python3 -m honeypots "$@" ;;
+  --*)                exec python3 -m honeypots --termination-strategy signal "$@" ;;
   postgres)           service=postgres; port=5432 ;;
   mysqld)             service=mysql;    port=3306 ;;
   redis-server)       service=redis;    port=6379 ;;
