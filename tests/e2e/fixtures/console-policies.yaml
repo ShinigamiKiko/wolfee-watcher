@@ -1,0 +1,57 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: policy-console-test
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: console-deny-nodeport
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: policy-console-test
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["services"]
+  validations:
+    - expression: "!has(object.spec.type) || object.spec.type != 'NodePort'"
+      message: "Services of type NodePort are disabled in policy-console-test."
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: console-deny-nodeport
+spec:
+  policyName: console-deny-nodeport
+  validationActions: [Deny, Audit]
+  matchResources:
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: policy-console-test
+---
+apiVersion: kyverno.io/v1
+kind: Policy
+metadata:
+  namespace: policy-console-test
+  name: console-require-owner
+spec:
+  background: false
+  rules:
+    - name: configmaps-must-have-an-owner
+      match:
+        any:
+          - resources:
+              kinds: [ConfigMap]
+              operations: [CREATE, UPDATE]
+      validate:
+        failureAction: Enforce
+        message: "ConfigMaps in policy-console-test must have a nonempty owner label."
+        pattern:
+          metadata:
+            labels:
+              owner: "?*"
