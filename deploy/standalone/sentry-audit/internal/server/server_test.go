@@ -224,7 +224,7 @@ func TestRunWebhookServerTimesOutIncompleteHeaders(t *testing.T) {
 
 func TestWebhookPeerAllowlist(t *testing.T) {
 	next := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNoContent) })
-	for _, invalid := range []string{"", "bad", "0.0.0.0/0", "::/0"} {
+	for _, invalid := range []string{"", "bad", "0.0.0.0/0", "::/0", "::ffff:0.0.0.0/96"} {
 		if _, err := restrictWebhookPeers(next, invalid); err == nil {
 			t.Fatalf("accepted unsafe or invalid webhook CIDR %q", invalid)
 		}
@@ -241,6 +241,22 @@ func TestWebhookPeerAllowlist(t *testing.T) {
 		h.ServeHTTP(w, req)
 		if w.Code != want {
 			t.Errorf("peer %s: got %d want %d", peer, w.Code, want)
+		}
+	}
+}
+
+func TestMappedWebhookPeerCIDR(t *testing.T) {
+	h, err := restrictWebhookPeers(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(204) }), "::ffff:192.0.2.1/128,2001:db8::1/128")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for peer, want := range map[string]int{"192.0.2.1:42": 204, "[::ffff:192.0.2.1]:42": 204, "[2001:db8::1]:42": 204, "192.0.2.2:42": 403} {
+		r := httptest.NewRequest("POST", "/", nil)
+		r.RemoteAddr = peer
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		if w.Code != want {
+			t.Errorf("%s: %d", peer, w.Code)
 		}
 	}
 }

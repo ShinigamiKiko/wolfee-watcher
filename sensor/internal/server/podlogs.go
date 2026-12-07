@@ -5,6 +5,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -56,7 +58,7 @@ func parseSinceSeconds(secStr string) int64 {
 const maxKubeletTailLines = 10000
 
 func (s *Server) tryServeLogsFromStore(w http.ResponseWriter, r *http.Request, ns, name, container string, previous bool, sinceSeconds int64) bool {
-	if s.ls == nil || previous || sinceSeconds <= 0 || r.URL.Query().Get("sinceTime") != "" {
+	if s.kubeletLogsOnly || s.ls == nil || previous || sinceSeconds <= 0 || r.URL.Query().Get("sinceTime") != "" {
 		return false
 	}
 	lines, truncated, err := s.ls.Get(r.Context(), ns, name, container, sinceSeconds)
@@ -67,8 +69,22 @@ func (s *Server) tryServeLogsFromStore(w http.ResponseWriter, r *http.Request, n
 	if len(lines) == 0 {
 		return false
 	}
-	lines = append(lines, s.freshKubeletLines(r.Context(), ns, name, container, lines[len(lines)-1].Timestamp)...)
-	kept, cut := keepNewestWithin(lines, maxPodLogBytes)
+	var watermark archiveWatermark
+	tail := logTail{limit: maxPodLogBytes}
+	for _, l := range lines {
+		watermark.observe(l.Timestamp, l.Log)
+		tail.add(l)
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+	defer cancel()
+	err = s.visitFreshLogs(ctx, ns, name, container, watermark, func(l logstore.LogLine) error {
+		tail.add(l)
+		return nil
+	})
+	if err != nil {
+		slog.Warn("fresh_logs_interrupted", "ns", ns, "pod", name, "error", err)
+	}
+	kept := tail.lines
 	rawLines := make([]string, 0, len(kept))
 	for _, l := range kept {
 		text := l.Log
@@ -78,70 +94,105 @@ func (s *Server) tryServeLogsFromStore(w http.ResponseWriter, r *http.Request, n
 		rawLines = append(rawLines, text)
 	}
 	json.NewEncoder(w).Encode(map[string]any{
-		"namespace": ns,
-		"pod":       name,
-		"container": container,
-		"source":    "postgres",
-		"lines":     kept,
-		"logs":      strings.Join(rawLines, "\n"),
-		"truncated": truncated || cut,
-		"fetchedAt": time.Now().UTC().Format(time.RFC3339Nano),
+		"namespace":   ns,
+		"pod":         name,
+		"container":   container,
+		"source":      "postgres",
+		"lines":       kept,
+		"logs":        strings.Join(rawLines, "\n"),
+		"truncated":   truncated || tail.cut || err != nil,
+		"interrupted": err != nil,
+		"fetchedAt":   time.Now().UTC().Format(time.RFC3339Nano),
 	})
 	return true
 }
 
-func (s *Server) freshKubeletLines(ctx context.Context, ns, name, container, lastTS string) []logstore.LogLine {
-	last, err := time.Parse(time.RFC3339Nano, lastTS)
-	if err != nil || s.client == nil {
-		return nil
-	}
-	since := metav1.NewTime(last)
-	opts := &corev1.PodLogOptions{Container: container, Timestamps: true, SinceTime: &since}
-	opCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
-	stream, err := s.client.CoreV1().Pods(ns).GetLogs(name, opts).Stream(opCtx)
+// PostgreSQL stores microseconds. Match archived messages within the final
+// timestamp bucket so distinct kubelet lines in that same bucket survive.
+type archiveWatermark struct {
+	last       time.Time
+	messages   map[string]int
+	textExport bool
+}
+
+func (m *archiveWatermark) observe(ts, message string) {
+	t, err := time.Parse(time.RFC3339Nano, ts)
 	if err != nil {
-		return nil
+		return
+	}
+	if !t.Equal(m.last) || m.messages == nil {
+		m.last = t
+		if m.messages == nil {
+			m.messages = make(map[string]int)
+		} else {
+			clear(m.messages)
+		}
+	}
+	m.messages[message]++
+}
+
+func (s *Server) visitFreshLogs(ctx context.Context, ns, name, container string, mark archiveWatermark, emit func(logstore.LogLine) error) error {
+	if mark.last.IsZero() || s.client == nil {
+		return errors.New("fresh log source unavailable")
+	}
+	since := metav1.NewTime(mark.last)
+	opts := &corev1.PodLogOptions{Container: container, Timestamps: true, SinceTime: &since}
+	stream, err := s.client.CoreV1().Pods(ns).GetLogs(name, opts).Stream(ctx)
+	if err != nil {
+		return err
 	}
 	defer stream.Close()
-	var out []logstore.LogLine
-	sc := bufio.NewScanner(io.LimitReader(stream, maxPodLogBytes))
-	sc.Buffer(make([]byte, 64*1024), 1<<20)
+	return scanFreshLogs(stream, mark, emit)
+}
+
+func scanFreshLogs(r io.Reader, mark archiveWatermark, emit func(logstore.LogLine) error) error {
+	sc := bufio.NewScanner(r)
+	sc.Buffer(make([]byte, 64*1024), maxPodLogBytes+1)
 	for sc.Scan() {
 		ts, msg, ok := strings.Cut(sc.Text(), " ")
 		if !ok {
 			continue
 		}
 		t, err := time.Parse(time.RFC3339Nano, ts)
-		if err != nil || t.Before(last.Add(time.Microsecond)) || strings.TrimSpace(msg) == "" {
+		if err != nil || t.Before(mark.last) || strings.TrimSpace(msg) == "" {
 			continue
 		}
-		out = append(out, logstore.LogLine{Timestamp: t.UTC().Format(time.RFC3339Nano), Log: msg})
+		if t.Equal(mark.last) || t.Truncate(time.Microsecond).Equal(mark.last) {
+			key := msg
+			if mark.textExport {
+				key = strings.ReplaceAll(key, "\r", `\r`)
+			}
+			if mark.messages[key] > 0 {
+				mark.messages[key]--
+				continue
+			}
+		}
+		if err := emit(logstore.LogLine{Timestamp: t.UTC().Format(time.RFC3339Nano), Log: msg}); err != nil {
+			return err
+		}
 	}
-	return out
+	return sc.Err()
 }
 
-func keepNewestWithin(lines []logstore.LogLine, limit int) ([]logstore.LogLine, bool) {
-	total := 0
-	start := len(lines)
-	for i := len(lines) - 1; i >= 0; i-- {
-		if lines[i].Log == "" {
-			continue
-		}
-		size := len(lines[i].Log) + len(lines[i].Timestamp) + 2
-		if total+size > limit {
-			break
-		}
-		total += size
-		start = i
+type logTail struct {
+	lines       []logstore.LogLine
+	size, limit int
+	cut         bool
+}
+
+func (t *logTail) add(l logstore.LogLine) {
+	if l.Log == "" {
+		return
 	}
-	out := make([]logstore.LogLine, 0, len(lines)-start)
-	for _, l := range lines[start:] {
-		if l.Log != "" {
-			out = append(out, l)
-		}
+	t.lines = append(t.lines, l)
+	t.size += len(l.Log) + len(l.Timestamp) + 2
+	for t.size > t.limit {
+		first := t.lines[0]
+		t.size -= len(first.Log) + len(first.Timestamp) + 2
+		t.lines[0] = logstore.LogLine{}
+		t.lines = t.lines[1:]
+		t.cut = true
 	}
-	return out, start > 0
 }
 
 func tailWithin(raw []byte, limit int) ([]byte, bool) {
@@ -182,13 +233,14 @@ func readLogTail(r io.Reader, limit int) ([]byte, bool, error) {
 }
 
 func (s *Server) serveLogsFromKubelet(w http.ResponseWriter, r *http.Request, ns, name, container string, previous bool, sinceSeconds int64) {
-	opts := &corev1.PodLogOptions{Previous: previous}
+	opts := &corev1.PodLogOptions{Previous: previous, Timestamps: s.kubeletLogsOnly}
 	if container != "" {
 		opts.Container = container
 	}
 	applyLogTimeFilters(r, opts, sinceSeconds)
-	if opts.TailLines == nil && (opts.SinceSeconds != nil || opts.SinceTime != nil) {
-		tail := int64(maxKubeletTailLines)
+	lineCapped := opts.TailLines == nil && (opts.SinceSeconds != nil || opts.SinceTime != nil)
+	if lineCapped {
+		tail := int64(maxKubeletTailLines + 1)
 		opts.TailLines = &tail
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), logStreamTimeout)
@@ -205,6 +257,17 @@ func (s *Server) serveLogsFromKubelet(w http.ResponseWriter, r *http.Request, ns
 		w.WriteHeader(http.StatusInternalServerError)
 		json.NewEncoder(w).Encode(map[string]any{"error": err.Error()})
 		return
+	}
+	if lineCapped {
+		count := bytes.Count(raw, []byte{'\n'})
+		if len(raw) > 0 && raw[len(raw)-1] != '\n' {
+			count++
+		}
+		for count > maxKubeletTailLines {
+			raw = raw[bytes.IndexByte(raw, '\n')+1:]
+			count--
+			truncated = true
+		}
 	}
 	json.NewEncoder(w).Encode(map[string]any{
 		"namespace": ns,
@@ -226,7 +289,7 @@ func (s *Server) serveLogsText(w http.ResponseWriter, r *http.Request, ns, name,
 	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(logStreamTimeout))
 	ctx, cancel := context.WithTimeout(r.Context(), logStreamTimeout)
 	defer cancel()
-	if s.ls != nil && !previous && sinceSeconds > 0 && r.URL.Query().Get("sinceTime") == "" && s.streamLogsFromStore(ctx, w, ns, name, container, sinceSeconds) {
+	if !s.kubeletLogsOnly && s.ls != nil && !previous && sinceSeconds > 0 && r.URL.Query().Get("sinceTime") == "" && s.streamLogsFromStore(ctx, w, ns, name, container, sinceSeconds) {
 		return
 	}
 	s.streamLogsFromKubelet(ctx, w, r, ns, name, container, previous, sinceSeconds)
@@ -239,7 +302,7 @@ func (s *Server) streamLogsFromStore(ctx context.Context, w http.ResponseWriter,
 		return false
 	}
 	defer body.Close()
-	br := bufio.NewReaderSize(body, 64<<10)
+	br := bufio.NewReaderSize(io.LimitReader(body, maxTextLogBytes+1), 64<<10)
 	if _, err := br.Peek(1); err != nil {
 		return false
 	}
@@ -248,32 +311,57 @@ func (s *Server) streamLogsFromStore(ctx context.Context, w http.ResponseWriter,
 	w.Header().Set("X-Logs-Truncated", strconv.FormatBool(truncated))
 	bw := bufio.NewWriterSize(w, 64<<10)
 	defer bw.Flush()
-	var last []byte
+	out := &exportWriter{dst: bw, left: maxTextLogBytes}
+	mark, err := copyArchivedLogs(out, br)
+	if err != nil {
+		finishExport(bw, err)
+		return true
+	}
+	err = s.visitFreshLogs(ctx, ns, name, container, mark, func(l logstore.LogLine) error {
+		_, err := fmt.Fprintf(out, "%s %s\n", l.Timestamp, l.Log)
+		return err
+	})
+	finishExport(bw, err)
+	return true
+}
+
+// Copy large archived lines in chunks. Only lines small enough to be parsed
+// by scanFreshLogs need their full message retained for overlap detection.
+func copyArchivedLogs(out io.Writer, br *bufio.Reader) (archiveWatermark, error) {
+	mark := archiveWatermark{textExport: true}
+	var line []byte
+	var oversized bool
 	for {
-		line, err := br.ReadBytes('\n')
-		if len(line) > 0 {
-			last = line
-			if _, werr := bw.Write(line); werr != nil {
-				return true
+		part, err := br.ReadSlice('\n')
+		if len(part) > 0 {
+			if _, writeErr := out.Write(part); writeErr != nil {
+				return mark, writeErr
+			}
+			if !oversized {
+				if len(line)+len(part) <= maxPodLogBytes+1 {
+					line = append(line, part...)
+				} else {
+					oversized = true
+				}
 			}
 		}
+		if err == bufio.ErrBufferFull {
+			continue
+		}
+		if ts, msg, ok := strings.Cut(strings.TrimSuffix(string(line), "\n"), " "); ok {
+			if oversized {
+				msg = ""
+			}
+			mark.observe(ts, msg)
+		}
+		line, oversized = line[:0], false
 		if err == io.EOF {
-			break
+			return mark, nil
 		}
 		if err != nil {
-			slog.Warn("log_stream_interrupted", "component", "sensor/podlogs", "ns", ns, "pod", name, "container", container, "error", err)
-			bw.WriteString("WOLFEE: log export interrupted: " + err.Error() + "\n")
-			return true
+			return mark, err
 		}
 	}
-	lastTS, _, _ := strings.Cut(string(last), " ")
-	for _, l := range s.freshKubeletLines(ctx, ns, name, container, lastTS) {
-		bw.WriteString(l.Timestamp)
-		bw.WriteByte(' ')
-		bw.WriteString(l.Log)
-		bw.WriteByte('\n')
-	}
-	return true
 }
 
 func (s *Server) streamLogsFromKubelet(ctx context.Context, w http.ResponseWriter, r *http.Request, ns, name, container string, previous bool, sinceSeconds int64) {
@@ -288,8 +376,37 @@ func (s *Server) streamLogsFromKubelet(ctx context.Context, w http.ResponseWrite
 	defer stream.Close()
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 	w.Header().Set("X-Logs-Source", "kubelet")
-	if _, err := io.Copy(w, io.LimitReader(stream, maxTextLogBytes)); err != nil && ctx.Err() == nil {
-		slog.Error("kubelet_log_stream_failed", "component", "sensor/podlogs", "ns", ns, "pod", name, "container", container, "error", err)
+	_, err = io.Copy(&exportWriter{dst: w, left: maxTextLogBytes}, stream)
+	finishExport(w, err)
+}
+
+var errExportLimit = errors.New("log export size limit reached")
+
+type exportWriter struct {
+	dst  io.Writer
+	left int64
+}
+
+func (w *exportWriter) Write(p []byte) (int, error) {
+	want := len(p)
+	if int64(want) > w.left {
+		p = p[:w.left]
+	}
+	n, err := w.dst.Write(p)
+	w.left -= int64(n)
+	if err == nil && n < want {
+		err = errExportLimit
+	}
+	return n, err
+}
+
+func finishExport(w io.Writer, err error) {
+	switch {
+	case errors.Is(err, errExportLimit):
+		fmt.Fprintln(w, "\nWOLFEE: log export truncated at byte limit")
+	case err != nil:
+		slog.Warn("log_export_interrupted", "error", err)
+		fmt.Fprintln(w, "\nWOLFEE: log export interrupted")
 	}
 }
 

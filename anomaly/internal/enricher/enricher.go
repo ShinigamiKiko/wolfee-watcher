@@ -36,9 +36,10 @@ type SvcInfo struct {
 type Enricher struct {
 	client kubernetes.Interface
 
-	muPods sync.RWMutex
-	pods   map[string]PodInfo
-	podsAt time.Time
+	refreshPodMu sync.Mutex
+	muPods       sync.RWMutex
+	pods         map[string]PodInfo
+	podsAt       time.Time
 
 	muMiss sync.Mutex
 	missAt map[string]time.Time
@@ -179,6 +180,8 @@ func (e *Enricher) IP(ctx context.Context, ip string) (SvcInfo, bool) {
 }
 
 func (e *Enricher) refreshPods(ctx context.Context) {
+	e.refreshPodMu.Lock()
+	defer e.refreshPodMu.Unlock()
 	e.muPods.RLock()
 	stale := time.Since(e.podsAt) > cacheTTL
 	e.muPods.RUnlock()
@@ -193,19 +196,28 @@ func (e *Enricher) refreshPods(ctx context.Context) {
 	}
 
 	fresh := make(map[string]PodInfo, len(list.Items))
+	owners := make(map[string]string)
 	for _, pod := range list.Items {
 		dep := DeploymentFromPod(pod.Name)
 
 		for _, ref := range pod.OwnerReferences {
 			if ref.Kind == "ReplicaSet" {
-				rs, err := e.client.AppsV1().ReplicaSets(pod.Namespace).Get(ctx, ref.Name, metav1.GetOptions{})
-				if err == nil {
-					for _, rsRef := range rs.OwnerReferences {
-						if rsRef.Kind == "Deployment" {
-							dep = rsRef.Name
-							break
+				key := pod.Namespace + "/" + ref.Name
+				owner, cached := owners[key]
+				if !cached {
+					rs, err := e.client.AppsV1().ReplicaSets(pod.Namespace).Get(ctx, ref.Name, metav1.GetOptions{})
+					if err == nil {
+						for _, rsRef := range rs.OwnerReferences {
+							if rsRef.Kind == "Deployment" {
+								owner = rsRef.Name
+								break
+							}
 						}
 					}
+					owners[key] = owner
+				}
+				if owner != "" {
+					dep = owner
 				}
 				break
 			}

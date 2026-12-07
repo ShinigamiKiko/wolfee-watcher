@@ -159,8 +159,8 @@ func dryRun(uri string) bool {
 	if i < 0 {
 		return false
 	}
-	query, err := url.ParseQuery(uri[i+1:])
-	return err == nil && len(query["dryRun"]) > 0
+	query, _ := url.ParseQuery(uri[i+1:])
+	return len(query["dryRun"]) > 0
 }
 
 func (a *apiEvent) identify(ev *webhook.AuditEvent) {

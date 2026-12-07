@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -107,11 +108,11 @@ func TestLargeRecordDeliversPolicyHitAndResumes(t *testing.T) {
 	if err := step(t, tail); err != nil {
 		t.Fatal(err)
 	}
-	if len(delivered) != 0 || tail.committed != 0 {
+	if len(delivered) != 0 || tail.acked.Offset != 0 {
 		t.Fatal("advanced past partial large record")
 	}
 	appendLine(t, path, "\n")
-	if ok, msg := Probe(path); !ok {
+	if ok, msg := Probe(context.Background(), path); !ok {
 		t.Fatal(msg)
 	}
 	appendLine(t, path, record("following"))
@@ -168,6 +169,7 @@ func TestProbeResultRetriedAfter503(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
 	defer cancel()
 	var attempts atomic.Int32
+	var detailMu sync.Mutex
 	var detail string
 	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var body struct {
@@ -185,6 +187,8 @@ func TestProbeResultRetriedAfter503(t *testing.T) {
 		if body.ProbeDone != "p1" || !body.ProbeOK {
 			t.Errorf("unexpected probe: %+v", body)
 		}
+		detailMu.Lock()
+		defer detailMu.Unlock()
 		if attempts.Add(1) == 1 {
 			detail = body.ProbeDetail
 			if err := os.Remove(path); err != nil {

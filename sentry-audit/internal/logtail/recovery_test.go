@@ -204,7 +204,7 @@ func TestRejectedRecordIsIsolatedAndSkipped(t *testing.T) {
 	if c.names() != "one,two,three,four" || tail.Stats.Rejected.Load() != 1 {
 		t.Fatalf("delivered %q, rejected %d", c.names(), tail.Stats.Rejected.Load())
 	}
-	if tail.committed != tail.offset {
+	if tail.acked.Offset != tail.read.Offset {
 		t.Fatal("the checkpoint must move past a rejected record")
 	}
 }
@@ -240,7 +240,7 @@ func TestRecovery_FailedBatch(t *testing.T) {
 	if tail.Stats.Lines.Load() != read {
 		t.Fatalf("retries re-read the file: %d lines, then %d", read, tail.Stats.Lines.Load())
 	}
-	if tail.committed != 0 {
+	if tail.acked.Offset != 0 {
 		t.Fatal("the checkpoint moved before the batch was acknowledged")
 	}
 	fail = false
@@ -297,5 +297,155 @@ func TestOrderBackupsAcrossRotations(t *testing.T) {
 				t.Fatalf("first = %s, error = %v", tt.files[0].path, err)
 			}
 		})
+	}
+}
+
+func TestCopyTruncateRegrowsPastCursor(t *testing.T) {
+	for _, restart := range []bool{false, true} {
+		t.Run(fmt.Sprintf("restart=%v", restart), func(t *testing.T) {
+			dir := t.TempDir()
+			path := filepath.Join(dir, "audit.log")
+			appendLine(t, path, "")
+			c := &collector{}
+			tail := New(path, dir, DefaultFilter(), c.sink)
+			if err := tail.open(true); err != nil {
+				t.Fatal(err)
+			}
+			defer func() { tail.file.Close() }()
+			appendLine(t, path, record("old"))
+			if err := step(t, tail); err != nil {
+				t.Fatal(err)
+			}
+			tail.saveCheckpoint(true)
+			if err := os.WriteFile(path, []byte(record("new")+record("following")), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if restart {
+				tail.file.Close()
+				tail = New(path, dir, DefaultFilter(), c.sink)
+				if err := tail.open(true); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := step(t, tail); err != nil {
+				t.Fatal(err)
+			}
+			if c.names() != "old,new,following" {
+				t.Fatal(c.names())
+			}
+		})
+	}
+}
+
+func TestSplitBatchKeepsOnlyUnfinishedSuffix(t *testing.T) {
+	for _, restart := range []bool{false, true} {
+		t.Run(fmt.Sprintf("restart=%v", restart), func(t *testing.T) {
+			dir := t.TempDir()
+			path := filepath.Join(dir, "audit.log")
+			appendLine(t, path, "")
+			c := &collector{}
+			sink := func(ctx context.Context, b []Record) error {
+				if len(b) > 1 {
+					return ErrRejected
+				}
+				if b[0].Event.Name == "later" {
+					return context.DeadlineExceeded
+				}
+				return c.sink(ctx, b)
+			}
+			tail := New(path, dir, DefaultFilter(), sink)
+			if err := tail.open(true); err != nil {
+				t.Fatal(err)
+			}
+			defer func() { tail.file.Close() }()
+			appendLine(t, path, record("accepted")+record("later"))
+			if err := tail.drain(context.Background()); !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("expected retry, got %v", err)
+			}
+			if c.names() != "accepted" || len(tail.pending) != 1 {
+				t.Fatal("accepted prefix not acknowledged")
+			}
+			if restart {
+				tail.file.Close()
+				tail = New(path, dir, DefaultFilter(), c.sink)
+				if err := tail.open(true); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				tail.sink = c.sink
+			}
+			if err := step(t, tail); err != nil {
+				t.Fatal(err)
+			}
+			if c.names() != "accepted,later" {
+				t.Fatal(c.names())
+			}
+		})
+	}
+}
+
+func TestRotationDiscardsOnlySealedPartialTail(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "audit.log")
+	appendLine(t, path, "")
+	c := &collector{}
+	tail := New(path, dir, DefaultFilter(), c.sink)
+	tail.PollInterval = time.Second
+	if err := tail.open(true); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { tail.file.Close() }()
+	appendLine(t, path, record("complete")+"partial")
+	if err := step(t, tail); err != nil {
+		t.Fatal(err)
+	}
+	if tail.Stats.Rejected.Load() != 0 {
+		t.Fatal("live partial rejected")
+	}
+	if err := os.Rename(path, path+".1"); err != nil {
+		t.Fatal(err)
+	}
+	appendLine(t, path, record("next"))
+	appendLine(t, path+".tmp", record("unrelated"))
+	if err := tail.open(false); err == nil {
+		t.Fatal("advanced without stable backup observation")
+	}
+	tail.sealedSince = time.Now().Add(-2 * time.Second)
+	if err := step(t, tail); err != nil {
+		t.Fatal(err)
+	}
+	if c.names() != "complete,next" || tail.Stats.Rejected.Load() != 1 {
+		t.Fatalf("events %s; rejected %d", c.names(), tail.Stats.Rejected.Load())
+	}
+	appendLine(t, path+".2.gz", "")
+	files, err := tail.retained(0)
+	if err != nil || len(files) != 2 {
+		t.Fatalf("unexpected inventory: %v %v", files, err)
+	}
+}
+
+func TestMeasureUsesTimestampRotationOrder(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "audit.log")
+	appendLine(t, path, "")
+	tail := New(path, dir, DefaultFilter(), nil)
+	if err := tail.open(true); err != nil {
+		t.Fatal(err)
+	}
+	defer tail.file.Close()
+	first := filepath.Join(dir, "audit-2026-12-01T10-00-00.000.log")
+	second := filepath.Join(dir, "audit-2026-12-01T11-00-00.000.log")
+	if err := os.Rename(path, first); err != nil {
+		t.Fatal(err)
+	}
+	appendLine(t, second, "next")
+	appendLine(t, path, "live")
+	if err := os.Chtimes(second, time.Unix(1, 0), time.Unix(1, 0)); err != nil {
+		t.Fatal(err)
+	}
+	tail.measure()
+	s := tail.Status()
+	if s.BacklogBytes != 8 || s.BacklogFiles != 2 || s.Headroom == nil || *s.Headroom != 1 {
+		t.Fatalf("wrong backlog: %+v", s)
 	}
 }

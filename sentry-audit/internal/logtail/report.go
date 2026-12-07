@@ -44,7 +44,7 @@ func (tailer *Tailer) ReportStatus(ctx context.Context, node string, kv *webhook
 				break
 			}
 			body = report{Node: node, Status: tailer.Status(), ProbeDone: reply.Probe}
-			body.ProbeOK, body.ProbeDetail = Probe(body.Path)
+			body.ProbeOK, body.ProbeDetail = Probe(ctx, body.Path)
 			slog.Info("audit_log_probe", "component", "sentry-audit/main", "ok", body.ProbeOK, "detail", body.ProbeDetail)
 		}
 		select {

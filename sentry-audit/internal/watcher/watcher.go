@@ -42,17 +42,14 @@ func (w *Watcher) Run(ctx context.Context) error {
 	return ctx.Err()
 }
 
-func (w *Watcher) handlers(resource string) cache.ResourceEventHandlerFuncs {
-	return cache.ResourceEventHandlerFuncs{
-		AddFunc: func(obj any) {
-			if w.ready.Load() {
+func (w *Watcher) handlers(resource string) cache.ResourceEventHandlerDetailedFuncs {
+	return cache.ResourceEventHandlerDetailedFuncs{
+		AddFunc: func(obj any, initial bool) {
+			if !initial {
 				w.emitEvent("create", resource, obj, "")
 			}
 		},
 		UpdateFunc: func(old, obj any) {
-			if !w.ready.Load() {
-				return
-			}
 			previous := ""
 			if meta, ok := old.(metav1.Object); ok {
 				previous = meta.GetResourceVersion()
@@ -63,9 +60,7 @@ func (w *Watcher) handlers(resource string) cache.ResourceEventHandlerFuncs {
 			w.emitEvent("update", resource, obj, previous)
 		},
 		DeleteFunc: func(obj any) {
-			if w.ready.Load() {
-				w.emitEvent("delete", resource, obj, "")
-			}
+			w.emitEvent("delete", resource, obj, "")
 		},
 	}
 }

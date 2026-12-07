@@ -10,7 +10,7 @@ From the repository root, use a kubeconfig with permission to list the resources
 SENSOR_ROLE=leader go run ./sensor/cmd/sensor -kubeconfig ~/.kube/config
 ```
 
-`SENSOR_ROLE=leader` runs the collector directly for a single instance. In the default `auto` mode, replicas elect a collector using a Kubernetes Lease. The `follower` role serves requests using the shared snapshot cache. Set `KVISIOR_URL` and the matching `INTERNAL_PUSH_SECRET` to use shared snapshots, historical logs and deployment alert rules.
+`SENSOR_ROLE=leader` runs the collector directly for a single instance. In the default `auto` mode, replicas elect a collector using a Kubernetes Lease. The `follower` role serves requests using the shared snapshot cache. Set `KVISIOR_URL` and the matching `INTERNAL_PUSH_SECRET` to use shared snapshots, historical logs and deployment alert rules. Set `SENSOR_KUBELET_LOGS_ONLY=true` to serve pod log requests and exports directly from kubelet while keeping the shared snapshot cache.
 
 | Flag | Purpose | Default |
 | --- | --- | --- |

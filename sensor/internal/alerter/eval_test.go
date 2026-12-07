@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	corev1 "k8s.io/api/core/v1"
+	netv1 "k8s.io/api/networking/v1"
 )
 
 func TestEffectiveContainerUser(t *testing.T) {
@@ -50,6 +51,34 @@ func TestRegistryPortsAndImageTags(t *testing.T) {
 		w := workloadRef{spec: corev1.PodSpec{Containers: []corev1.Container{{Image: img}}}}
 		if _, got := evalWorkloadCheck("no-latest-tag", w); got != want {
 			t.Errorf("%s: got %v", img, got)
+		}
+	}
+}
+
+func TestNetworkPolicyAllowAll(t *testing.T) {
+	for _, tc := range []struct {
+		spec            netv1.NetworkPolicySpec
+		ingress, egress bool
+	}{
+		{netv1.NetworkPolicySpec{}, true, false},
+		{netv1.NetworkPolicySpec{Egress: []netv1.NetworkPolicyEgressRule{{}}}, true, true},
+		{netv1.NetworkPolicySpec{PolicyTypes: []netv1.PolicyType{netv1.PolicyTypeIngress}, Egress: []netv1.NetworkPolicyEgressRule{{}}}, true, false},
+		{netv1.NetworkPolicySpec{PolicyTypes: []netv1.PolicyType{netv1.PolicyTypeEgress}, Ingress: []netv1.NetworkPolicyIngressRule{{}}}, false, true},
+	} {
+		if appliesToDirection(tc.spec, netv1.PolicyTypeIngress) != tc.ingress || appliesToDirection(tc.spec, netv1.PolicyTypeEgress) != tc.egress {
+			t.Errorf("wrong directions for %+v", tc.spec)
+		}
+	}
+	for _, tc := range []struct {
+		block netv1.IPBlock
+		want  bool
+	}{
+		{netv1.IPBlock{CIDR: "0.0.0.0/0"}, true}, {netv1.IPBlock{CIDR: "::/0"}, true},
+		{netv1.IPBlock{CIDR: "10.0.0.0/8"}, false}, {netv1.IPBlock{CIDR: "::/0", Except: []string{"fc00::/7"}}, false},
+	} {
+		peers := []netv1.NetworkPolicyPeer{{IPBlock: &tc.block}}
+		if unrestrictedRule(peers, nil) != tc.want || unrestrictedRule(peers, []netv1.NetworkPolicyPort{{}}) {
+			t.Errorf("wrong rule result for %+v", tc.block)
 		}
 	}
 }

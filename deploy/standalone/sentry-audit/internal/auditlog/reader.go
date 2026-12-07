@@ -20,16 +20,14 @@ import (
 )
 
 type Forwarder interface{ Forward([]json.RawMessage) error }
-type cursor struct {
-	Device uint64 `json:"device"`
-	Inode  uint64 `json:"inode"`
-	Offset int64  `json:"offset"`
-}
 type Reader struct {
 	Path, StateDir string
 	Forwarder      Forwarder
 	StartAtEnd     bool
 	state          cursor
+	sealed         cursor
+	sealedMtime    time.Time
+	sealedSince    time.Time
 }
 
 func identity(fi os.FileInfo) (uint64, uint64, error) {
@@ -57,7 +55,7 @@ func (r *Reader) load() error {
 	if err := json.Unmarshal(b, &r.state); err != nil {
 		return fmt.Errorf("invalid audit cursor: %w", err)
 	}
-	if r.state.Offset < 0 {
+	if r.state.Offset < 0 || r.state.Start < 0 || r.state.Start > r.state.Offset {
 		return errors.New("invalid audit cursor offset")
 	}
 	return nil
@@ -240,14 +238,29 @@ func (r *Reader) poll() error {
 	if openDev != r.state.Device || openIno != r.state.Inode {
 		return errors.New("audit log rotated while opening; retrying")
 	}
-	if fi.Size() < r.state.Offset {
-		return fmt.Errorf("audit log truncated before cursor: offset=%d size=%d", r.state.Offset, fi.Size())
+	next := r.state
+	if next.Offset > 0 {
+		digest, digestErr := next.fileDigest(f)
+		if digestErr != nil && !errors.Is(digestErr, io.EOF) {
+			return digestErr
+		}
+		if digestErr != nil || fi.Size() < next.Offset || (next.Digest != "" && next.Digest != digest) {
+			log.Printf("audit_log_rewritten inode=%d previous_offset=%d", next.Inode, next.Offset)
+			next = cursor{Device: openDev, Inode: openIno}
+		} else {
+			next.Digest = digest
+		}
+		if next != r.state {
+			if err := r.save(next); err != nil {
+				return err
+			}
+		}
 	}
 	if _, err = f.Seek(r.state.Offset, io.SeekStart); err != nil {
 		return err
 	}
 	br := bufio.NewReaderSize(f, 64<<10)
-	pos := r.state.Offset
+	var partialBytes int64
 	var batch []json.RawMessage
 	bytes := 0
 	flush := func() error {
@@ -256,8 +269,9 @@ func (r *Reader) poll() error {
 				return err
 			}
 		}
-		next := r.state
-		next.Offset = pos
+		if next == r.state {
+			return nil
+		}
 		if err := r.save(next); err != nil {
 			return err
 		}
@@ -266,9 +280,10 @@ func (r *Reader) poll() error {
 		return nil
 	}
 	for {
-		line, err := readLine(br, 8<<20)
+		line, count, digest, err := readLine(br, f, next.Offset)
 		if err == io.EOF {
-			if len(batch) > 0 || pos != r.state.Offset {
+			partialBytes = count
+			if len(batch) > 0 || next != r.state {
 				if err := flush(); err != nil {
 					return err
 				}
@@ -276,17 +291,17 @@ func (r *Reader) poll() error {
 			break
 		}
 		if err != nil {
-			return fmt.Errorf("audit record at offset %d: %w", pos, err)
+			return errors.Join(flush(), fmt.Errorf("audit record at offset %d: %w", next.Offset, err))
 		}
 		ev, include, err := decode(line)
 		if err != nil {
-			return fmt.Errorf("invalid audit record at offset %d: %w", pos, err)
+			return errors.Join(flush(), fmt.Errorf("invalid audit record at offset %d: %w", next.Offset, err))
 		}
 		if include {
 			batch = append(batch, ev)
 			bytes += len(ev)
 		}
-		pos += int64(len(line))
+		next.Start, next.Offset, next.Digest = next.Offset, next.Offset+count, digest
 		if len(batch) >= 100 || bytes >= 512<<10 {
 			if err := flush(); err != nil {
 				return err
@@ -299,8 +314,36 @@ func (r *Reader) poll() error {
 		if err != nil {
 			return err
 		}
-		if end.Size() != pos {
-			return errors.New("rotated audit file has unread or partial data")
+		if end.Size() != next.Offset+partialBytes {
+			return errors.New("rotated audit file grew while reading")
+		}
+		if partialBytes > 0 {
+			probe := cursor{Device: openDev, Inode: openIno, Offset: end.Size()}
+			if probe != r.sealed || !end.ModTime().Equal(r.sealedMtime) {
+				r.sealed, r.sealedMtime, r.sealedSince = probe, end.ModTime(), time.Now()
+				return nil
+			}
+			if time.Since(r.sealedSince) < 10*time.Second {
+				return nil
+			}
+			line, err := projectAuditLine(io.NewSectionReader(f, next.Offset, partialBytes))
+			if err == nil {
+				ev, include, err := decode(line)
+				if err != nil {
+					return err
+				}
+				if include {
+					if err := r.Forwarder.Forward([]json.RawMessage{ev}); err != nil {
+						return err
+					}
+				}
+			} else {
+				var pathErr *os.PathError
+				if errors.As(err, &pathErr) {
+					return err
+				}
+				log.Printf("audit_partial_tail_rejected inode=%d offset=%d bytes=%d error=%v", openIno, next.Offset, partialBytes, err)
+			}
 		}
 		return r.save(successor)
 	}
@@ -332,21 +375,36 @@ func lastCompleteOffset(path string, size int64) (int64, error) {
 	return 0, errors.New("no complete audit record within 8 MiB")
 }
 
-func readLine(r *bufio.Reader, limit int) ([]byte, error) {
+// Read at most 8 MiB into memory; project only metadata from larger records.
+func readLine(r *bufio.Reader, f *os.File, offset int64) ([]byte, int64, string, error) {
 	var line []byte
+	var previous [sampleBytes]byte
+	var n int64
 	for {
 		part, err := r.ReadSlice('\n')
-		if len(line)+len(part) > limit {
-			return nil, errors.New("record exceeds 8 MiB; manual recovery required")
+		n += int64(len(part))
+		if n <= 8<<20 {
+			line = append(line, part...)
 		}
-		line = append(line, part...)
-		if err == bufio.ErrBufferFull {
+		if errors.Is(err, bufio.ErrBufferFull) {
+			copy(previous[:], part[len(part)-sampleBytes:])
 			continue
 		}
 		if err != nil {
-			return nil, err
+			return nil, n, "", err
 		}
-		return line, nil
+		size := int(min(n, int64(sampleBytes)))
+		var tail []byte
+		if len(part) >= size {
+			tail = part[len(part)-size:]
+		} else {
+			tail = append(previous[sampleBytes-size+len(part):], part...)
+		}
+		digest := fingerprint(line[:size], tail)
+		if n > 8<<20 {
+			line, err = projectAuditLine(io.NewSectionReader(f, offset, n))
+		}
+		return line, n, digest, err
 	}
 }
 

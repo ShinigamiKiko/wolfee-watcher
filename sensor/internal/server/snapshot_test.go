@@ -98,3 +98,23 @@ func TestForensicTargetStatus(t *testing.T) {
 		}
 	}
 }
+
+func TestSnapshotEncodingNegotiation(t *testing.T) {
+	s := New(context.Background(), "", nil, nil, nil)
+	s.SetSnapshot(&collector.Snapshot{CollectedAt: time.Now()})
+	for _, tc := range []struct {
+		header, encoding string
+		status           int
+	}{
+		{"gzip;q=0, identity;q=1", "", 200}, {"GZip", "gzip", 200}, {"xgzip", "", 200},
+		{"gzip;q=0.1, identity;q=0.8", "", 200}, {"*;q=1, gzip;q=0", "", 200}, {"*;q=0", "", 406},
+	} {
+		r := httptest.NewRequest("GET", "/api/snapshot", nil)
+		r.Header.Set("Accept-Encoding", tc.header)
+		w := httptest.NewRecorder()
+		s.handleSnapshot(w, r)
+		if w.Code != tc.status || w.Header().Get("Content-Encoding") != tc.encoding || w.Header().Get("Vary") != "Accept-Encoding" {
+			t.Errorf("%s: %d %v", tc.header, w.Code, w.Header())
+		}
+	}
+}

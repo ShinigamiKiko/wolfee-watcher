@@ -137,6 +137,8 @@ func New(ctx context.Context, brokers []string, topic string, pool *pgxpool.Pool
 	kafkaClient, err := kgo.NewClient(
 		kgo.SeedBrokers(brokers...),
 		kgo.ConsumerGroup("anomaly-v1"),
+		kgo.FetchMaxBytes(8<<20),
+		kgo.MaxConcurrentFetches(2),
 		kgo.ConsumeTopics(topic),
 
 		kgo.ConsumeResetOffset(kgo.NewOffset().AtStart()),
@@ -244,7 +246,7 @@ func (c *Consumer) Run(ctx context.Context) error {
 		"component", "anomaly-detector/consumer",
 		"group", "anomaly-v1")
 	for {
-		fetches := c.kafka.PollFetches(ctx)
+		fetches := c.kafka.PollRecords(ctx, 1024)
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}

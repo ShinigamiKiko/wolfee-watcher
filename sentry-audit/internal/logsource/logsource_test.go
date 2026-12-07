@@ -182,3 +182,62 @@ func TestApplyLeavesAnUnmanagedReaderAlone(t *testing.T) {
 		t.Error("the chart-defined reader was modified without settings")
 	}
 }
+
+func TestApplyRepairsDriftWithSameRevision(t *testing.T) {
+	ctx := context.Background()
+	client := fake.NewSimpleClientset(reader())
+	plan := Plan{Managed: true, Enabled: true, Path: "/log/audit.log", Rev: "r1"}
+	if _, err := Apply(ctx, client, "ww", plan); err != nil {
+		t.Fatal(err)
+	}
+	api := client.AppsV1().DaemonSets("ww")
+	ds, err := api.Get(ctx, DaemonSetName, metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := &ds.Spec.Template.Spec.Containers[0]
+	ds.Spec.Template.Spec.Volumes = append(ds.Spec.Template.Spec.Volumes, corev1.Volume{Name: "audit-log-tls"})
+	c.VolumeMounts = append([]corev1.VolumeMount{{Name: "audit-log-tls", MountPath: "/certs"}}, c.VolumeMounts...)
+	setEnv(c, EnvPath, "/other")
+	c.VolumeMounts[len(c.VolumeMounts)-1].ReadOnly = false
+	ds.Spec.Template.Spec.NodeSelector[OffLabel] = "true"
+	if _, err := api.Update(ctx, ds, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if changed, err := Apply(ctx, client, "ww", plan); err != nil || !changed {
+		t.Fatal(changed, err)
+	}
+	ds, err = api.Get(ctx, DaemonSetName, metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	haveVolume, haveMount := false, false
+	for _, v := range ds.Spec.Template.Spec.Volumes {
+		if v.Name == "audit-log-tls" {
+			haveVolume = true
+		}
+	}
+	for _, m := range ds.Spec.Template.Spec.Containers[0].VolumeMounts {
+		if m.Name == "audit-log-tls" && m.MountPath == "/certs" {
+			haveMount = true
+		}
+	}
+	if !haveVolume || !haveMount {
+		t.Fatal("unmanaged TLS volume or mount removed")
+	}
+	if changed, err := Apply(ctx, client, "ww", plan); err != nil || changed {
+		t.Fatal(changed, err)
+	}
+}
+
+func TestSubPathExprUsesKnownEnvironment(t *testing.T) {
+	pod := apiServer("cp", []string{"--audit-log-path=/logs/audit.log"}, "/logs", "/var/log/pods")
+	c := &pod.Spec.Containers[0]
+	c.Env = []corev1.EnvVar{{Name: "POD_NAME", ValueFrom: &corev1.EnvVarSource{FieldRef: &corev1.ObjectFieldSelector{FieldPath: "metadata.name"}}}, {Name: "DIR", Value: "$(POD_NAME)/audit"}}
+	for expr, want := range map[string]string{"$(DIR)": "/var/log/pods/kube-apiserver-cp/audit/audit.log", "$(UNKNOWN)": "", "../dir": "", "/absolute": "", "$$(DIR)": "/var/log/pods/$(DIR)/audit.log"} {
+		c.VolumeMounts[0].SubPathExpr = expr
+		if _, got := apiServerAudit(pod); got != want {
+			t.Errorf("%s: got %q want %q", expr, got, want)
+		}
+	}
+}

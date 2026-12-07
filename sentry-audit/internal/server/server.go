@@ -134,6 +134,12 @@ func restrictWebhookPeers(next http.Handler, allow string) (http.Handler, error)
 	var peers []netip.Prefix
 	for _, value := range strings.Split(allow, ",") {
 		prefix, err := netip.ParsePrefix(strings.TrimSpace(value))
+		if prefix.Addr().Is4In6() {
+			if prefix.Bits() <= 96 {
+				return nil, fmt.Errorf("mapped webhook CIDR must restrict IPv4 peers")
+			}
+			prefix = netip.PrefixFrom(prefix.Addr().Unmap(), prefix.Bits()-96)
+		}
 		if err != nil || prefix.Bits() == 0 {
 			return nil, fmt.Errorf("set webhook client CA and identity or explicit API server CIDRs")
 		}
