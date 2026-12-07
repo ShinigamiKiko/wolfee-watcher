@@ -166,6 +166,7 @@ func main() {
 	registerViolationRoutes(mux, st, authed)
 	registerAccountRoutes(mux, authMgr, st, authed)
 	registerBlockPolicies(mux, st, authed, fed)
+	registerPodTerminal(ctx, mux, authMgr, fed)
 	if st != nil {
 		registerStoreRoutes(mux, st, auditEng, authed)
 	}

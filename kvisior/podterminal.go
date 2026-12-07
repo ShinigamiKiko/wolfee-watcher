@@ -1,0 +1,171 @@
+package main
+
+import (
+	"context"
+	"crypto/subtle"
+	"encoding/json"
+	"log/slog"
+	"net/http"
+	"net/http/httputil"
+	"net/url"
+	"os"
+	"strings"
+	"time"
+
+	"github.com/wolfee-watcher/kvisior/internal/auth"
+	"github.com/wolfee-watcher/kvisior/internal/clusterctx"
+	"github.com/wolfee-watcher/kvisior/internal/podterminal"
+)
+
+// Terminal delegation uses a separate per-edge key and a pinned HTTPS endpoint.
+// Ordinary federation credentials never authorize interactive exec.
+const terminalActor = "X-Wolfee-Terminal-Actor"
+const terminalKey = "X-Wolfee-Terminal-Key"
+
+type terminalPeer struct {
+	URL string
+	Key string
+}
+type terminalGateway struct {
+	root      context.Context
+	auth      *auth.Manager
+	transport http.RoundTripper
+	peers     map[string]terminalPeer
+	key       string
+	local     *podterminal.Service
+}
+
+func registerPodTerminal(ctx context.Context, mux *http.ServeMux, mgr *auth.Manager, fed *federation) {
+	g := &terminalGateway{root: ctx, auth: mgr, transport: fed.transport, local: podterminal.InCluster(),
+		key: os.Getenv("KVISIOR_TERMINAL_EDGE_KEY")}
+	if raw := os.Getenv("KVISIOR_TERMINAL_PEERS"); raw != "" && clusterctx.Hub() {
+		peers := map[string]terminalPeer{}
+		if err := json.Unmarshal([]byte(raw), &peers); err != nil {
+			slog.Error("terminal_invalid_peer_config")
+		} else {
+			for cluster, peer := range peers {
+				if _, ok := terminalEndpoint(peer); !ok {
+					slog.Error("terminal_invalid_peer", "cluster", cluster)
+					delete(peers, cluster)
+				}
+			}
+			g.peers = peers
+		}
+	}
+	mux.Handle("GET "+podterminal.Path+"/access", g)
+	mux.Handle("GET "+podterminal.Path+"/stream", g)
+}
+
+func terminalEndpoint(p terminalPeer) (*url.URL, bool) {
+	u, err := url.Parse(p.URL)
+	return u, err == nil && u.Scheme == "https" && u.Hostname() != "" && u.User == nil && (u.Path == "" || u.Path == "/") && u.RawQuery == "" && u.Fragment == "" && len(p.Key) >= 32
+}
+
+func terminalOrigin(r *http.Request) bool {
+	origin, err := url.Parse(r.Header.Get("Origin"))
+	return err == nil && origin.Scheme == "https" && strings.EqualFold(origin.Host, r.Host) && origin.User == nil && origin.Path == "" && origin.RawQuery == "" && origin.Fragment == ""
+}
+
+func (g *terminalGateway) browserActor(r *http.Request) string {
+	cookie, err := r.Cookie(auth.CookieName)
+	if err != nil || cookie.Value == "" || r.Header.Get("Authorization") != "" {
+		return ""
+	}
+	u, err := g.auth.Resolve(r)
+	if err == nil && u.EffectiveRole == "admin" {
+		return u.Username
+	}
+	return ""
+}
+
+func (g *terminalGateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	stream := r.URL.Path == podterminal.Path+"/stream"
+	cluster := r.URL.Query().Get("cluster")
+	if cluster == "" || cluster != clusterctx.ForRead(r) {
+		http.Error(w, "select a cluster", http.StatusBadRequest)
+		return
+	}
+	var actor string
+	delegated := r.Header.Get(terminalKey) != ""
+	if delegated {
+		if clusterctx.Hub() || r.TLS == nil || cluster != clusterctx.Local() || len(g.key) < 32 || subtle.ConstantTimeCompare([]byte(g.key), []byte(r.Header.Get(terminalKey))) != 1 {
+			http.Error(w, "terminal delegation denied", http.StatusForbidden)
+			return
+		}
+		actor = r.Header.Get(terminalActor)
+	} else {
+		if stream && !terminalOrigin(r) {
+			http.Error(w, "secure same-origin session required", http.StatusForbidden)
+			return
+		}
+		actor = g.browserActor(r)
+	}
+	if actor == "" {
+		http.Error(w, "administrator session required", http.StatusForbidden)
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Minute)
+	defer cancel()
+	stop := context.AfterFunc(g.root, cancel)
+	defer stop()
+	if stream && !delegated {
+		// Resolve the original browser session again even on a long-lived upgrade.
+		go func() {
+			tick := time.NewTicker(15 * time.Second)
+			defer tick.Stop()
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case <-tick.C:
+					if g.browserActor(r) != actor {
+						cancel()
+						return
+					}
+				}
+			}
+		}()
+	}
+	if clusterctx.Hub() {
+		peer := g.peers[cluster]
+		target, ok := terminalEndpoint(peer)
+		if !ok {
+			terminalUnavailable(w, stream)
+			return
+		}
+		proxy := httputil.ReverseProxy{Transport: g.transport, Rewrite: func(pr *httputil.ProxyRequest) {
+			pr.SetURL(target)
+			pr.Out.Host = target.Host
+			// Forward only upgrade negotiation; never forward browser credentials or acting headers.
+			headers := make(http.Header)
+			for _, name := range []string{"Connection", "Upgrade", "Sec-WebSocket-Key", "Sec-WebSocket-Version", "Sec-WebSocket-Protocol"} {
+				for _, v := range pr.Out.Header.Values(name) {
+					headers.Add(name, v)
+				}
+			}
+			headers.Set(terminalKey, peer.Key)
+			headers.Set(terminalActor, actor)
+			pr.Out.Header = headers
+		}}
+		proxy.ServeHTTP(w, r.WithContext(ctx))
+		return
+	}
+	if cluster != clusterctx.Local() || g.local == nil || !g.local.Allowed(actor, r.URL.Query().Get("ns")) {
+		terminalUnavailable(w, stream)
+		return
+	}
+	if !stream {
+		g.local.Containers(w, r.WithContext(ctx), actor)
+		return
+	}
+	g.local.Open(w, r.WithContext(ctx), actor)
+}
+
+func terminalUnavailable(w http.ResponseWriter, stream bool) {
+	if stream {
+		http.Error(w, "terminal access is not granted", http.StatusForbidden)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"allowed": false})
+}

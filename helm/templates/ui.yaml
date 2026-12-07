@@ -141,6 +141,22 @@ spec:
               value: /etc/wolfee-watcher/ca-bundle/ca.crt
             - name: MTLS_REQUIRED
               value: {{ .Values.global.mtlsRequired | quote }}
+            {{- with .Values.ui.terminal }}
+            {{- with .grants }}
+            - name: KVISIOR_TERMINAL_GRANTS
+              value: {{ . | toJson | quote }}
+            - name: KVISIOR_TERMINAL_IDENTITY_PREFIX
+              value: {{ printf "wolfee-terminal:%s:%s:" (include "kvisior.namespace" $) $.Release.Name | quote }}
+            {{- end }}
+            {{- with .edgeKeySecret }}
+            - name: KVISIOR_TERMINAL_EDGE_KEY
+              valueFrom: {secretKeyRef: {name: {{ . | quote }}, key: key}}
+            {{- end }}
+            {{- with .peersSecret }}
+            - name: KVISIOR_TERMINAL_PEERS
+              valueFrom: {secretKeyRef: {name: {{ . | quote }}, key: peers.json}}
+            {{- end }}
+            {{- end }}
             - name: BLOCK_POLICY_ALERT_NAMES
               value: {{ .Values.ui.blockPolicyAlertNames | toJson | quote }}
             - name: AUDIT_READER_CLUSTER_ID

@@ -324,6 +324,12 @@ auditRunner:
 ui:
   # Exact names of Wolfee-managed admission policies administrators may delete in the UI.
   blockPolicyDeleteNames: []
+  terminal:
+    # Kvisior administrator usernames mapped to Kubernetes namespaces. Empty disables exec.
+    grants: {}
+    # Optional existing Secrets for a paired hub and edge. See docs/pod-terminal.md.
+    peersSecret: ""
+    edgeKeySecret: ""
   # Exact VAP names whose alert setting a UI administrator may change after creation.
   blockPolicyAlertNames: []
   federation:

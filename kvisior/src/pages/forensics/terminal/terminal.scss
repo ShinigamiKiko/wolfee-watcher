@@ -1,0 +1,68 @@
+.fns-term-launch {
+  color: var(--accent);
+  border-color: var(--border-active);
+}
+.fns-term-picker {
+  color: var(--text-primary);
+  background: var(--bg-surface);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 20px;
+  width: min(460px, calc(100vw - 28px));
+  max-height: 85dvh;
+  overflow: auto;
+}
+.fns-term-picker::backdrop {
+  background: #080b14af;
+}
+.fns-term-picker header,
+.fns-term-picker footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+.fns-term-picker h2 {
+  margin: 0 0 4px;
+  font-size: 19px;
+}
+.fns-term-picker code,
+.fns-term-picker small,
+.fns-term-picker p {
+  color: var(--text-secondary);
+  overflow-wrap: anywhere;
+}
+.fns-term-picker fieldset {
+  border: 0;
+  padding: 0;
+  margin: 17px 0 8px;
+}
+.fns-term-picker legend {
+  margin-bottom: 7px;
+}
+.fns-term-picker label {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 9px 12px;
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  margin: 4px 0;
+  cursor: pointer;
+}
+.fns-term-picker label:has(input:checked) {
+  background: var(--accent-tint);
+  border-color: var(--border-active);
+}
+.fns-term-picker label strong,
+.fns-term-picker small {
+  display: block;
+  font-family: var(--font-mono);
+}
+.fns-term-picker p {
+  font-size: 13px;
+  margin: 10px 0 18px;
+}
+.fns-term-picker footer {
+  justify-content: flex-end;
+}
