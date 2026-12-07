@@ -35,8 +35,12 @@ func New() *Client {
 	return &Client{
 		base:   base,
 		secret: os.Getenv("INTERNAL_PUSH_SECRET"),
-		hc:     &http.Client{Timeout: 10 * time.Second, Transport: transport},
+		hc:     &http.Client{Timeout: 10 * time.Second, Transport: transport, CheckRedirect: refuseRedirect},
 	}
+}
+
+func refuseRedirect(_ *http.Request, _ []*http.Request) error {
+	return http.ErrUseLastResponse
 }
 
 func (c *Client) newReq(ctx context.Context, method, path string, body io.Reader) (*http.Request, error) {
@@ -70,7 +74,7 @@ func (c *Client) doJSON(ctx context.Context, method, path string, body any, out 
 		return err
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode >= 400 {
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return fmt.Errorf("kvisior responded %d", resp.StatusCode)
 	}
 	if out != nil {
@@ -104,11 +108,11 @@ func (c *Client) StreamLogs(ctx context.Context, ns, pod, container string, sinc
 	if err != nil {
 		return nil, false, err
 	}
-	resp, err := (&http.Client{Transport: c.hc.Transport}).Do(req)
+	resp, err := (&http.Client{Transport: c.hc.Transport, CheckRedirect: c.hc.CheckRedirect}).Do(req)
 	if err != nil {
 		return nil, false, err
 	}
-	if resp.StatusCode >= 400 {
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		resp.Body.Close()
 		return nil, false, fmt.Errorf("kvisior responded %d", resp.StatusCode)
 	}
@@ -127,7 +131,7 @@ func (c *Client) PushSnapshotCache(ctx context.Context, gz []byte, etag string) 
 		return err
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode >= 400 {
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return fmt.Errorf("kvisior responded %d", resp.StatusCode)
 	}
 	return nil
@@ -143,7 +147,7 @@ func (c *Client) PullSnapshotCache(ctx context.Context) ([]byte, string, error) 
 		return nil, "", err
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode >= 400 {
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return nil, "", fmt.Errorf("kvisior responded %d", resp.StatusCode)
 	}
 	data, err := io.ReadAll(resp.Body)

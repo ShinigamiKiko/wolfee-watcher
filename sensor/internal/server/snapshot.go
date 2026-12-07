@@ -9,6 +9,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -68,15 +69,21 @@ func (s *Server) handleSnapshot(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	gzipOK, identityOK := snapshotEncoding(strings.Join(r.Header.Values("Accept-Encoding"), ","))
+	w.Header().Add("Vary", "Accept-Encoding")
+	if !gzipOK && !identityOK {
+		w.WriteHeader(http.StatusNotAcceptable)
+		return
+	}
+	w.Header().Set("ETag", etag)
 	if r.Header.Get("If-None-Match") == etag {
 		w.WriteHeader(http.StatusNotModified)
 		return
 	}
 
 	w.Header().Set("Content-Type", "application/json")
-	w.Header().Set("ETag", etag)
 	w.Header().Set("Cache-Control", "no-cache")
-	if strings.Contains(r.Header.Get("Accept-Encoding"), "gzip") {
+	if gzipOK {
 		w.Header().Set("Content-Encoding", "gzip")
 		_, _ = w.Write(gzSnap)
 		return
@@ -88,6 +95,31 @@ func (s *Server) handleSnapshot(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	_, _ = w.Write(raw)
+}
+
+func snapshotEncoding(header string) (gzipPreferred, identityAllowed bool) {
+	qualities := map[string]float64{}
+	for _, entry := range strings.Split(header, ",") {
+		coding, param, hasParam := strings.Cut(entry, ";")
+		q := 1.0
+		if hasParam {
+			name, value, ok := strings.Cut(param, "=")
+			parsed, err := strconv.ParseFloat(strings.TrimSpace(value), 64)
+			if !ok || !strings.EqualFold(strings.TrimSpace(name), "q") || err != nil || !(parsed >= 0 && parsed <= 1) {
+				parsed = 0
+			}
+			q = parsed
+		}
+		qualities[strings.ToLower(strings.TrimSpace(coding))] = q
+	}
+	gz, ok := qualities["gzip"]
+	if !ok {
+		gz = qualities["*"]
+	}
+	identity, explicit := qualities["identity"]
+	wild, wildcard := qualities["*"]
+	identityAllowed = identity > 0 || !explicit && (!wildcard || wild > 0)
+	return gz > 0 && (!explicit || gz >= identity), identityAllowed
 }
 
 func (s *Server) refreshSnapshotFromPG(ctx context.Context, onlyIfEmpty bool) ([]byte, string, error) {

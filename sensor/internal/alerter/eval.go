@@ -1,10 +1,13 @@
 package alerter
 
 import (
+	"net/netip"
+	"slices"
 	"strconv"
 	"strings"
 
 	corev1 "k8s.io/api/core/v1"
+	netv1 "k8s.io/api/networking/v1"
 
 	"github.com/wolfee-watcher/sensor/internal/collector"
 )
@@ -246,6 +249,30 @@ func evalWorkloadCheck(id string, w workloadRef) (string, bool) {
 	return "", false
 }
 
+func appliesToDirection(spec netv1.NetworkPolicySpec, direction netv1.PolicyType) bool {
+	if len(spec.PolicyTypes) == 0 {
+		return direction == netv1.PolicyTypeIngress || len(spec.Egress) > 0
+	}
+	return slices.Contains(spec.PolicyTypes, direction)
+}
+
+func unrestrictedRule(peers []netv1.NetworkPolicyPeer, ports []netv1.NetworkPolicyPort) bool {
+	if len(ports) != 0 {
+		return false
+	}
+	if len(peers) == 0 {
+		return true
+	}
+	for _, peer := range peers {
+		if block := peer.IPBlock; block != nil && len(block.Except) == 0 {
+			if prefix, err := netip.ParsePrefix(block.CIDR); err == nil && prefix.Bits() == 0 {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func evalClusterChecks(a *Alerter, r deployRule, snap *collector.Snapshot, nsFilter string) {
 	if !hasAny(r.DeployChecks, "ns-no-netpol-rt", "allow-all-ingress-rt", "allow-all-egress-rt", "nodeport-exposed-rt") {
 		return
@@ -279,8 +306,11 @@ func evalClusterChecks(a *Alerter, r deployRule, snap *collector.Snapshot, nsFil
 			if nsFilter != "" && np.Namespace != nsFilter {
 				continue
 			}
+			if !appliesToDirection(np.Spec, netv1.PolicyTypeIngress) {
+				continue
+			}
 			for _, rule := range np.Spec.Ingress {
-				if len(rule.From) == 0 {
+				if unrestrictedRule(rule.From, rule.Ports) {
 					a.emit(r, np.Namespace, np.Name+" (NetworkPolicy)", "allow-all-ingress-rt",
 						"NetworkPolicy \""+np.Name+"\" allows all ingress")
 					break
@@ -297,8 +327,11 @@ func evalClusterChecks(a *Alerter, r deployRule, snap *collector.Snapshot, nsFil
 			if nsFilter != "" && np.Namespace != nsFilter {
 				continue
 			}
+			if !appliesToDirection(np.Spec, netv1.PolicyTypeEgress) {
+				continue
+			}
 			for _, rule := range np.Spec.Egress {
-				if len(rule.To) == 0 {
+				if unrestrictedRule(rule.To, rule.Ports) {
 					a.emit(r, np.Namespace, np.Name+" (NetworkPolicy)", "allow-all-egress-rt",
 						"NetworkPolicy \""+np.Name+"\" allows all egress")
 					break
