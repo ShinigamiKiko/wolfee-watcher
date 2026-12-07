@@ -2,6 +2,12 @@ package main
 
 import (
 	"context"
+	"errors"
+	"github.com/gorilla/websocket"
+	"github.com/wolfee-watcher/kvisior/internal/accounts"
+	"github.com/wolfee-watcher/kvisior/internal/auth"
+	"strings"
+
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -37,5 +43,85 @@ func TestTerminalRejectsSpoofedActor(t *testing.T) {
 	g.ServeHTTP(w, r)
 	if w.Code != http.StatusForbidden {
 		t.Fatal(w.Code)
+	}
+}
+
+type terminalAuthStore struct {
+	auth.Store
+	role string
+}
+
+func (s *terminalAuthStore) LookupSession(_ context.Context, id string) (accounts.User, error) {
+	if id != "test-browser" {
+		return accounts.User{}, errors.New("invalid session")
+	}
+	return accounts.User{Username: "alice", EffectiveRole: s.role}, nil
+}
+
+func TestTerminalRequiresCurrentBrowserAdmin(t *testing.T) {
+	store := &terminalAuthStore{role: "admin"}
+	g := terminalGateway{auth: auth.New(store, true)}
+	r := httptest.NewRequest(http.MethodGet, "https://hub.example", nil)
+	r.AddCookie(&http.Cookie{Name: auth.CookieName, Value: "test-browser"})
+	if g.browserActor(r) != "alice" {
+		t.Fatal("valid session denied")
+	}
+	store.role = "viewer"
+	if g.browserActor(r) != "" {
+		t.Fatal("revoked role remained cached")
+	}
+	store.role = "admin"
+	r.Header.Set("Authorization", "Bearer another-credential")
+	if g.browserActor(r) != "" {
+		t.Fatal("mixed credentials accepted")
+	}
+}
+
+func TestTerminalProxyUpgradeIsolatesCredentials(t *testing.T) {
+	seen := make(chan http.Header, 1)
+	const protocol = "wolfee.terminal.v1"
+	upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seen <- r.Header.Clone()
+		u := websocket.Upgrader{Subprotocols: []string{protocol}}
+		ws, err := u.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer ws.Close()
+		_ = ws.WriteMessage(websocket.TextMessage, []byte("upgraded"))
+	}))
+	defer upstream.Close()
+	peer := terminalPeer{upstream.URL, strings.Repeat("x", 32)}
+	target, _ := terminalEndpoint(peer)
+	g := terminalGateway{transport: upstream.Client().Transport}
+	hub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { g.proxyToPeer(w, r, target, peer.Key, "alice") }))
+	defer hub.Close()
+	headers := http.Header{}
+	headers.Set("Cookie", "test=private")
+	headers.Set("Authorization", "Bearer private")
+	headers.Set(terminalActor, "wrong")
+	headers.Set("Origin", "https://hub.example")
+	headers.Set(federationTokenHeader, "ordinary")
+	d := websocket.Dialer{Subprotocols: []string{protocol}}
+	ws, res, err := d.Dial("ws"+strings.TrimPrefix(hub.URL, "http"), headers)
+	if res != nil {
+		defer res.Body.Close()
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ws.Close()
+	_, msg, err := ws.ReadMessage()
+	if err != nil || string(msg) != "upgraded" {
+		t.Fatalf("upgrade: %s %v", msg, err)
+	}
+	got := <-seen
+	if got.Get(terminalActor) != "alice" || got.Get(terminalKey) != peer.Key {
+		t.Fatal("delegation headers missing")
+	}
+	for _, name := range []string{"Cookie", "Authorization", "Origin", federationTokenHeader} {
+		if got.Get(name) != "" {
+			t.Fatalf("forwarded %s", name)
+		}
 	}
 }

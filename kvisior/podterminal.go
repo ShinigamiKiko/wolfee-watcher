@@ -71,7 +71,7 @@ func (g *terminalGateway) browserActor(r *http.Request) string {
 	if err != nil || cookie.Value == "" || r.Header.Get("Authorization") != "" {
 		return ""
 	}
-	u, err := g.auth.Resolve(r)
+	u, err := g.auth.LookupBrowserSession(r.Context(), cookie.Value)
 	if err == nil && u.EffectiveRole == "admin" {
 		return u.Username
 	}
@@ -119,7 +119,10 @@ func (g *terminalGateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				case <-ctx.Done():
 					return
 				case <-tick.C:
-					if g.browserActor(r) != actor {
+					check, finish := context.WithTimeout(ctx, 4*time.Second)
+					valid := g.browserActor(r.WithContext(check)) == actor
+					finish()
+					if !valid {
 						cancel()
 						return
 					}
@@ -134,21 +137,7 @@ func (g *terminalGateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			terminalUnavailable(w, stream)
 			return
 		}
-		proxy := httputil.ReverseProxy{Transport: g.transport, Rewrite: func(pr *httputil.ProxyRequest) {
-			pr.SetURL(target)
-			pr.Out.Host = target.Host
-			// Forward only upgrade negotiation; never forward browser credentials or acting headers.
-			headers := make(http.Header)
-			for _, name := range []string{"Connection", "Upgrade", "Sec-WebSocket-Key", "Sec-WebSocket-Version", "Sec-WebSocket-Protocol"} {
-				for _, v := range pr.Out.Header.Values(name) {
-					headers.Add(name, v)
-				}
-			}
-			headers.Set(terminalKey, peer.Key)
-			headers.Set(terminalActor, actor)
-			pr.Out.Header = headers
-		}}
-		proxy.ServeHTTP(w, r.WithContext(ctx))
+		g.proxyToPeer(w, r.WithContext(ctx), target, peer.Key, actor)
 		return
 	}
 	if cluster != clusterctx.Local() || g.local == nil || !g.local.Allowed(actor, r.URL.Query().Get("ns")) {
@@ -160,6 +149,24 @@ func (g *terminalGateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	g.local.Open(w, r.WithContext(ctx), actor)
+}
+
+func (g *terminalGateway) proxyToPeer(w http.ResponseWriter, r *http.Request, target *url.URL, key, actor string) {
+	proxy := httputil.ReverseProxy{Transport: g.transport, Rewrite: func(pr *httputil.ProxyRequest) {
+		pr.SetURL(target)
+		pr.Out.Host = target.Host
+		// Forward only upgrade negotiation; never forward browser credentials or acting headers.
+		headers := make(http.Header)
+		for _, name := range []string{"Connection", "Upgrade", "Sec-WebSocket-Key", "Sec-WebSocket-Version", "Sec-WebSocket-Protocol"} {
+			for _, v := range pr.Out.Header.Values(name) {
+				headers.Add(name, v)
+			}
+		}
+		headers.Set(terminalKey, key)
+		headers.Set(terminalActor, actor)
+		pr.Out.Header = headers
+	}}
+	proxy.ServeHTTP(w, r)
 }
 
 func terminalUnavailable(w http.ResponseWriter, stream bool) {

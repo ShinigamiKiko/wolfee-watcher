@@ -46,6 +46,7 @@ export function attach(win, target, onEnd) {
   );
   socket.binaryType = 'arraybuffer';
   const encoder = new TextEncoder();
+  let pendingOutput = 0;
   let ended = false,
     ready = false;
   function end(reason = 'Disconnected') {
@@ -84,7 +85,15 @@ export function attach(win, target, onEnd) {
   socket.onmessage = event => {
     if (ended) return;
     if (event.data instanceof ArrayBuffer) {
-      term.write(new Uint8Array(event.data));
+      const bytes = new Uint8Array(event.data);
+      if (pendingOutput + bytes.length > 256 * 1024) {
+        end('Display buffer full. Session disconnected.');
+        return;
+      }
+      pendingOutput += bytes.length;
+      term.write(bytes, () => {
+        pendingOutput -= bytes.length;
+      });
       return;
     }
     try {

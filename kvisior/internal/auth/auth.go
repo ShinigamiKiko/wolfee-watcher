@@ -214,6 +214,19 @@ func (m *Manager) HandleMe(w http.ResponseWriter, r *http.Request) {
 	json.NewEncoder(w).Encode(u)
 }
 
+// LookupBrowserSession reads current permissions from the session store for
+// privileged interactive operations, including revalidation of open streams.
+func (m *Manager) LookupBrowserSession(ctx context.Context, id string) (UserInfo, error) {
+	if m == nil || m.store == nil || id == "" {
+		return UserInfo{}, errNoBackend
+	}
+	u, err := m.store.LookupSession(ctx, id)
+	if err != nil {
+		return UserInfo{}, err
+	}
+	return userInfo(u), nil
+}
+
 func (m *Manager) Resolve(r *http.Request) (UserInfo, error) {
 	cookie, err := r.Cookie(CookieName)
 	if err == nil && cookie.Value != "" {

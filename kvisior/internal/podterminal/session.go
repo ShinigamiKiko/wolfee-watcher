@@ -201,10 +201,7 @@ func (s *Service) Open(w http.ResponseWriter, r *http.Request, user string) {
 		return
 	}
 	slog.Info("pod_terminal_open", "user", user, "namespace", t.ns, "pod", t.pod, "uid", t.uid, "container", t.container, "shell", shell)
-	if !ch.status("shell", shell) {
-		return
-	}
-	err = backend.exec(ctx, t, []string{shell, "-i"}, remotecommand.StreamOptions{Tty: true, Stdin: ch, Stdout: ch, TerminalSizeQueue: ch})
+	err = runShell(ctx, backend, t, shell, remotecommand.StreamOptions{Tty: true, Stdin: ch, Stdout: ch, TerminalSizeQueue: ch}, func() bool { return ch.status("shell", shell) })
 	if err != nil && ctx.Err() == nil {
 		ch.status("error", "The container stream ended or Kubernetes denied the request.")
 		return

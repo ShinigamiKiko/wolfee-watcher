@@ -6,7 +6,6 @@ import (
 	"io"
 	"os"
 	"regexp"
-
 	"testing"
 	"time"
 
@@ -60,7 +59,7 @@ func TestKubernetesLifecycle(t *testing.T) {
 	defer stdout.Close()
 	returned := make(chan error, 1)
 	go func() {
-		err := k.exec(stream, tgt, []string{"/bin/sh", "-i"}, remotecommand.StreamOptions{Stdin: input, Stdout: stdout, Tty: true})
+		err := runShell(stream, k, tgt, "/bin/sh", remotecommand.StreamOptions{Stdin: input, Stdout: stdout, Tty: true}, func() bool { return true })
 		_ = stdout.Close()
 		returned <- err
 	}()

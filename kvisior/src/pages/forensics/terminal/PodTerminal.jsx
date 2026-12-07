@@ -14,23 +14,12 @@ export function PodTerminal({ namespace, pod, uid, preferred }) {
 function Launcher({ scope, pod, preferred }) {
   const dialog = useRef(null);
   const sessions = useRef(new Map());
+  const request = useRef(null);
   const [access, setAccess] = useState(null);
   const [name, setName] = useState('');
   const [message, setMessage] = useState('');
   const [openNames, setOpenNames] = useState([]);
   useEffect(() => {
-    const abort = new AbortController();
-    fetch(path + '/access?' + scope, { credentials: 'same-origin', cache: 'no-store', signal: abort.signal })
-      .then(async r => {
-        if (!r.ok) throw Error();
-        return r.json();
-      })
-      .then(data => {
-        if (!abort.signal.aborted) setAccess(data);
-      })
-      .catch(() => {
-        if (!abort.signal.aborted) setAccess({ allowed: false });
-      });
     const active = sessions.current;
     function cleanup() {
       for (const session of [...active.values()]) {
@@ -41,17 +30,39 @@ function Launcher({ scope, pod, preferred }) {
     }
     window.addEventListener('pagehide', cleanup);
     return () => {
-      abort.abort();
+      request.current?.abort();
       window.removeEventListener('pagehide', cleanup);
       cleanup();
     };
   }, [scope]);
-  if (!access?.allowed) return null;
-  const choices = access.containers || [];
-  function choose() {
+  const choices = access?.containers || [];
+  async function choose() {
+    request.current?.abort();
+    const abort = new AbortController();
+    request.current = abort;
     setMessage('');
-    setName(choices.some(c => c.name === preferred) ? preferred : choices[0]?.name || '');
+    setName('');
+    setAccess(null);
     dialog.current.showModal();
+    try {
+      const response = await fetch(path + '/access?' + scope, {
+        credentials: 'same-origin',
+        cache: 'no-store',
+        signal: abort.signal,
+      });
+      if (!response.ok) throw Error();
+      const data = await response.json();
+      if (abort.signal.aborted) return;
+      setAccess(data);
+      const live = data.containers || [];
+      setName(data.allowed ? (live.find(c => c.name === preferred) || live[0])?.name || '' : '');
+      if (!data.allowed) setMessage('Terminal access has not been granted for this user and namespace.');
+    } catch {
+      if (!abort.signal.aborted) {
+        setAccess({ allowed: false });
+        setMessage('Could not read the running containers. Close and reopen to retry.');
+      }
+    }
   }
   async function start() {
     const c = choices.find(item => item.name === name);
@@ -71,7 +82,13 @@ function Launcher({ scope, pod, preferred }) {
     win.opener = null;
     win.document.title = 'Connecting · ' + c.name;
     win.document.body.textContent = 'Connecting to ' + c.name + '…';
-    const session = { win, stop: () => finish() };
+    const session = {
+      win,
+      stop: () => {
+        if (!win.closed) win.close();
+        finish();
+      },
+    };
     function finish() {
       if (active.get(c.name) === session) {
         active.delete(c.name);
@@ -106,7 +123,12 @@ function Launcher({ scope, pod, preferred }) {
           Disconnect {n}
         </button>
       ))}
-      <dialog ref={dialog} className="fns-term-picker" aria-label="Open terminal">
+      <dialog
+        onClose={() => request.current?.abort()}
+        ref={dialog}
+        className="fns-term-picker"
+        aria-label="Open terminal"
+      >
         <header>
           <div>
             <h2>Open terminal</h2>
@@ -136,7 +158,11 @@ function Launcher({ scope, pod, preferred }) {
         <p>
           {choices.length
             ? 'Start opens a separate window. Kubernetes checks Bash and sh for the selected container.'
-            : 'This pod has no running containers.'}
+            : !access
+              ? 'Loading running containers…'
+              : access.allowed
+                ? 'This pod has no running containers.'
+                : ''}
         </p>
         {message && <p role="alert">{message}</p>}
         <footer>

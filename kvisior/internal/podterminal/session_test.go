@@ -1,6 +1,7 @@
 package podterminal
 
 import (
+	"bytes"
 	"context"
 	"io"
 	"net/http"
@@ -23,7 +24,7 @@ type testRunner struct {
 	closed    chan struct{}
 }
 
-func (testRunner *testRunner) pod(context.Context, target) (*v1.Pod, error) {
+func (f *testRunner) pod(context.Context, target) (*v1.Pod, error) {
 	return &v1.Pod{ObjectMeta: metav1.ObjectMeta{UID: "uid"}, Status: v1.PodStatus{Phase: v1.PodRunning, ContainerStatuses: []v1.ContainerStatus{{Name: "api", ContainerID: "containerd://abc", State: v1.ContainerState{Running: &v1.ContainerStateRunning{}}}}}}, nil
 }
 func (f *testRunner) verify(ctx context.Context, t target) error {
@@ -43,7 +44,14 @@ func (f *testRunner) exec(ctx context.Context, _ target, cmd []string, opts remo
 	if !opts.Tty {
 		return nil
 	}
+	if _, err := io.WriteString(opts.Stdout, "WOLFEE-TTY 123\r\n"); err != nil {
+		return err
+	}
 	defer close(f.closed)
+	var ack [1]byte
+	if _, err := io.ReadFull(opts.Stdin, ack[:]); err != nil || ack[0] != '\n' {
+		return io.ErrUnexpectedEOF
+	}
 	b := make([]byte, 128)
 	n, err := opts.Stdin.Read(b)
 	if err != nil {
@@ -58,7 +66,8 @@ func (f *testRunner) exec(ctx context.Context, _ target, cmd []string, opts remo
 func TestSessionDisconnect(t *testing.T) {
 	f := &testRunner{available: "/bin/sh", closed: make(chan struct{})}
 	s := &Service{grants: map[string][]string{"operator": {"team"}}, runner: func(string) (runner, error) { return f, nil }, active: map[string]int{}}
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { s.Open(w, r, "operator") }))
+	finished := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { defer close(finished); s.Open(w, r, "operator") }))
 	defer server.Close()
 	dial := websocket.Dialer{Subprotocols: []string{protocol}}
 	ws, resp, err := dial.Dial("ws"+strings.TrimPrefix(server.URL, "http")+"?ns=team&pod=demo&uid=uid&container=api&containerId=containerd%3A%2F%2Fabc", nil)
@@ -87,9 +96,14 @@ func TestSessionDisconnect(t *testing.T) {
 	case <-time.After(4 * time.Second):
 		t.Fatal("exec remained attached")
 	}
+	select {
+	case <-finished:
+	case <-time.After(5 * time.Second):
+		t.Fatal("cleanup not finished")
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if strings.Join(f.commands, ",") != "/bin/bash -c :,/bin/sh -c :,/bin/sh -i" {
+	if len(f.commands) != 5 || f.commands[0] != "/bin/bash -c :" || f.commands[1] != "/bin/sh -c :" || !strings.HasSuffix(f.commands[3], " HUP") || !strings.HasSuffix(f.commands[4], " KILL") {
 		t.Fatal(f.commands)
 	}
 }
@@ -119,5 +133,33 @@ func TestTargetIdentityAndGrants(t *testing.T) {
 	s.release("operator")
 	if !s.acquire("operator") {
 		t.Fatal("slot not released")
+	}
+}
+
+type replacedRunner struct {
+	testRunner
+	received string
+}
+
+func (r *replacedRunner) verify(context.Context, target) error { return io.ErrUnexpectedEOF }
+func (r *replacedRunner) exec(_ context.Context, _ target, _ []string, o remotecommand.StreamOptions) error {
+	if !o.Tty {
+		return nil
+	}
+	if _, err := io.WriteString(o.Stdout, "WOLFEE-TTY 123\n"); err != nil {
+		return err
+	}
+	b, err := io.ReadAll(o.Stdin)
+	r.received = string(b)
+	return err
+}
+
+func TestReplacementAfterUpgradeRefusesUserInput(t *testing.T) {
+	r := &replacedRunner{}
+	var output bytes.Buffer
+	ready := false
+	err := runShell(context.Background(), r, target{}, "/bin/sh", remotecommand.StreamOptions{Tty: true, Stdout: &output, Stdin: strings.NewReader("private input")}, func() bool { ready = true; return true })
+	if err == nil || ready || r.received != "stop\n" {
+		t.Fatalf("err=%v ready=%t input=%q", err, ready, r.received)
 	}
 }

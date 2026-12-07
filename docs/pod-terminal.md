@@ -1,6 +1,6 @@
 # Pod terminal
 
-In **Forensics**, open a running pod, choose **Terminal**, select a running container and press **Start terminal**. The window checks `/bin/bash` and `/bin/sh` with a fixed no-op, then starts the first available shell with an interactive TTY. Close the window, type `exit` or choose **Disconnect** to end the exec stream. Detached processes started by the user follow the container's own process lifecycle.
+In **Forensics**, open a running pod, choose **Terminal**, select a running container and press **Start terminal**. The window checks `/bin/bash` and `/bin/sh` with a fixed no-op, then starts the first available shell with an interactive TTY. Close the window, type `exit` or choose **Disconnect** to end the exec stream. On disconnect the backend checks the original container and signals the registered shell, using a per-session marker to guard against PID reuse. If the API becomes unreachable or permission is withdrawn during cleanup, the edge logs an unconfirmed cleanup. Detached processes started by the user follow the container's own process lifecycle.
 
 ## Enable on an edge
 
@@ -13,7 +13,7 @@ ui:
       alice: [team-staging]
 ```
 
-Open Kvisior over HTTPS. The pod picker obtains live container IDs from Kubernetes. Each exec checks the selected pod UID, container name, ID and running state again. Kubernetes addresses exec requests by pod name and provides no atomic UID precondition.
+Open Kvisior over HTTPS. The pod picker obtains live container IDs from Kubernetes. Each exec checks the selected pod UID, container name, ID and running state again. After attaching, the bootstrap waits for a second identity check before it starts an interactive shell or accepts user input. Kubernetes addresses exec requests by pod name and provides no atomic UID precondition. The fixed probes and bootstrap can reach a replacement during a concurrent restart, and checks depend on the container status reported by Kubernetes.
 
 The chart allows the Kvisior service account to impersonate only the listed synthetic users. A namespaced Role grants each selected user `get` on pods and `create` on `pods/exec`. Kubernetes audit records include the impersonated identity `wolfee-terminal:<installation namespace>:<release>:<username>`. Keep these identities free of other role bindings. Kvisior logs the target and session lifecycle. Input and output are not recorded.
 
@@ -27,4 +27,4 @@ On a hub, the browser connects to the same HTTPS origin. Configure a separate, r
 {"staging":{"url":"https://edge.example.org:8443","key":"<the dedicated random key for staging>"}}
 ```
 
-Use a verified edge TLS endpoint with WebSocket upgrades enabled and the certificate authority trusted by the hub's federation transport (`KVISIOR_FEDERATION_CA_FILE` for a private CA). TLS must reach the edge listener for delegated requests. Keep the hub's ordinary federation credentials separate from these keys. Rotate keys on the hub and edge together. Local edge access works without a pairing key.
+Use a verified edge TLS endpoint with WebSocket upgrades enabled and the certificate authority trusted by the hub's federation transport (`KVISIOR_FEDERATION_CA_FILE` for a private CA). TLS must reach the edge listener for delegated requests. Keep the hub's ordinary federation credentials separate from these keys. Rotate the paired keys together. Helm injects these Secrets as environment variables. Restart the edge and hub workloads after updating the Secrets, wait for both rollouts to finish and open a fresh session to verify the new key. Local edge access works without a pairing key.
