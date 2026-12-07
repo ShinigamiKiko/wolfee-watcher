@@ -273,10 +273,20 @@ func restoreAuditCollection(ctx context.Context, pool *pgxpool.Pool) error {
 	var oldConversion bool
 	if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM schema_migrations old
        JOIN schema_migrations later ON later.applied_at>=old.applied_at
-       WHERE old.version='0013-audit-rules' AND left(later.version,4) BETWEEN '0014' AND '0026')`).Scan(&oldConversion); err != nil {
+       WHERE old.version='0013-audit-rules' AND left(later.version,4) BETWEEN '0014' AND '0026'
+         AND later.version NOT LIKE '%-builtin-%')`).Scan(&oldConversion); err != nil {
 		return err
 	}
 	if !oldConversion {
+		var unknown int
+		if err := tx.QueryRow(ctx, `SELECT count(*) FROM audit_rules a
+            WHERE a.origin='custom' AND a.id LIKE '%:%' AND (a.enabled OR a.alert)
+              AND NOT EXISTS(SELECT 1 FROM runtime_policies p WHERE starts_with(a.id,p.id||':'))`).Scan(&unknown); err != nil {
+			return err
+		}
+		if unknown > 0 {
+			slog.Warn("audit_collection_migration_skipped", "classifiers", unknown, "action", "confirm any intended collection scopes in Policy Management")
+		}
 		return tx.Commit(ctx)
 	}
 	var ordinary []string

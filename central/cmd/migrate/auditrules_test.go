@@ -222,3 +222,25 @@ func TestHistoricalConversionRestoresOnlyProvenScope(t *testing.T) {
 		t.Fatalf("restored=%d payments=%d err=%v", n, good, err)
 	}
 }
+
+func TestDeletedPolicyStaysDeletedOnNewerInstall(t *testing.T) {
+	pool := migrationDatabase(t)
+	ctx := context.Background()
+	if err := migrateAuditRules(ctx, pool); err != nil {
+		t.Fatal(err)
+	}
+	if err := addBuiltinRules(ctx, pool); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO schema_migrations(version) VALUES('0027-policy-retention');
+       INSERT INTO audit_rules(id,name,origin,spec,updated_by) VALUES ('deleted:pod-create','Legacy classifier','custom','{"ns":"payments"}','migration')`); err != nil {
+		t.Fatal(err)
+	}
+	if err := upgradePolicyRetention(ctx, pool); err != nil {
+		t.Fatal(err)
+	}
+	var n int
+	if err := pool.QueryRow(ctx, "SELECT count(*) FROM runtime_policies").Scan(&n); err != nil || n != 0 {
+		t.Fatalf("restored %d deleted policies, err=%v", n, err)
+	}
+}
