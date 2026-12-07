@@ -97,14 +97,29 @@ func evalWorkloadCheck(id string, w workloadRef) (string, bool) {
 		}
 	case "no-root":
 		for _, c := range containers {
-			if c.SecurityContext == nil {
-				continue
+			var uid *int64
+			var nonRoot *bool
+			if sc := w.spec.SecurityContext; sc != nil {
+				uid, nonRoot = sc.RunAsUser, sc.RunAsNonRoot
 			}
-			if c.SecurityContext.RunAsUser != nil && *c.SecurityContext.RunAsUser == 0 {
-				return "Container \"" + c.Name + "\" runs as root (runAsUser=0)", true
+			if sc := c.SecurityContext; sc != nil {
+				if sc.RunAsUser != nil {
+					uid = sc.RunAsUser
+				}
+				if sc.RunAsNonRoot != nil {
+					nonRoot = sc.RunAsNonRoot
+				}
 			}
-			if c.SecurityContext.RunAsNonRoot != nil && !*c.SecurityContext.RunAsNonRoot {
-				return "Container \"" + c.Name + "\" runs as root (runAsNonRoot=false)", true
+			if uid != nil {
+				if *uid == 0 {
+					return "Container \"" + c.Name + "\" is configured with runAsUser=0", true
+				}
+				if *uid > 0 {
+					continue
+				}
+			}
+			if nonRoot == nil || !*nonRoot {
+				return "Container \"" + c.Name + "\" has no non-root UID or runAsNonRoot guarantee", true
 			}
 		}
 	case "no-root-group":
@@ -132,13 +147,16 @@ func evalWorkloadCheck(id string, w workloadRef) (string, bool) {
 			}
 		}
 	case "no-seccomp-unconfined":
-		if w.spec.SecurityContext != nil && w.spec.SecurityContext.SeccompProfile != nil &&
-			w.spec.SecurityContext.SeccompProfile.Type == corev1.SeccompProfileTypeUnconfined {
-			return "seccompProfile is Unconfined (pod-level)", true
+		var inherited *corev1.SeccompProfile
+		if sc := w.spec.SecurityContext; sc != nil {
+			inherited = sc.SeccompProfile
 		}
 		for _, c := range containers {
-			if c.SecurityContext != nil && c.SecurityContext.SeccompProfile != nil &&
-				c.SecurityContext.SeccompProfile.Type == corev1.SeccompProfileTypeUnconfined {
+			profile := inherited
+			if sc := c.SecurityContext; sc != nil && sc.SeccompProfile != nil {
+				profile = sc.SeccompProfile
+			}
+			if profile != nil && profile.Type == corev1.SeccompProfileTypeUnconfined {
 				return "Container \"" + c.Name + "\" seccompProfile Unconfined", true
 			}
 		}
@@ -195,15 +213,14 @@ func evalWorkloadCheck(id string, w workloadRef) (string, bool) {
 			}
 		}
 	case "no-latest-tag":
-
 		for _, c := range containers {
-			img := c.Image
-			if !strings.Contains(img, ":") {
-				return "Container \"" + c.Name + "\" uses :latest tag: " + img, true
+			if strings.Contains(c.Image, "@") {
+				continue
 			}
-			tag := img[strings.LastIndex(img, ":")+1:]
-			if tag == "latest" {
-				return "Container \"" + c.Name + "\" uses :latest tag: " + img, true
+			name := c.Image[strings.LastIndexByte(c.Image, '/')+1:]
+			_, tag, tagged := strings.Cut(name, ":")
+			if !tagged || tag == "latest" {
+				return "Container \"" + c.Name + "\" uses :latest tag: " + c.Image, true
 			}
 		}
 	case "no-default-sa":

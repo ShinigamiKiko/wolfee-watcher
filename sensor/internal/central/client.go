@@ -30,10 +30,12 @@ func New() *Client {
 	if base == "" {
 		return nil
 	}
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.ResponseHeaderTimeout = 10 * time.Second
 	return &Client{
 		base:   base,
 		secret: os.Getenv("INTERNAL_PUSH_SECRET"),
-		hc:     &http.Client{Timeout: 10 * time.Second},
+		hc:     &http.Client{Timeout: 10 * time.Second, Transport: transport},
 	}
 }
 

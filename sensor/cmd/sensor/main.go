@@ -214,7 +214,9 @@ func buildClient(kubeconfigFlag string) (kubernetes.Interface, *rest.Config, err
 	if kubeconfigFlag != "" {
 		cfg, err = clientcmd.BuildConfigFromFlags("", kubeconfigFlag)
 	} else if kc := os.Getenv("KUBECONFIG"); kc != "" {
-		cfg, err = clientcmd.BuildConfigFromFlags("", kc)
+		cfg, err = clientcmd.NewNonInteractiveDeferredLoadingClientConfig(
+			clientcmd.NewDefaultClientConfigLoadingRules(), &clientcmd.ConfigOverrides{},
+		).ClientConfig()
 	} else if home := homedir.HomeDir(); home != "" {
 		kc := filepath.Join(home, ".kube", "config")
 		if _, statErr := os.Stat(kc); statErr == nil {

@@ -32,7 +32,7 @@ type Server struct {
 	snapETag   string
 	snapStruct *collector.Snapshot
 	podNode    map[string]string
-	podCount   int
+	snapshotAt time.Time
 	ls         *logstore.Store
 	httpClient *http.Client
 	reqTotal   atomic.Int64

@@ -127,17 +127,21 @@ func parseForensicTarget(path, prefix string) (string, string, bool) {
 func (s *Server) proxyToForensicWatcher(w http.ResponseWriter, r *http.Request, ns, pod, path, method string) {
 	s.mu.RLock()
 	nodeName, ok := s.podNode[ns+"/"+pod]
-	podCount := s.podCount
+	ready := s.podNode != nil
 	s.mu.RUnlock()
-	if !ok {
+	if !ready {
 		w.WriteHeader(http.StatusServiceUnavailable)
 		json.NewEncoder(w).Encode(map[string]any{"error": "snapshot not ready"})
 		return
 	}
-	if nodeName == "" {
-		slog.Warn("forensic_pod_not_found", "component", "sensor/forensic", "ns", ns, "pod", pod, "snapshot_pods", podCount)
+	if !ok {
 		w.WriteHeader(http.StatusNotFound)
 		json.NewEncoder(w).Encode(map[string]any{"error": "pod not found in snapshot"})
+		return
+	}
+	if nodeName == "" {
+		w.WriteHeader(http.StatusConflict)
+		json.NewEncoder(w).Encode(map[string]any{"error": "pod has not been scheduled on a node"})
 		return
 	}
 	path = replaceForensicPod(path, pod)

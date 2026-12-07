@@ -56,7 +56,7 @@ func parseSinceSeconds(secStr string) int64 {
 const maxKubeletTailLines = 10000
 
 func (s *Server) tryServeLogsFromStore(w http.ResponseWriter, r *http.Request, ns, name, container string, previous bool, sinceSeconds int64) bool {
-	if s.ls == nil || previous || sinceSeconds <= 0 {
+	if s.ls == nil || previous || sinceSeconds <= 0 || r.URL.Query().Get("sinceTime") != "" {
 		return false
 	}
 	lines, truncated, err := s.ls.Get(r.Context(), ns, name, container, sinceSeconds)
@@ -148,11 +148,37 @@ func tailWithin(raw []byte, limit int) ([]byte, bool) {
 	if len(raw) <= limit {
 		return raw, false
 	}
-	cut := raw[len(raw)-limit:]
+	start := len(raw) - limit
+	cut := raw[start:]
+	if raw[start-1] == '\n' {
+		return cut, true
+	}
 	if i := bytes.IndexByte(cut, '\n'); i >= 0 {
 		cut = cut[i+1:]
 	}
 	return cut, true
+}
+
+// Keep one extra byte to distinguish a complete first line from a partial one.
+func readLogTail(r io.Reader, limit int) ([]byte, bool, error) {
+	buf := make([]byte, limit+1)
+	wrapped := false
+	for {
+		n, err := io.ReadFull(r, buf)
+		if err == nil {
+			wrapped = true
+			continue
+		}
+		if err != io.EOF && err != io.ErrUnexpectedEOF {
+			return nil, false, err
+		}
+		if !wrapped {
+			return buf[:n], false, nil
+		}
+		ordered := append(buf[n:], buf[:n]...)
+		tail, cut := tailWithin(ordered, limit)
+		return tail, cut, nil
+	}
 }
 
 func (s *Server) serveLogsFromKubelet(w http.ResponseWriter, r *http.Request, ns, name, container string, previous bool, sinceSeconds int64) {
@@ -165,20 +191,21 @@ func (s *Server) serveLogsFromKubelet(w http.ResponseWriter, r *http.Request, ns
 		tail := int64(maxKubeletTailLines)
 		opts.TailLines = &tail
 	}
-	stream, err := s.client.CoreV1().Pods(ns).GetLogs(name, opts).Stream(r.Context())
+	ctx, cancel := context.WithTimeout(r.Context(), logStreamTimeout)
+	defer cancel()
+	stream, err := s.client.CoreV1().Pods(ns).GetLogs(name, opts).Stream(ctx)
 	if err != nil {
 		w.WriteHeader(http.StatusInternalServerError)
 		json.NewEncoder(w).Encode(map[string]any{"error": err.Error()})
 		return
 	}
 	defer stream.Close()
-	raw, err := io.ReadAll(io.LimitReader(stream, 4*maxPodLogBytes))
+	raw, truncated, err := readLogTail(stream, maxPodLogBytes)
 	if err != nil {
 		w.WriteHeader(http.StatusInternalServerError)
 		json.NewEncoder(w).Encode(map[string]any{"error": err.Error()})
 		return
 	}
-	raw, truncated := tailWithin(raw, maxPodLogBytes)
 	json.NewEncoder(w).Encode(map[string]any{
 		"namespace": ns,
 		"pod":       name,
@@ -199,7 +226,7 @@ func (s *Server) serveLogsText(w http.ResponseWriter, r *http.Request, ns, name,
 	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(logStreamTimeout))
 	ctx, cancel := context.WithTimeout(r.Context(), logStreamTimeout)
 	defer cancel()
-	if s.ls != nil && !previous && sinceSeconds > 0 && s.streamLogsFromStore(ctx, w, ns, name, container, sinceSeconds) {
+	if s.ls != nil && !previous && sinceSeconds > 0 && r.URL.Query().Get("sinceTime") == "" && s.streamLogsFromStore(ctx, w, ns, name, container, sinceSeconds) {
 		return
 	}
 	s.streamLogsFromKubelet(ctx, w, r, ns, name, container, previous, sinceSeconds)
@@ -283,7 +310,7 @@ func applyLogTimeFilters(r *http.Request, opts *corev1.PodLogOptions, sinceSecon
 		opts.SinceSeconds = &sinceSeconds
 		return
 	}
-	applyTailFilter(q.Get("tail"), opts, false)
+	applyTailFilter(q.Get("tail"), opts, opts.Previous)
 }
 
 func applyTailFilter(tailStr string, opts *corev1.PodLogOptions, previous bool) {
