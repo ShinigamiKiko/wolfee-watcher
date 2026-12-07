@@ -43,3 +43,11 @@ Run an individual case by passing its name, for example
 ~~~
 python tests/e2e/test_stand.py Stand.test_falco_exec_in_three_pods
 ~~~
+
+## Console-created policies
+
+With Kyverno installed, apply [the sample manifests](fixtures/console-policies.yaml)
+to a test cluster with `kubectl apply -f tests/e2e/fixtures/console-policies.yaml`.
+Open **Block Policies** and search for `console-`. In `policy-console-test`,
+`console-deny-nodeport` denies NodePort Services and `console-require-owner`
+requires a nonempty `owner` label on ConfigMaps. Both rules support server-side dry runs.
