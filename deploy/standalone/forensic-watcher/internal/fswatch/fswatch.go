@@ -58,15 +58,16 @@ type Watcher struct {
 }
 
 type watchState struct {
-	opMu        sync.Mutex
-	ns          string
-	pod         string
-	upperDir    string
-	upperDirs   map[string]string
-	startedAt   time.Time
-	lastSnap    map[string]FileEntry
-	pending     []FileEntry
-	pendingSnap map[string]FileEntry
+	opMu            sync.Mutex
+	ns              string
+	pod             string
+	upperDir        string
+	upperDirs       map[string]string
+	startedAt       time.Time
+	lastSnap        map[string]FileEntry
+	pending         []FileEntry
+	registerPending bool
+	pendingSnap     map[string]FileEntry
 }
 
 func New(nodeName, containerdRoot string, central *CentralClient, client kubernetes.Interface) *Watcher {
@@ -101,10 +102,13 @@ func (w *Watcher) StartWatch(ctx context.Context, ns, pod string) error {
 	defer w.lifecycle.Unlock()
 	key := ns + "/" + pod
 
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	if _, ok := w.watches[key]; ok {
-		return nil
+	w.mu.RLock()
+	current := w.watches[key]
+	w.mu.RUnlock()
+	if current != nil {
+		current.opMu.Lock()
+		defer current.opMu.Unlock()
+		return w.persistWatch(ctx, current)
 	}
 
 	upperDirs, err := w.findAllUpperDirs(ctx, ns, pod)
@@ -115,12 +119,18 @@ func (w *Watcher) StartWatch(ctx context.Context, ns, pod string) error {
 	if err != nil {
 		return err
 	}
-	w.watches[key] = state
+	state.registerPending = w.central != nil
 	if err := w.saveState(state); err != nil {
-		delete(w.watches, key)
 		return fmt.Errorf("persist initial watch: %w", err)
 	}
-	w.persistWatch(ctx, key, ns, pod)
+	state.opMu.Lock()
+	defer state.opMu.Unlock()
+	w.mu.Lock()
+	w.watches[key] = state
+	w.mu.Unlock()
+	if err := w.persistWatch(ctx, state); err != nil {
+		return err
+	}
 	log.Printf("[fswatch] watching %s (containers=%d, baseline=%d files)", key, len(upperDirs), len(entries))
 	return nil
 }
@@ -149,43 +159,50 @@ func (w *Watcher) newWatchState(upperDirs map[string]string, ns, pod string) (*w
 	return state, entries, nil
 }
 
-func (w *Watcher) persistWatch(ctx context.Context, key, ns, pod string) {
-	if w.central == nil {
-		return
+func (w *Watcher) persistWatch(ctx context.Context, s *watchState) error {
+	if !s.registerPending || w.central == nil {
+		return nil
 	}
 	opCtx, cancel := context.WithTimeout(ctx, pgOpTimeout)
 	defer cancel()
-	if err := w.central.UpsertWatch(opCtx, ns, pod); err != nil {
-		log.Printf("[fswatch] register watch %s with kvisior: %v", key, err)
+	if err := w.central.UpsertWatch(opCtx, s.ns, s.pod); err != nil {
+		return fmt.Errorf("register watch: %w", err)
 	}
+	s.registerPending = false
+	if err := w.saveState(s); err != nil {
+		s.registerPending = true
+		return err
+	}
+	return nil
 }
 
 func (w *Watcher) StopWatch(ctx context.Context, ns, pod string) error {
 	w.lifecycle.Lock()
 	defer w.lifecycle.Unlock()
 	key := ns + "/" + pod
-	w.mu.Lock()
+	w.mu.RLock()
 	s := w.watches[key]
-	delete(w.watches, key)
-	w.mu.Unlock()
+	w.mu.RUnlock()
 	if s != nil {
 		s.opMu.Lock()
 		defer s.opMu.Unlock()
-		if err := w.deleteState(ns, pod); err != nil {
-			w.mu.Lock()
-			w.watches[key] = s
-			w.mu.Unlock()
-			return fmt.Errorf("delete watch state %s: %w", key, err)
+		if err := w.collectDiff(ctx, s, true); err != nil {
+			return err
 		}
 	}
 	if w.central != nil {
 		opCtx, cancel := context.WithTimeout(ctx, pgOpTimeout)
 		defer cancel()
 		if err := w.central.DeleteWatch(opCtx, ns, pod); err != nil {
-			log.Printf("[fswatch] unregister watch %s with kvisior: %v", key, err)
+			return fmt.Errorf("unregister watch: %w", err)
 		}
 	}
-	log.Printf("[fswatch] stopped watching %s", key)
+	if err := w.deleteState(ns, pod); err != nil {
+		return err
+	}
+	w.mu.Lock()
+	delete(w.watches, key)
+	w.mu.Unlock()
 	return nil
 }
 

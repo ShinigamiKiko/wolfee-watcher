@@ -6,8 +6,10 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"log"
 	"net/http"
 	"os"
@@ -146,12 +148,30 @@ func (s *Server) Run(ctx context.Context) error {
 		}
 		log.Printf("[forensic] TAR streaming containers=%d", len(upperDirs))
 
+		select {
+		case tarSlots <- struct{}{}:
+			defer func() { <-tarSlots }()
+		default:
+			http.Error(w, "Archive service is busy", http.StatusTooManyRequests)
+			return
+		}
 		filename := fmt.Sprintf("fs-diff-%s-%s-%d.tar.gz", ns, pod, time.Now().Unix())
 		w.Header().Set("Content-Type", "application/gzip")
 		w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, filename))
 
 		if err := streamTarRoots(r.Context(), w, upperDirs); err != nil {
 			log.Printf("[forensic] TAR stream error ns=%s pod=%s: %v", ns, pod, err)
+			if recorder, ok := w.(*statusRecorder); ok && !recorder.wrote {
+				w.Header().Del("Content-Disposition")
+				w.Header().Del("Content-Type")
+				status := http.StatusInternalServerError
+				if errors.Is(err, errTarLimit) {
+					status = http.StatusRequestEntityTooLarge
+				}
+				http.Error(w, http.StatusText(status), status)
+				return
+			}
+			panic(http.ErrAbortHandler)
 		} else {
 			log.Printf("[forensic] TAR done ns=%s pod=%s", ns, pod)
 		}
@@ -218,12 +238,22 @@ func (s *Server) handleStats(w http.ResponseWriter, _ *http.Request) {
 type statusRecorder struct {
 	http.ResponseWriter
 	status int
+	wrote  bool
 }
 
 func (rw *statusRecorder) WriteHeader(code int) {
+	rw.wrote = true
 	rw.status = code
 	rw.ResponseWriter.WriteHeader(code)
 }
+
+func (rw *statusRecorder) Write(b []byte) (int, error) {
+	rw.wrote = true
+	return rw.ResponseWriter.Write(b)
+}
+
+var tarSlots = make(chan struct{}, 2)
+var errTarLimit = errors.New("archive limit exceeded")
 
 var skipDirs = []string{
 	"/var/cache/apt/archives",
@@ -289,7 +319,8 @@ func streamTarRoots(ctx context.Context, w io.Writer, roots map[string]string) e
 		names = append(names, name)
 	}
 	sort.Strings(names)
-	var walkErr error
+	var count int
+	var total int64
 	for _, container := range names {
 		upperDir := roots[container]
 		prefix := "files/"
@@ -297,10 +328,13 @@ func streamTarRoots(ctx context.Context, w io.Writer, roots map[string]string) e
 			prefix += "containers/" + container + "/"
 		}
 		note := func(path, reason string) { addSkipped(prefix+path, reason) }
-		walkErr = filepath.Walk(upperDir, func(path string, info os.FileInfo, err error) error {
+		root, err := os.OpenRoot(upperDir)
+		if err != nil {
+			return err
+		}
+		walkErr := fs.WalkDir(root.FS(), ".", func(rel string, entry fs.DirEntry, err error) error {
 			if err != nil {
-				note(path, err.Error())
-				return nil
+				return err
 			}
 			select {
 			case <-ctx.Done():
@@ -308,14 +342,24 @@ func streamTarRoots(ctx context.Context, w io.Writer, roots map[string]string) e
 			default:
 			}
 
-			rel, err := filepath.Rel(upperDir, path)
-			if err != nil {
-				return err
-			}
 			if rel == "." {
 				return nil
 			}
-			rel = filepath.ToSlash(rel)
+			count++
+			if count > 10000 {
+				return errTarLimit
+			}
+			info, err := root.Lstat(rel)
+			if err != nil {
+				return err
+			}
+			// Keep xattr and readlink operations tied to this directory even if the workload renames it.
+			parent, err := root.OpenFile(filepath.Dir(rel), os.O_RDONLY|unix.O_DIRECTORY, 0)
+			if err != nil {
+				return err
+			}
+			defer parent.Close()
+			path := fmt.Sprintf("/proc/self/fd/%d/%s", parent.Fd(), filepath.Base(rel))
 
 			if info.IsDir() {
 				for _, skip := range skipDirs {
@@ -362,19 +406,26 @@ func streamTarRoots(ctx context.Context, w io.Writer, roots map[string]string) e
 				return tw.WriteHeader(hdr)
 			}
 
-			f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+			if info.Size() > maxTarFileBytes {
+				note(rel, "file exceeds 128 MiB")
+				return nil
+			}
+			if total+info.Size() > 512<<20 {
+				return errTarLimit
+			}
+			f, err := root.OpenFile(rel, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 			if err != nil {
 				note(rel, err.Error())
 				return nil
 			}
 			opened, err := f.Stat()
-			if err != nil || !opened.Mode().IsRegular() || !os.SameFile(info, opened) {
+			if err != nil || !opened.Mode().IsRegular() || !os.SameFile(info, opened) || info.Size() != opened.Size() {
 				f.Close()
 				note(rel, "file changed before reading")
 				return nil
 			}
 
-			data, readErr := io.ReadAll(io.LimitReader(f, maxTarFileBytes+1))
+			data, readErr := io.ReadAll(io.LimitReader(f, opened.Size()+1))
 			after, statErr := f.Stat()
 			f.Close()
 			if readErr != nil {
@@ -396,6 +447,7 @@ func streamTarRoots(ctx context.Context, w io.Writer, roots map[string]string) e
 			if err != nil {
 				return err
 			}
+			total += int64(len(data))
 			hdr.Name, hdr.Size = prefix+rel, int64(len(data))
 			addXattrs(hdr, path, prefix+rel)
 			if err := tw.WriteHeader(hdr); err != nil {
@@ -404,8 +456,18 @@ func streamTarRoots(ctx context.Context, w io.Writer, roots map[string]string) e
 			_, err = tw.Write(data)
 			return err
 		})
+		if walkErr == nil {
+			var info os.FileInfo
+			info, walkErr = root.Stat(".")
+			if walkErr == nil {
+				if st, ok := info.Sys().(*syscall.Stat_t); ok && st.Nlink == 0 {
+					walkErr = os.ErrNotExist
+				}
+			}
+		}
+		root.Close()
 		if walkErr != nil {
-			break
+			return walkErr
 		}
 	}
 	manifest, err := json.MarshalIndent(map[string]any{"format": "upperdir-export-v2", "containers": names, "atomic": false, "complete_rootfs": false, "xattrs_format": "PAX WOLFE.xattr.<base64url-name>=base64-value; custom restoration required", "warning": "Archive may contain symbolic links and special files. Extract only in an isolated directory with a safe extractor.", "skipped": skipped}, "", "  ")
@@ -425,7 +487,7 @@ func streamTarRoots(ctx context.Context, w io.Writer, roots map[string]string) e
 	if err := gz.Close(); err != nil {
 		return fmt.Errorf("gzip close: %w", err)
 	}
-	return walkErr
+	return nil
 }
 
 func parsePath(path, prefix string) (ns, pod string, ok bool) {
