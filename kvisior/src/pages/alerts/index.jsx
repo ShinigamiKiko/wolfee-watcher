@@ -238,8 +238,6 @@ export function Alerts() {
       }));
   }, [results]);
 
-
-
   const mergeEvents = useCallback(
     incoming => {
       if (!incoming.length) return;

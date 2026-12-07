@@ -55,25 +55,30 @@ export function PolicyMgmt() {
     return () => window.removeEventListener('sw-rules-save-failed', h);
   }, [toast]);
 
-  const persist = useCallback(async computeNext => {
-    if (saving.current || !revision.current) return;
-    saving.current = true;
-    try {
-      const next = computeNext(rules);
-      const tag = await saveRuntimeRules([...managedRules.current, ...next], revision.current);
-      if (tag) {
-        revision.current = tag;
-        setRules(next);
-      } else {
-        const fresh = await fetchRulesFromAPI(true);
-        if (fresh) {
-          revision.current = fresh.revision;
-          managedRules.current = fresh.managedRules;
-          setRules(fresh.rules);
+  const persist = useCallback(
+    async computeNext => {
+      if (saving.current || !revision.current) return;
+      saving.current = true;
+      try {
+        const next = computeNext(rules);
+        const tag = await saveRuntimeRules([...managedRules.current, ...next], revision.current);
+        if (tag) {
+          revision.current = tag;
+          setRules(next);
+        } else {
+          const fresh = await fetchRulesFromAPI(true);
+          if (fresh) {
+            revision.current = fresh.revision;
+            managedRules.current = fresh.managedRules;
+            setRules(fresh.rules);
+          }
         }
+      } finally {
+        saving.current = false;
       }
-    } finally { saving.current = false; }
-  }, [rules]);
+    },
+    [rules],
+  );
 
   const addOrUpdate = useCallback(
     rule => {

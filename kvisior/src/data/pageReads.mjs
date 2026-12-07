@@ -24,7 +24,8 @@ export function startPageReads(urls, options = {}, loadModules = []) {
         }
         const body = await response.arrayBuffer();
         return new Response(response.status === 204 ? null : body, {
-          status: response.status, headers: response.headers,
+          status: response.status,
+          headers: response.headers,
         });
       })();
       await entry.promise;
@@ -46,7 +47,11 @@ export function startPageReads(urls, options = {}, loadModules = []) {
 
   async function worker(jobs) {
     while (!controller.signal.aborted && jobs.length) {
-      try { await jobs.shift()(); } catch { /* Foreground navigation can retry. */ }
+      try {
+        await jobs.shift()();
+      } catch {
+        /* Foreground navigation can retry. */
+      }
     }
   }
   const queue = [...new Set(urls)].map(url => () => warm(url));
@@ -70,23 +75,34 @@ export async function pageFetch(url, options = {}) {
   if (method !== 'GET' && method !== 'HEAD') {
     const current = session;
     current?.entries.clear();
-    try { return await fetch(url, options); }
-    finally { current?.entries.clear(); }
+    try {
+      return await fetch(url, options);
+    } finally {
+      current?.entries.clear();
+    }
   }
 
   const headers = new Headers(options.headers);
-  const sameHeaders = [...headers.keys()].every(name => name === 'x-cluster-id' ||
-    (name === 'content-type' && headers.get(name) === 'application/json'));
-  if (method === 'GET' && sameHeaders && session?.cluster === headers.get('X-Cluster-ID') &&
-      (!options.credentials || options.credentials === 'same-origin') &&
-      !options.signal && options.cache !== 'no-store') {
+  const sameHeaders = [...headers.keys()].every(
+    name => name === 'x-cluster-id' || (name === 'content-type' && headers.get(name) === 'application/json'),
+  );
+  if (
+    method === 'GET' &&
+    sameHeaders &&
+    session?.cluster === headers.get('X-Cluster-ID') &&
+    (!options.credentials || options.credentials === 'same-origin') &&
+    !options.signal &&
+    options.cache !== 'no-store'
+  ) {
     const entry = session.entries.get(url);
     session.entries.delete(url);
     if (entry && (!entry.expiresAt || Date.now() < entry.expiresAt)) {
       try {
         const result = await entry.promise;
         if (!options.signal?.aborted) return result;
-      } catch { /* Retry using the caller's own signal. */ }
+      } catch {
+        /* Retry using the caller's own signal. */
+      }
     }
   }
   return fetch(url, options);

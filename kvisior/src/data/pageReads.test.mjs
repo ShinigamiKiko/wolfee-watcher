@@ -32,10 +32,13 @@ test('a failed or private background response is fetched again on navigation', a
   t.mock.method(globalThis, 'fetch', async url => {
     const n = (calls.get(url) || 0) + 1;
     calls.set(url, n);
-    return Response.json({ revision: n }, {
-      status: url === '/unavailable' && n === 1 ? 503 : 200,
-      headers: url === '/private' ? { 'Cache-Control': 'private, no-store' } : {},
-    });
+    return Response.json(
+      { revision: n },
+      {
+        status: url === '/unavailable' && n === 1 ? 503 : 200,
+        headers: url === '/private' ? { 'Cache-Control': 'private, no-store' } : {},
+      },
+    );
   });
   const urls = ['/unavailable', '/private', '/ready'];
   const stop = startPageReads(urls);

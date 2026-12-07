@@ -82,9 +82,17 @@ function AuthedShell() {
 function ClusteredShell() {
   const { me, role } = usePerms();
   const { current } = useClusters();
-  useEffect(() => startPageReads(initialPageReads, {
-    headers: { 'X-Cluster-ID': current },
-  }, pageModules), [current, me?.id, role]);
+  useEffect(
+    () =>
+      startPageReads(
+        initialPageReads,
+        {
+          headers: { 'X-Cluster-ID': current },
+        },
+        pageModules,
+      ),
+    [current, me?.id, role],
+  );
   return (
     <BridgeProvider key={current}>
       <ForensicOverviewProvider>

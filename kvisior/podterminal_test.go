@@ -159,7 +159,7 @@ func TestRevokedBrowserSessionClosesHubUpgrade(t *testing.T) {
 	upstreamClosed := make(chan struct{})
 	edge := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get(terminalKey) != key || r.Header.Get(terminalActor) != strings.Repeat("a", 64) || r.Header.Get("Cookie") != "" {
-			http.Error(w, "denied", 403)
+			http.Error(w, "denied", http.StatusForbidden)
 			return
 		}
 		u := websocket.Upgrader{Subprotocols: []string{protocol}}

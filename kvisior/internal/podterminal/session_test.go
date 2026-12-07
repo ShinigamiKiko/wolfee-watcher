@@ -115,8 +115,10 @@ func checkSessionDisconnect(t *testing.T, revoke bool) {
 	}
 	select {
 	case <-finished:
-		if !s.acquire("operator") || !s.acquire("operator") {
-			t.Fatal("session slot not released")
+		for slot := range 2 {
+			if !s.acquire("operator") {
+				t.Fatalf("session slot %d unavailable after disconnect", slot+1)
+			}
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("cleanup not finished")
@@ -157,8 +159,13 @@ func TestTargetIdentityAndGrants(t *testing.T) {
 	if s.Allowed("operator", "other") || s.Allowed("other", "team") || !s.Allowed("operator", "team") {
 		t.Fatal("incorrect grant")
 	}
-	if !s.acquire("operator") || !s.acquire("operator") || s.acquire("operator") {
-		t.Fatal("per-user limit")
+	for slot := range 2 {
+		if !s.acquire("operator") {
+			t.Fatalf("could not acquire permitted slot %d", slot+1)
+		}
+	}
+	if s.acquire("operator") {
+		t.Fatal("acquired a third session for the same operator")
 	}
 	s.release("operator")
 	if !s.acquire("operator") {
