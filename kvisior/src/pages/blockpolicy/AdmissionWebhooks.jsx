@@ -99,7 +99,7 @@ export function AdmissionWebhooks({ tick, onRetry }) {
         </DataWindow>
       </section>
       {current ? (
-        <WebhookDetails key={current.name} config={current} suggested={suggested?.name} />
+        <WebhookDetails key={JSON.stringify([current.name, term])} config={current} suggested={suggested?.name} />
       ) : (
         <aside className="bp-panel bp-empty">Select a configuration to see its matching rules.</aside>
       )}

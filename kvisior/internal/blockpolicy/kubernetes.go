@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"os"
 	"time"
 
 	admission "k8s.io/api/admissionregistration/v1"
@@ -20,6 +21,7 @@ import (
 )
 
 type Client struct {
+	alertNames    map[string]bool
 	admissions    typed.AdmissionregistrationV1Interface
 	extensions    dynamic.Interface
 	authorization authclient.AuthorizationV1Interface
@@ -40,17 +42,23 @@ func NewClient(cfg *rest.Config) (*Client, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Client{admissions: a, extensions: d, authorization: auth}, nil
+	names, err := alertNames(os.Getenv("BLOCK_POLICY_ALERT_NAMES"))
+	if err != nil {
+		return nil, err
+	}
+	return &Client{admissions: a, extensions: d, authorization: auth, alertNames: names}, nil
 }
 
 type Registry struct {
-	Policies []admission.ValidatingAdmissionPolicy        `json:"policies"`
-	Bindings []admission.ValidatingAdmissionPolicyBinding `json:"bindings"`
-	Kyverno  []unstructured.Unstructured                  `json:"kyverno"`
-	Warnings []string                                     `json:"warnings,omitempty"`
+	Policies       []admission.ValidatingAdmissionPolicy        `json:"policies"`
+	Bindings       []admission.ValidatingAdmissionPolicyBinding `json:"bindings"`
+	Kyverno        []unstructured.Unstructured                  `json:"kyverno"`
+	Warnings       []string                                     `json:"warnings,omitempty"`
+	Managed        map[string]Selection                         `json:"managed"`
+	KyvernoSummary bool                                         `json:"kyvernoSummary,omitempty"`
 }
 
-func (c *Client) List(ctx context.Context) (Registry, error) {
+func (c *Client) List(ctx context.Context, fullKyverno bool) (Registry, error) {
 	var out Registry
 	policies, err := c.admissions.ValidatingAdmissionPolicies().List(ctx, meta.ListOptions{})
 	if err != nil {
@@ -60,6 +68,14 @@ func (c *Client) List(ctx context.Context) (Registry, error) {
 	if err != nil {
 		return out, err
 	}
+	out.Managed = make(map[string]Selection)
+	for i := range policies.Items {
+		p := &policies.Items[i]
+		if s, ok := managedSelection(p); ok {
+			out.Managed[p.Name] = s
+		}
+	}
+	out.KyvernoSummary = !fullKyverno
 	out.Policies = policies.Items
 	out.Bindings = bindings.Items
 	for _, res := range []string{"clusterpolicies", "policies"} {
@@ -71,7 +87,12 @@ func (c *Client) List(ctx context.Context) (Registry, error) {
 			out.Warnings = append(out.Warnings, "Kyverno "+res+": "+err.Error())
 			continue
 		}
-		out.Kyverno = append(out.Kyverno, items.Items...)
+		for _, item := range items.Items {
+			if !fullKyverno {
+				item = kyvernoSummary(item)
+			}
+			out.Kyverno = append(out.Kyverno, item)
+		}
 	}
 	return out, nil
 }
@@ -108,14 +129,17 @@ func (c *Client) Create(ctx context.Context, p Pair) (Pair, error) {
 	} else if err != nil {
 		return Pair{}, err
 	}
-	if current.Labels[managedKey] != manager || current.Annotations[intentKey] != p.Policy.Annotations[intentKey] || !sameManagedSpec(current, p.Policy) {
+	if current.DeletionTimestamp != nil {
+		return Pair{}, conflict(name, "policy is being deleted")
+	}
+	if len(current.OwnerReferences) != 0 || current.Labels[managedKey] != manager || current.Annotations[intentKey] != p.Policy.Annotations[intentKey] || !sameManagedSpec(current, p.Policy) {
 		return Pair{}, conflict(name, "another policy uses this name")
 	}
 	p.Binding.OwnerReferences = []meta.OwnerReference{{APIVersion: apiVersion, Kind: "ValidatingAdmissionPolicy", Name: name, UID: current.UID}}
 	bound, err := bs.Create(ctx, p.Binding, meta.CreateOptions{FieldManager: manager})
 	if apierrors.IsAlreadyExists(err) {
 		bound, err = bs.Get(ctx, name, meta.GetOptions{})
-		if err == nil && (!ownedBy(bound, current) || !sameBinding(bound, p.Binding)) {
+		if err == nil && (bound.DeletionTimestamp != nil || len(bound.OwnerReferences) != 1 || !ownedBy(bound, current) || !sameBinding(bound, p.Binding)) {
 			return Pair{}, conflict(name, "the existing binding has a different configuration")
 		}
 	}
@@ -188,14 +212,26 @@ func sameBinding(a, b *admission.ValidatingAdmissionPolicyBinding) bool {
 	second.MatchResources = normalizeMatch(second.MatchResources)
 	return equality.Semantic.DeepEqual(first, second)
 }
+func managedSelection(p *admission.ValidatingAdmissionPolicy) (Selection, bool) {
+	var s Selection
+	if p.DeletionTimestamp != nil || len(p.OwnerReferences) != 0 || p.Labels[managedKey] != manager || json.Unmarshal([]byte(p.Annotations[intentKey]), &s) != nil || s.Name != p.Name {
+		return Selection{}, false
+	}
+	pair, err := Build(s)
+	return s, err == nil && sameManagedSpec(p, pair.Policy)
+}
+
 func (c *Client) Alerts(ctx context.Context, name string, enabled bool) error {
+	if !c.alertNames[name] {
+		return apierrors.NewForbidden(schema.GroupResource{Group: "admissionregistration.k8s.io", Resource: "validatingadmissionpolicies"}, name, fmt.Errorf("alert changes are not enabled for this policy"))
+	}
 	ps := c.admissions.ValidatingAdmissionPolicies()
 	p, err := ps.Get(ctx, name, meta.GetOptions{})
 	if err != nil {
 		return err
 	}
-	var s Selection
-	if p.Labels[managedKey] != manager || json.Unmarshal([]byte(p.Annotations[intentKey]), &s) != nil {
+	s, ok := managedSelection(p)
+	if !ok {
 		return conflict(name, "this policy is read-only")
 	}
 	s.Alerts = enabled

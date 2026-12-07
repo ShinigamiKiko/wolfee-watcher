@@ -16,9 +16,16 @@ type deletion struct {
 
 // RBAC grants delete by exact resource name. Kubernetes independently enforces it on Delete.
 func (c *Client) canDelete(ctx context.Context, name string) (bool, error) {
+	return c.canChange(ctx, name, "delete")
+}
+
+func (c *Client) canChange(ctx context.Context, name, verb string) (bool, error) {
+	if verb == "patch" && !c.alertNames[name] {
+		return false, nil
+	}
 	review, err := c.authorization.SelfSubjectAccessReviews().Create(ctx, &authz.SelfSubjectAccessReview{
 		Spec: authz.SelfSubjectAccessReviewSpec{ResourceAttributes: &authz.ResourceAttributes{
-			Group: "admissionregistration.k8s.io", Resource: "validatingadmissionpolicies", Verb: "delete", Name: name,
+			Group: "admissionregistration.k8s.io", Resource: "validatingadmissionpolicies", Verb: verb, Name: name,
 		}},
 	}, meta.CreateOptions{})
 	if err != nil {
@@ -37,7 +44,7 @@ func (c *Client) deleteManaged(ctx context.Context, name string, seen deletion) 
 		return conflict(name, "Policy changed. Refresh and review it before deleting.")
 	}
 	var s Selection
-	if p.Labels[managedKey] != manager || json.Unmarshal([]byte(p.Annotations[intentKey]), &s) != nil || s.Name != name {
+	if len(p.OwnerReferences) != 0 || p.Labels[managedKey] != manager || json.Unmarshal([]byte(p.Annotations[intentKey]), &s) != nil || s.Name != name {
 		return conflict(name, "This policy is read-only.")
 	}
 	pair, err := Build(s)
@@ -49,7 +56,7 @@ func (c *Client) deleteManaged(ctx context.Context, name string, seen deletion) 
 		return err
 	}
 	for _, b := range bindings.Items {
-		if (b.Spec.PolicyName == name || ownedBy(&b, p)) && (b.Name != name || !ownedBy(&b, p) || !sameBinding(&b, pair.Binding)) {
+		if (b.Spec.PolicyName == name || ownedBy(&b, p)) && (b.Name != name || len(b.OwnerReferences) != 1 || !ownedBy(&b, p) || !sameBinding(&b, pair.Binding)) {
 			return conflict(name, "This policy has an external or modified binding.")
 		}
 	}

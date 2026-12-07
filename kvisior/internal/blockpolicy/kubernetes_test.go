@@ -91,10 +91,19 @@ func TestKubernetesAdmission(t *testing.T) {
 	}
 	id := fmt.Sprintf("bp-%d", time.Now().UnixNano())
 	ns := id + "-ns"
+	c.alertNames[id] = true // The disposable fixture explicitly opts in this generated name.
 	h := &Handler{Client: c}
 	post := func(s Selection) (int, string) {
 		t.Helper()
-		body, _ := json.Marshal(s)
+		scope := "namespace"
+		if s.Namespace == "*" {
+			scope = "cluster"
+			s.Namespace = ""
+		}
+		body, _ := json.Marshal(struct {
+			Selection
+			Scope string `json:"scope"`
+		}{s, scope})
 		req := httptest.NewRequest(http.MethodPost, Path, bytes.NewReader(body))
 		req.Header.Set("Content-Type", "application/json")
 		w := httptest.NewRecorder()

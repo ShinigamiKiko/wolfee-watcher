@@ -24,15 +24,23 @@ func (c *Scoped) RecordPolicyHits(ctx context.Context, ev *auditrules.Event, hit
 		if h.Policy == "" || h.Index < 0 {
 			continue
 		}
-		entry := activity.Entry{Hit: h, At: ev.Timestamp, AuditID: ev.AuditID, Namespace: ev.Namespace, Pod: ev.Name, User: ev.User}
+		entry := activity.Entry{Hit: h, At: ev.Timestamp, AuditID: ev.AuditID, Namespace: ev.Namespace, Resource: ev.Resource, Name: ev.Name, User: ev.User}
+		if ev.Resource == "pods" {
+			entry.Pod = ev.Name
+		}
 		raw, err := json.Marshal(entry)
 		if err != nil {
 			return err
 		}
-		fp := fmt.Sprintf("block-policy:%s:%s:%s:%d", ev.AuditID, h.Policy, h.Binding, h.Index)
+		// Preserve the fingerprint of synthetic hits stored before binding attribution was introduced.
+		bindingKey := h.Binding
+		if bindingKey == "" {
+			bindingKey = h.Policy
+		}
+		fp := fmt.Sprintf("block-policy:%s:%s:%s:%d", ev.AuditID, h.Policy, bindingKey, h.Index)
 		tag, err := tx.Exec(ctx, `INSERT INTO kvisior_violations(cluster_id,ts,vtype,rule_id,rule_name,sev,namespace,pod,fingerprint,data,last_seen)
   VALUES($1,$2,'block-policy',$3,$3,'medium',$4,$5,$6,$7,$2)
-  ON CONFLICT(cluster_id,fingerprint) WHERE fingerprint != '' DO NOTHING`, c.id, ev.Timestamp, h.Policy, ev.Namespace, ev.Name, fp, raw)
+  ON CONFLICT(cluster_id,fingerprint) WHERE fingerprint != '' DO NOTHING`, c.id, ev.Timestamp, h.Policy, ev.Namespace, entry.Pod, fp, raw)
 		if err != nil {
 			return err
 		}

@@ -186,6 +186,9 @@ anomalyDetector:
       memory: 256Mi
 
 sentryAudit:
+  # Default client CA Secret: sentry-webhook-client-ca, key ca.crt, CN kube-apiserver.
+  # Alternatively configure networkPolicy.apiServerCIDRs with exclusive API server addresses.
+  webhookClientAuth: {}
   enabled: true
   replicaCount: 2
   delivery:
@@ -200,6 +203,19 @@ sentryAudit:
     enabled: true
   auditLog:
     enabled: false
+    # Optional pre-provisioned Secret with key token shared only by the reader and its receiver.
+    existingReaderSecret: ""
+    splitReader:
+      # Overrides use Kubernetes node names as keys and absolute audit file paths as values.
+      nodePaths: {}
+      enabled: false
+      edgeURL: ""
+      existingSecret: ""
+      stateDir: /var/lib/wolfee-watcher/block-policy-tail
+      image:
+        repository: localhost/wolfee-watcher/block-policy-log
+        tag: latest
+        pullPolicy: Never
     path: /var/log/kubernetes/audit/audit.log
     stateDir: /var/lib/wolfee-watcher/audit-tail
     pollInterval: 5s
@@ -308,6 +324,8 @@ auditRunner:
 ui:
   # Exact names of Wolfee-managed admission policies administrators may delete in the UI.
   blockPolicyDeleteNames: []
+  # Exact VAP names whose alert setting a UI administrator may change after creation.
+  blockPolicyAlertNames: []
   federation:
     nodePort: 0
     tlsSecret: kvisior-federation-tls
@@ -424,6 +442,8 @@ networkPolicy:
 
 auditDelivery:
   receiverURL: ""
+  # Optional public CA ConfigMap with ca.crt for a custom ingest certificate or remote receiver.
+  receiverCAConfigMap: ""
   workers: 4
   maxPendingPerCluster: 10000
   perClusterConcurrency: 4
@@ -434,6 +454,17 @@ auditDelivery:
     workers: 0
     maxConnections: 512
     tlsSecret: ""
+    # Optional ca.crt ConfigMap containing the CA(s) of trusted sending Kvisior services.
+    clientCAConfigMap: ""
+    # One source cluster per receiver. An empty configuration uses the local Kubernetes API.
+    remoteReader:
+      clusterId: ""
+      # Defaults to the namespace of this release.
+      namespace: ""
+      # Existing Secret in the receiver namespace with a self-contained kubeconfig under key kubeconfig.
+      kubeconfigSecret: ""
+    # Allow the configured ingress-controller namespace to reach a generated-cert receiver on 8443.
+    allowIngressController: false
     resources:
       requests:
         cpu: 50m

@@ -15,7 +15,13 @@ rules:
   {{- end }}
   - apiGroups: ["admissionregistration.k8s.io"]
     resources: ["validatingadmissionpolicies"]
-    verbs: ["get", "list", "create", "patch"]
+    verbs: ["get", "list", "create"]
+  {{- with .Values.ui.blockPolicyAlertNames }}
+  - apiGroups: ["admissionregistration.k8s.io"]
+    resources: ["validatingadmissionpolicies"]
+    resourceNames: {{ . | toJson }}
+    verbs: ["patch"]
+  {{- end }}
   - apiGroups: ["admissionregistration.k8s.io"]
     resources: ["validatingadmissionpolicybindings"]
     verbs: ["get", "list", "create"]

@@ -92,7 +92,12 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				kubeError(w, err)
 				return
 			}
-			response(w, http.StatusOK, map[string]bool{"canDelete": allowed})
+			patch, err := h.Client.canChange(r.Context(), name, "patch")
+			if err != nil {
+				kubeError(w, err)
+				return
+			}
+			response(w, http.StatusOK, map[string]bool{"canDelete": allowed, "canPatch": patch})
 		case http.MethodDelete:
 			var seen deletion
 			if !decode(w, r, &seen) {
@@ -111,18 +116,30 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			problem(w, 405, "method not allowed")
 		}
 	case r.URL.Path == Path && r.Method == "GET":
-		data, err := h.Client.List(r.Context())
+		data, err := h.Client.List(r.Context(), r.Header.Get("X-Acting-Role") == "admin")
 		if err != nil {
 			kubeError(w, err)
 			return
 		}
 		response(w, 200, data)
 	case r.URL.Path == Path && r.Method == "POST":
-		var req Selection
+		var req struct {
+			Selection
+			Scope string `json:"scope"`
+		}
 		if !decode(w, r, &req) {
 			return
 		}
-		pair, err := Build(req)
+		switch {
+		case req.Scope == "cluster" && req.Namespace == "":
+			req.Namespace = "*"
+		case (req.Scope == "namespace" || req.Scope == "") && len(validation.IsDNS1123Label(req.Namespace)) == 0:
+			// A legacy named namespace is unambiguous. Global requests must be explicit.
+		default:
+			problem(w, 400, "choose cluster scope or provide a valid namespace name")
+			return
+		}
+		pair, err := Build(req.Selection)
 		if err != nil {
 			problem(w, 400, err.Error())
 			return

@@ -23,6 +23,19 @@ func line(verb, user, resource, ns, name, sub string, code int, annotations stri
 		verb, name, verb, user, resource, ns, name, sub, code, annotations)
 }
 
+func TestScaleResourceWithEventUID(t *testing.T) {
+	rec, ok := DefaultFilter().Parse([]byte(line("patch", "tester", "deployments", "prod", "api", "scale", 200, `"policyeval.wolfee-watcher.io/event-id":"uid-scale"`)))
+	if !ok || rec.EventUID != "uid-scale" || rec.Event.Resource != "deployments/scale" {
+		t.Fatalf("scale attribution: %+v", rec)
+	}
+}
+func TestPerNodePath(t *testing.T) {
+	for node, want := range map[string]string{"a": "/one/log", "b": "/two/log", "c": "/base/log"} {
+		if got := PathForNode("/base/log", "a=/one/log,b=/two/log", node); got != want {
+			t.Errorf("%s: %q", node, got)
+		}
+	}
+}
 func TestParseEnrichesAdmissionEvents(t *testing.T) {
 	f := DefaultFilter()
 	rec, ok := f.Parse([]byte(line("create", "system:serviceaccount:kube-system:deployment-controller", "pods", "prod", "p1", "", 201,

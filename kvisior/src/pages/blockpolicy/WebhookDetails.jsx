@@ -35,8 +35,7 @@ function MatchingRule({ rule }) {
 export function WebhookDetails({ config, suggested }) {
   const [choice, setChoice] = useState(null);
   const hooks = config.webhooks;
-  const hook =
-    hooks.find(item => item.name === (choice?.suggested === suggested ? choice?.name : suggested)) || hooks[0];
+  const hook = hooks.find(item => item.name === choice) || hooks.find(item => item.name === suggested) || hooks[0];
   return (
     <aside className="bp-panel">
       <div className="bp-detail-head">
@@ -48,11 +47,7 @@ export function WebhookDetails({ config, suggested }) {
           <div className="bp-hook-picker">
             <label htmlFor="bp-hook-name">Webhook</label>
             {hooks.length > 1 ? (
-              <select
-                id="bp-hook-name"
-                value={hook.name}
-                onChange={e => setChoice({ suggested, name: e.target.value })}
-              >
+              <select id="bp-hook-name" value={hook.name} onChange={e => setChoice(e.target.value)}>
                 {hooks.map(item => (
                   <option key={item.name} value={item.name}>
                     {item.name}

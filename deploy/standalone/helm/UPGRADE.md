@@ -1,5 +1,25 @@
 # kvisior Helm chart — upgrade 0.2.x → 0.3.0
 
+## Подготовка к обновлению sentry-audit
+
+Обновите образы cert-server, Kvisior и sentry-audit вместе с чартом. Kvisior принимает события, алерты и запросы правил на HTTPS-порту 8443. Сертификат Kvisior должен включать DNS-имя `kvisior-ui`. Новый cert-server выдаёт такой сертификат. При статическом TLS проверьте SAN сертификата и соответствие публичного CA ключу `ca.crt` в Secret из `certServer.caSecretName`.
+
+До обновления выберите способ аутентификации входящего admission webhook.
+
+- Для mTLS настройте клиентский сертификат kube-apiserver для вызовов этого webhook. По умолчанию ожидаются CN `kube-apiserver` и ключ `ca.crt` в Secret `sentry-webhook-client-ca` в namespace приложения. Имя Secret и CN задаются в `sentryAudit.webhookClientAuth.caSecret` и `commonName`.
+- Для проверки по сети задайте `sentryAudit.webhookClientCIDRs` с адресами, с которых pod фактически видит только доверенные API-серверы. Этот режим подходит, если сетевой путь сохраняет уникальный адрес отправителя. При общем SNAT используйте mTLS.
+
+При переходе с версии, где webhook регистрировал сам pod, Helm должен принять два существующих ресурса под управление. Убедитесь, что оба принадлежат именно обновляемой установке. Подставьте имя релиза в `RELEASE`, namespace релиза Helm в `RELEASE_NS` и namespace приложения в `APP_NS`. Команды обновляют метаданные и сохраняют текущую пару ключей и CA.
+
+```sh
+kubectl -n "$APP_NS" label secret sentry-audit-tls app.kubernetes.io/managed-by=Helm --overwrite
+kubectl -n "$APP_NS" annotate secret sentry-audit-tls meta.helm.sh/release-name="$RELEASE" meta.helm.sh/release-namespace="$RELEASE_NS" --overwrite
+kubectl label validatingwebhookconfiguration wolfee-watcher-sentry-audit app.kubernetes.io/managed-by=Helm --overwrite
+kubectl annotate validatingwebhookconfiguration wolfee-watcher-sentry-audit meta.helm.sh/release-name="$RELEASE" meta.helm.sh/release-namespace="$RELEASE_NS" --overwrite
+```
+
+При первом развёртывании Helm создаёт эти ресурсы. При обычном `helm upgrade` он читает существующий Secret и повторно использует его ключи. Для проверки обновления с существующим Secret используйте `--dry-run=server --hide-secret`. Офлайн-рендер без доступа к кластеру генерирует новую пару ключей.
+
 ## Централизация схемы БД и least-privilege роли (StackRox-style)
 
 В 0.3.0 владение схемой PostgreSQL вынесено в единый компонент:

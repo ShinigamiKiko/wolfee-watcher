@@ -31,6 +31,7 @@ IMAGES=(
   "tracee-bridge|$GO|--build-arg SERVICE=tracee-bridge --build-arg MAIN=./cmd/bridge"
   "anomaly-detector|$GO|--build-arg SERVICE=anomaly --build-arg MAIN=./cmd/detector --build-arg APK_PACKAGES=curl,wget"
   "sentry-audit|$GO|--target scratch --build-arg SERVICE=sentry-audit --build-arg MAIN=./cmd"
+  "block-policy-log|$GO|--target scratch --build-arg SERVICE=sentry-audit --build-arg MAIN=./cmd/block-policy-log"
   "scanner-agent|scanner-agent/Dockerfile|"
   # Reads host /proc, containerd snapshots, and pod logs mounted by the DaemonSet.
   # The Helm securityContext intentionally keeps this process root for host access.

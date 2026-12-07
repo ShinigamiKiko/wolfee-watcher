@@ -18,6 +18,10 @@ type RuleFetcher struct {
 }
 
 func NewRuleFetcher(detType string) *RuleFetcher {
+	return NewRuleFetcherWithTransport(detType, nil)
+}
+
+func NewRuleFetcherWithTransport(detType string, transport http.RoundTripper) *RuleFetcher {
 	base := strings.TrimRight(os.Getenv("KVISIOR_URL"), "/")
 	if base == "" {
 		return nil
@@ -29,7 +33,7 @@ func NewRuleFetcher(detType string) *RuleFetcher {
 	return &RuleFetcher{
 		url:    u,
 		secret: os.Getenv("INTERNAL_PUSH_SECRET"),
-		hc:     &http.Client{Timeout: 5 * time.Second},
+		hc:     &http.Client{Transport: transport, Timeout: 5 * time.Second},
 	}
 }
 

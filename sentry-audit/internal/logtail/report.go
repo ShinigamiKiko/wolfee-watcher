@@ -21,8 +21,9 @@ func (tailer *Tailer) ReportStatus(ctx context.Context, node string, kv *webhook
 		ProbeDetail string `json:"probeDetail,omitempty"`
 	}
 	failed, answered := false, ""
+	body := report{Node: node}
 	for {
-		body := report{Node: node, Status: tailer.Status()}
+		body.Status = tailer.Status()
 		for attempt := 0; attempt < 2; attempt++ {
 			var reply struct {
 				Probe string `json:"probe"`
@@ -32,10 +33,16 @@ func (tailer *Tailer) ReportStatus(ctx context.Context, node string, kv *webhook
 				slog.Warn("audit_log_status_report_failed", "component", "sentry-audit/main", "error", err)
 			}
 			failed = err != nil
-			if err != nil || reply.Probe == "" || reply.Probe == answered {
+			if err != nil {
+				break // Retry the same result with the next heartbeat.
+			}
+			if body.ProbeDone != "" {
+				answered = body.ProbeDone
+				body = report{Node: node, Status: tailer.Status()}
+			}
+			if reply.Probe == "" || reply.Probe == answered {
 				break
 			}
-			answered = reply.Probe
 			body = report{Node: node, Status: tailer.Status(), ProbeDone: reply.Probe}
 			body.ProbeOK, body.ProbeDetail = Probe(body.Path)
 			slog.Info("audit_log_probe", "component", "sentry-audit/main", "ok", body.ProbeOK, "detail", body.ProbeDetail)

@@ -20,9 +20,15 @@ func TestDeleteManaged(t *testing.T) {
 		{"managed", nil, true},
 		{"recreated", func(_ *Pair, d *deletion) { d.UID = "old" }, false},
 		{"stale version", func(_ *Pair, d *deletion) { d.ResourceVersion = "1" }, false},
+		{"externally owned policy", func(p *Pair, _ *deletion) {
+			p.Policy.OwnerReferences = []meta.OwnerReference{{Name: "external", UID: "controller"}}
+		}, false},
 		{"external policy", func(p *Pair, _ *deletion) { delete(p.Policy.Labels, managedKey) }, false},
 		{"changed checks", func(p *Pair, _ *deletion) { p.Policy.Spec.Validations[0].Expression = "true" }, false},
 		{"external binding", func(p *Pair, _ *deletion) { p.Binding.OwnerReferences = nil }, false},
+		{"additional owner", func(p *Pair, _ *deletion) {
+			p.Binding.OwnerReferences = append(p.Binding.OwnerReferences, meta.OwnerReference{Name: "other", UID: "other"})
+		}, false},
 		{"additional binding", func(p *Pair, _ *deletion) { p.Binding.Name = "external" }, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

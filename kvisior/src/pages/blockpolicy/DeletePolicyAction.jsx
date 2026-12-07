@@ -1,21 +1,10 @@
-import { useEffect, useState } from 'react';
-import { request, root, send } from './model';
+import { useState } from 'react';
+import { root, send } from './model';
 
 export function DeletePolicyAction({ policy, cluster, onChange, onNotice, busy }) {
   const { name, uid, resourceVersion } = policy.metadata;
   const path = root + '/managed/' + encodeURIComponent(name);
-  const [allowed, setAllowed] = useState(false),
-    [pending, setPending] = useState(false);
-  useEffect(() => {
-    const abort = new AbortController();
-    setAllowed(false);
-    request(path, { signal: abort.signal })
-      .then(r => {
-        if (!abort.signal.aborted) setAllowed(r.canDelete === true);
-      })
-      .catch(() => {});
-    return () => abort.abort();
-  }, [path, uid, resourceVersion]);
+  const [pending, setPending] = useState(false);
   async function remove() {
     if (
       !window.confirm(
@@ -34,7 +23,7 @@ export function DeletePolicyAction({ policy, cluster, onChange, onNotice, busy }
       onChange();
     }
   }
-  return allowed && uid && resourceVersion ? (
+  return uid && resourceVersion ? (
     <button className="bp-delete" disabled={pending || busy} onClick={remove}>
       {pending ? 'Deleting…' : 'Delete policy'}
     </button>

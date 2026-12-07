@@ -48,7 +48,7 @@ func database(t *testing.T) fixture {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
-		for _, table := range []string{"audit_inbox", "audit_ingest_state", "audit_thresholds", "audit_events", "audit_violations", "alerts"} {
+		for _, table := range []string{"audit_inbox", "audit_ingest_state", "audit_thresholds", "kvisior_violations", "audit_events", "audit_violations", "alerts"} {
 			if _, err := pool.Exec(context.Background(), "DELETE FROM "+table+" WHERE cluster_id=$1", cluster); err != nil {
 				t.Error(err)
 			}
@@ -315,6 +315,48 @@ func TestNULInARecordIsStoredNotRejected(t *testing.T) {
 	}
 }
 
+func TestPolicyHitsWithNULDoNotStopDelivery(t *testing.T) {
+	f := database(t)
+	receiver := NewReceiver(f.st, 10)
+	ctx := context.Background()
+	for i, id := range []string{"first", "second"} {
+		event := auditrules.Event{ID: id, AuditID: id, Timestamp: time.Now().UTC(), Kind: auditrules.KindCreate, Resource: "pods", Name: "pod", User: "reader"}
+		message := "denied"
+		if i == 0 {
+			message = "nul\x00inside"
+		}
+		payload, err := json.Marshal(map[string]any{"records": []any{map[string]any{"event": event, "blockPolicyHits": []any{
+			map[string]any{"policy": "policy-one", "message": message, "index": 0, "mode": "Deny", "alert": true},
+			map[string]any{"policy": "policy-two", "message": "valid sibling", "index": 1, "mode": "Deny", "alert": true},
+		}}}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		w := httptest.NewRecorder()
+		receiver.Log(w, f.request(string(payload)))
+		if w.Code != 202 {
+			t.Fatalf("ACK %d %s", w.Code, w.Body.String())
+		}
+	}
+	for i := 0; i < 2; i++ {
+		if _, err := f.st.ProcessAuditBatch(ctx, func(ctx context.Context, b store.AuditBatch) error { return Process(ctx, f.engine, b) }); err != nil {
+			t.Fatal(err)
+		}
+	}
+	page, err := f.st.Cluster(f.cluster).PolicyActivity(ctx, "", false, 0, 10)
+	if err != nil || page.Total != 4 {
+		t.Fatalf("policy history: %+v %v", page, err)
+	}
+	for _, item := range page.Items {
+		if item.AuditID == "first" && item.Policy == "policy-one" && item.Message != "nul�inside" {
+			t.Fatalf("message %q", item.Message)
+		}
+	}
+	status, err := f.st.AuditInboxStatus(ctx)
+	if err != nil || status.Pending != 0 {
+		t.Fatalf("queue: %+v %v", status, err)
+	}
+}
 func TestTimedOutBatchRecordsTheAttempt(t *testing.T) {
 	f := database(t)
 	receiver := NewReceiver(f.st, 10)

@@ -18,6 +18,7 @@ func TestBlockPolicyAuditSource(t *testing.T) {
 		want  string
 	}{
 		{"no reader", nil, "disconnected"},
+		{"stale path", []store.AuditLogNode{{APIServer: true, AuditEnabled: true, DetectedAt: &now, DetectedPath: "/new/audit.log", TailPath: "/old/audit.log", TailState: "reading", TailSeenAt: &now}}, "unconfirmed"},
 		{"readable without hits", []store.AuditLogNode{quiet}, "connected"},
 		{"missing file", []store.AuditLogNode{noFile}, "disconnected"},
 		{"mixed nodes", []store.AuditLogNode{quiet, noFile}, "partial"},

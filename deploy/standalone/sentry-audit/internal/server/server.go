@@ -6,7 +6,9 @@ import (
 	"crypto/x509"
 	"fmt"
 	"log"
+	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	"strings"
 	"time"
@@ -19,9 +21,17 @@ func Run(ctx context.Context, tlsCfg *tls.Config, webhookMux, apiMux http.Handle
 }
 
 func runOnAddresses(ctx context.Context, tlsCfg *tls.Config, webhookMux, apiMux http.Handler, webhookAddr, apiAddr string) error {
-	configuredTLS, err := webhookTLSConfig(tlsCfg, os.Getenv("WEBHOOK_CLIENT_CA_FILE"), os.Getenv("WEBHOOK_CLIENT_COMMON_NAME"))
+	caFile := os.Getenv("WEBHOOK_CLIENT_CA_FILE")
+	commonName := os.Getenv("WEBHOOK_CLIENT_COMMON_NAME")
+	configuredTLS, err := webhookTLSConfig(tlsCfg, caFile, commonName)
 	if err != nil {
 		return err
+	}
+	if caFile == "" {
+		webhookMux, err = restrictWebhookPeers(webhookMux, os.Getenv("WEBHOOK_CLIENT_CIDRS"))
+		if err != nil {
+			return err
+		}
 	}
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -107,6 +117,30 @@ func webhookTLSConfig(base *tls.Config, caFile, commonName string) (*tls.Config,
 		return nil
 	}
 	return cfg, nil
+}
+
+// Only the socket peer is authenticated in CIDR mode. Forwarded headers are untrusted.
+func restrictWebhookPeers(next http.Handler, allow string) (http.Handler, error) {
+	var peers []netip.Prefix
+	for _, value := range strings.Split(allow, ",") {
+		prefix, err := netip.ParsePrefix(strings.TrimSpace(value))
+		if err != nil || prefix.Bits() == 0 {
+			return nil, fmt.Errorf("set webhook client CA and identity or explicit API server CIDRs")
+		}
+		peers = append(peers, prefix)
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		host, _, err := net.SplitHostPort(r.RemoteAddr)
+		if addr, parseErr := netip.ParseAddr(host); err == nil && parseErr == nil {
+			for _, prefix := range peers {
+				if prefix.Contains(addr.Unmap()) {
+					next.ServeHTTP(w, r)
+					return
+				}
+			}
+		}
+		http.Error(w, "untrusted webhook peer", http.StatusForbidden)
+	}), nil
 }
 
 func logRequests(next http.Handler) http.Handler {

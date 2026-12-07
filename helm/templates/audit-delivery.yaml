@@ -1,5 +1,7 @@
+{{- $reader := .Values.auditDelivery.ingest.remoteReader | default dict }}
 {{- range (list (dict "cfg" .Values.auditDelivery.ingest "name" "ingest" "mode" "ingest") (dict "cfg" .Values.auditDelivery.processor "name" "processor" "mode" "audit-worker")) }}
 {{- if .cfg.enabled }}
+{{- $remote := and (eq .name "ingest") $reader.kubeconfigSecret }}
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -18,6 +20,12 @@ spec:
       labels:
         app.kubernetes.io/name: kvisior-audit-{{ .name }}
     spec:
+      {{- if eq .name "ingest" }}
+      serviceAccountName: kvisior-audit-ingest
+      {{- if $remote }}
+      automountServiceAccountToken: false
+      {{- end }}
+      {{- end }}
       topologySpreadConstraints:
         - maxSkew: 1
           topologyKey: kubernetes.io/hostname
@@ -31,15 +39,25 @@ spec:
       initContainers:
         {{- include "kvisior.waitForSchema" (dict "ctx" $ "creds" $.Values.postgres.serviceCredentials.ui) | nindent 8 }}
       volumes:
+        {{- if $remote }}
+        - name: reader-kubeconfig
+          secret:
+            secretName: {{ $reader.kubeconfigSecret | quote }}
+            items: [{key: kubeconfig, path: kubeconfig}]
+        {{- end }}
         {{- if and $.Values.postgres.external.enabled $.Values.postgres.external.caBundle }}
         - name: postgres-ca
           configMap:
             name: postgres-ca
         {{- end }}
-        {{- if and (eq .name "ingest") .cfg.tlsSecret }}
+        {{- if eq .name "ingest" }}
+        {{- if $.Values.global.mtlsRequired }}
+        - name: audit-client-ca
+          configMap: {name: {{ .cfg.clientCAConfigMap | default (include "kvisior.caBundleName" $) | quote }}}
+        {{- end }}
         - name: ingest-tls
           secret:
-            secretName: {{ .cfg.tlsSecret }}
+            secretName: {{ .cfg.tlsSecret | default (printf "%s-kvisior-audit-ingest-audit-tls" $.Release.Name) }}
         {{- end }}
       containers:
         - name: audit-delivery
@@ -48,17 +66,23 @@ spec:
           ports:
             - name: http
               containerPort: 8080
-            {{- if and (eq .name "ingest") .cfg.tlsSecret }}
+            {{- if eq .name "ingest" }}
             - name: https
               containerPort: 8443
             {{- end }}
           volumeMounts:
+            {{- if $remote }}
+            - {name: reader-kubeconfig, mountPath: /etc/wolfee-watcher/reader-identity, readOnly: true}
+            {{- end }}
             {{- if and $.Values.postgres.external.enabled $.Values.postgres.external.caBundle }}
             - name: postgres-ca
               mountPath: /etc/wolfee-watcher/pg-ca
               readOnly: true
             {{- end }}
-            {{- if and (eq .name "ingest") .cfg.tlsSecret }}
+            {{- if eq .name "ingest" }}
+            {{- if $.Values.global.mtlsRequired }}
+            - {name: audit-client-ca, mountPath: /etc/wolfee-watcher/audit-client-ca, readOnly: true}
+            {{- end }}
             - name: ingest-tls
               mountPath: /etc/wolfee-watcher/ingest-tls
               readOnly: true
@@ -68,6 +92,18 @@ spec:
               value: {{ .mode | quote }}
             - name: KVISIOR_TRUST_CLUSTER_HEADER
               value: "true"
+            {{- if $remote }}
+            - {name: AUDIT_READER_CLUSTER_ID, value: {{ $reader.clusterId | quote }}}
+            - {name: AUDIT_READER_NAMESPACE, value: {{ $reader.namespace | default (include "kvisior.namespace" $) | quote }}}
+            - {name: AUDIT_READER_KUBECONFIG, value: /etc/wolfee-watcher/reader-identity/kubeconfig}
+            {{- else }}
+            - {name: AUDIT_READER_CLUSTER_ID, value: {{ $.Values.global.clusterId | quote }}}
+            {{- end }}
+            - name: AUDIT_READER_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "kvisior.auditReaderSecret" $ }}
+                  key: token
             - name: INTERNAL_PUSH_SECRET
               value: {{ $.Values.global.internalPushSecret | quote }}
             - name: POSTGRES_DSN
@@ -86,7 +122,10 @@ spec:
             - name: KVISIOR_INGEST_MAX_CONNS
               value: {{ .cfg.maxConnections | default 512 | int64 | quote }}
             {{- end }}
-            {{- if and (eq .name "ingest") .cfg.tlsSecret }}
+            {{- if eq .name "ingest" }}
+            {{- if $.Values.global.mtlsRequired }}
+            - {name: AUDIT_CLIENT_CA_FILE, value: /etc/wolfee-watcher/audit-client-ca/ca.crt}
+            {{- end }}
             - name: KVISIOR_TLS_ADDR
               value: ":8443"
             - name: KVISIOR_TLS_CERT_FILE
@@ -138,14 +177,9 @@ spec:
   selector:
     app.kubernetes.io/name: kvisior-audit-ingest
   ports:
-    - name: http
-      port: 80
-      targetPort: http
-    {{- if .cfg.tlsSecret }}
     - name: https
       port: 443
       targetPort: https
-    {{- end }}
 {{- end }}
 {{- end }}
 {{- end }}

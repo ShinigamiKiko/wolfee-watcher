@@ -251,6 +251,9 @@ func (f Filter) Parse(line []byte) (Record, bool) {
 		ev.ImpersonatedGroups = a.ImpersonatedUser.Groups
 	}
 
+	if ref.Subresource != "" && !connect {
+		ev.Resource = ref.Resource + "/" + ref.Subresource
+	}
 	hits := policyHits(a.Annotations)
 	for key, uid := range a.Annotations {
 		if strings.HasSuffix(key, eventIDAnnotation) && uid != "" {
@@ -264,11 +267,8 @@ func (f Filter) Parse(line []byte) (Record, bool) {
 	if code >= 400 && code != 401 && code != 403 {
 		return Record{}, false
 	}
-	if ref.Subresource != "" && !connect {
-		if ref.Subresource == "status" {
-			return Record{}, false
-		}
-		ev.Resource = ref.Resource + "/" + ref.Subresource
+	if ref.Subresource == "status" && !connect {
+		return Record{}, false
 	}
 	watched := watchedResources[ref.Resource] && ref.Subresource == "" && !isRead(kind) && code < 400
 	if watched {

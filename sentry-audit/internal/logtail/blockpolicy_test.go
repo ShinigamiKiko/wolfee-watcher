@@ -36,11 +36,22 @@ func TestBlockPolicyAuditRecord(t *testing.T) {
 			}
 			seen := map[int]bool{}
 			for _, hit := range record.PolicyHits {
-				if hit.Mode != tc.mode || hit.Alert != tc.enabled || seen[hit.Index] {
+				expected := tc.mode
+				if hit.Binding == "" {
+					expected = "Configured " + tc.mode
+				}
+				if hit.Mode != expected || hit.Alert != tc.enabled || seen[hit.Index] {
 					t.Fatalf("wrong hit: %+v", hit)
 				}
 				seen[hit.Index] = true
 			}
 		})
+	}
+}
+
+func TestActualBindingActionsWin(t *testing.T) {
+	hits := policyHits(map[string]string{"p/block-policy-alert": "true", "p/block-hit-0": `{"mode":"Deny","message":"fallback"}`, "validation.policy.admission.k8s.io/validation_failure": `[{"policy":"p","binding":"b1","expressionIndex":0,"validationActions":["Warn"]},{"policy":"p","binding":"b2","expressionIndex":0,"validationActions":["Audit"]}]`})
+	if len(hits) != 2 || hits[0].Binding != "b1" || hits[0].Mode != "Warn" || hits[1].Binding != "b2" || hits[1].Mode != "Audit" {
+		t.Fatal(hits)
 	}
 }

@@ -11,6 +11,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -97,27 +98,100 @@ func (r *Reader) save(next cursor) error {
 	return nil
 }
 
-// findPrevious locates the previously open inode after rename-based rotation.
-func (r *Reader) findPrevious() (string, error) {
-	entries, err := os.ReadDir(filepath.Dir(r.Path))
+// Kubernetes uses timestamped backups. Also support numbered logrotate files.
+func rotationOrder(base, name string) (string, int64) {
+	name = strings.TrimSuffix(name, ".gz")
+	if suffix, ok := strings.CutPrefix(name, base+"."); ok {
+		if n, err := strconv.ParseInt(suffix, 10, 64); err == nil && n > 0 {
+			return "number", -n
+		}
+	}
+	ext := filepath.Ext(base)
+	stamp, ok := strings.CutPrefix(name, strings.TrimSuffix(base, ext)+"-")
+	if ok && strings.HasSuffix(stamp, ext) {
+		t, err := time.Parse("2006-01-02T15-04-05.000", strings.TrimSuffix(stamp, ext))
+		if err == nil {
+			return "time", t.UnixMilli()
+		}
+	}
+	return "", 0
+}
+
+// Return the saved file and its immediate successor from one directory snapshot.
+func (r *Reader) rotation(active os.FileInfo) (string, cursor, error) {
+	dir, base := filepath.Dir(r.Path), filepath.Base(r.Path)
+	entries, err := os.ReadDir(dir)
 	if err != nil {
-		return "", err
+		return "", cursor{}, err
 	}
+	type backup struct {
+		path, scheme string
+		order        int64
+		id           cursor
+	}
+	var files []backup
+	var previous backup
 	for _, e := range entries {
-		if e.IsDir() || strings.HasSuffix(e.Name(), ".gz") || !strings.HasPrefix(e.Name(), "audit") {
+		name := e.Name()
+		if name == base || e.IsDir() {
 			continue
 		}
-		p := filepath.Join(filepath.Dir(r.Path), e.Name())
-		fi, err := os.Stat(p)
-		if err != nil || !fi.Mode().IsRegular() {
+		raw := strings.TrimSuffix(name, ".gz")
+		// Include unrecognized backup names so mixed rotation schemes stop
+		// the reader instead of silently omitting a generation.
+		stem := strings.TrimSuffix(base, filepath.Ext(base))
+		if !strings.HasPrefix(raw, base+".") && !strings.HasPrefix(raw, base+"-") && !strings.HasPrefix(raw, stem+"-") {
 			continue
 		}
-		dev, ino, err := identity(fi)
-		if err == nil && dev == r.state.Device && ino == r.state.Inode {
-			return p, nil
+		info, err := e.Info()
+		if err != nil {
+			return "", cursor{}, err
+		}
+		if !info.Mode().IsRegular() {
+			continue
+		}
+		dev, ino, err := identity(info)
+		if err != nil {
+			return "", cursor{}, err
+		}
+		scheme, order := rotationOrder(base, name)
+		b := backup{filepath.Join(dir, name), scheme, order, cursor{Device: dev, Inode: ino}}
+		files = append(files, b)
+		if dev == r.state.Device && ino == r.state.Inode {
+			previous = b
 		}
 	}
-	return "", os.ErrNotExist
+	if previous.path == "" {
+		return "", cursor{}, errors.New("audit log rotation gap: saved inode is missing")
+	}
+	latest, err := os.Stat(r.Path)
+	if err != nil || !os.SameFile(active, latest) {
+		return "", cursor{}, errors.New("audit log changed during rotation scan; retrying")
+	}
+	var next *backup
+	for i := range files {
+		b := &files[i]
+		if b.path == previous.path {
+			continue
+		}
+		if previous.scheme == "" || b.scheme != previous.scheme || b.order == previous.order {
+			return "", cursor{}, errors.New("ambiguous audit backup order; manual recovery required")
+		}
+		if b.order > previous.order && (next == nil || b.order < next.order) {
+			next = b
+		}
+	}
+	if previous.scheme == "number" && previous.order < -1 && (next == nil || next.order != previous.order+1) {
+		return "", cursor{}, errors.New("missing numbered audit backup; manual recovery required")
+	}
+	if next != nil {
+		if strings.HasSuffix(next.path, ".gz") {
+			return "", cursor{}, errors.New("next audit backup is compressed; decompress for recovery")
+		}
+		return previous.path, next.id, nil
+	}
+	dev, ino, err := identity(active)
+	return previous.path, cursor{Device: dev, Inode: ino}, err
 }
 
 func (r *Reader) poll() error {
@@ -143,10 +217,11 @@ func (r *Reader) poll() error {
 		log.Printf("audit_log_reader_started path=%s initial_offset=%d", r.Path, offset)
 	}
 	path := r.Path
+	var successor cursor
 	if r.state.Device != dev || r.state.Inode != ino {
-		path, err = r.findPrevious()
+		path, successor, err = r.rotation(active)
 		if err != nil {
-			return fmt.Errorf("audit log rotation gap: previous inode no longer available; manual recovery required: %w", err)
+			return err
 		}
 	}
 	f, err := os.Open(path)
@@ -220,7 +295,14 @@ func (r *Reader) poll() error {
 	}
 	if path != r.Path {
 		log.Printf("audit_log_rotation_drained previous=%s", filepath.Base(path))
-		return r.save(cursor{Device: dev, Inode: ino})
+		end, err := f.Stat()
+		if err != nil {
+			return err
+		}
+		if end.Size() != pos {
+			return errors.New("rotated audit file has unread or partial data")
+		}
+		return r.save(successor)
 	}
 	return nil
 }

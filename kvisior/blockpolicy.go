@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"net/http"
+	"path"
 	"strconv"
 	"time"
 
@@ -21,6 +22,8 @@ func blockPolicySource(nodes []store.AuditLogNode, now time.Time) string {
 			missing++
 		case reported && n.TailState == "no-file":
 			missing++
+		case reported && detected && n.DetectedPath != "" && path.Clean(n.TailPath) != path.Clean(n.DetectedPath):
+			uncertain++
 		case reported && n.TailState == "reading":
 			reading++
 		case detected || (n.TailSeenAt != nil && now.Sub(*n.TailSeenAt) <= 24*time.Hour):

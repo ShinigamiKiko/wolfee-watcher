@@ -75,7 +75,7 @@ func newForwarder(name, pushURL, path, bodyKey, secret string, transport http.Ro
 		pushURL:      pushURL + path,
 		bodyKey:      bodyKey,
 		secret:       secret,
-		client:       &http.Client{Transport: transport, Timeout: 10 * time.Second},
+		client:       &http.Client{Transport: transport, Timeout: 10 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }},
 		ShedAt:       0.8,
 		ShedPerActor: 60,
 		windows:      map[string]actorWindow{},
@@ -261,7 +261,7 @@ func (f *KvisiorForwarder) Call(ctx context.Context, method, path string, in, ou
 		return err
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode >= 400 {
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		_, _ = io.Copy(io.Discard, resp.Body)
 		return fmt.Errorf("kvisior responded %d to %s %s", resp.StatusCode, method, path)
 	}
@@ -338,7 +338,7 @@ func (f *KvisiorForwarder) deliverBatch(ctx context.Context, batches [][]json.Ra
 	_, _ = io.Copy(io.Discard, resp.Body)
 	resp.Body.Close()
 	result := alertspkg.ClassifyHTTPStatus(resp.StatusCode)
-	if resp.StatusCode == 401 || resp.StatusCode == 403 || resp.StatusCode == 404 {
+	if (resp.StatusCode >= 300 && resp.StatusCode < 400) || resp.StatusCode == 401 || resp.StatusCode == 403 || resp.StatusCode == 404 {
 		result = alertspkg.DeliveryRetry
 	}
 	if result != alertspkg.DeliveryOK {
