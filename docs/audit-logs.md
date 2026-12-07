@@ -291,6 +291,14 @@ Schema `0020-audit-rollup-marks`.
 
 ## Delivery and upgrades
 
+Block Policy reads admission policy hits from the API-server audit file. Enable file auditing
+for the relevant resources at `Metadata` or higher and retain the `ResponseComplete` stage.
+On split installations the dedicated `block-policy-log` reader forwards matching records to the edge.
+Set its `NODE_NAME` from the Downward API field `spec.nodeName` so health reports identify the control-plane node.
+The Block Policy page checks reader health per cluster and shows a dismissible warning if the file or
+reader is unavailable. Quiet periods without policy hits do not trigger this warning.
+Admission enforcement continues when the file is unavailable.
+
 Migration `0014-audit-delivery` adds a shared ingestion ledger, pending enrichment, per-event rule
 claims, and threshold state. Deploy the rebuilt central-migrate image with the matching
 `centralMigrate.schemaVersion` before the rebuilt kvisior image. The migration job keeps the

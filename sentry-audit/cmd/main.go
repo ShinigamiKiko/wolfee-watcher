@@ -41,7 +41,6 @@ const (
 	leaseRenewTimeout = 10 * time.Second
 	leaseRetryPeriod  = 2 * time.Second
 
-	tailStatusInterval  = 4 * time.Second
 	spoolStatusInterval = 15 * time.Second
 )
 
@@ -87,44 +86,6 @@ func tailPath(node string) string {
 		}
 	}
 	return path
-}
-
-func reportTailStatus(ctx context.Context, node string, tailer *logtail.Tailer, kv *webhook.KvisiorForwarder) {
-	ticker := time.NewTicker(tailStatusInterval)
-	defer ticker.Stop()
-	type report struct {
-		Node string `json:"node"`
-		logtail.Status
-		ProbeDone   string `json:"probeDone,omitempty"`
-		ProbeOK     bool   `json:"probeOk"`
-		ProbeDetail string `json:"probeDetail,omitempty"`
-	}
-	failed, answered := false, ""
-	for {
-		body := report{Node: node, Status: tailer.Status()}
-		for attempt := 0; attempt < 2; attempt++ {
-			var reply struct {
-				Probe string `json:"probe"`
-			}
-			err := kv.Call(ctx, http.MethodPost, "/internal/push/audit-log-status", body, &reply)
-			if err != nil && !failed && ctx.Err() == nil {
-				slog.Warn("audit_log_status_report_failed", "component", "sentry-audit/main", "error", err)
-			}
-			failed = err != nil
-			if err != nil || reply.Probe == "" || reply.Probe == answered {
-				break
-			}
-			answered = reply.Probe
-			body = report{Node: node, Status: tailer.Status(), ProbeDone: reply.Probe}
-			body.ProbeOK, body.ProbeDetail = logtail.Probe(body.Path)
-			slog.Info("audit_log_probe", "component", "sentry-audit/main", "ok", body.ProbeOK, "detail", body.ProbeDetail)
-		}
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-		}
-	}
 }
 
 func reportSpoolStatus(ctx context.Context, kv *webhook.KvisiorForwarder) {
@@ -309,7 +270,7 @@ func main() {
 		tailDone := make(chan struct{})
 		go func() { defer close(tailDone); tailer.Run(ctx) }()
 		defer func() { <-tailDone }()
-		go reportTailStatus(ctx, node, tailer, fwd)
+		go tailer.ReportStatus(ctx, node, fwd)
 		slog.Info("logtail_started", "component", "sentry-audit/main", "path", path, "node", node)
 	}
 

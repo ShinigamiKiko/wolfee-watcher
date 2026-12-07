@@ -306,6 +306,8 @@ auditRunner:
       memory: 256Mi
 
 ui:
+  # Exact names of Wolfee-managed admission policies administrators may delete in the UI.
+  blockPolicyDeleteNames: []
   federation:
     nodePort: 0
     tlsSecret: kvisior-federation-tls

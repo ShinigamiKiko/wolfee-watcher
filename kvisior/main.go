@@ -165,6 +165,7 @@ func main() {
 	registerHoneypotRoutes(mux, st, authed)
 	registerViolationRoutes(mux, st, authed)
 	registerAccountRoutes(mux, authMgr, st, authed)
+	registerBlockPolicies(mux, st, authed, fed)
 	if st != nil {
 		registerStoreRoutes(mux, st, auditEng, authed)
 	}

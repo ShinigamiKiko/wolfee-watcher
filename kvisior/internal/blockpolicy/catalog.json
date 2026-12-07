@@ -1,0 +1,187 @@
+{
+  "groups": [
+    {
+      "title": "Images",
+      "keys": ["onlyimage", "localimage"]
+    },
+    {
+      "title": "Container privileges",
+      "keys": ["privileged", "nonroot", "escalate"]
+    },
+    {
+      "title": "Filesystem and volumes",
+      "keys": ["hostpath", "writable", "emptylimit"]
+    },
+    {
+      "title": "Processes and IPC",
+      "keys": ["hostpid", "hostipc", "sharedpid", "hostprocess"]
+    },
+    {
+      "title": "Network",
+      "keys": ["hostnet", "hostport"]
+    },
+    {
+      "title": "Linux capabilities",
+      "keys": ["netraw", "capadd", "capdrop"]
+    },
+    {
+      "title": "Resources",
+      "keys": ["requests", "memlimit"]
+    }
+  ],
+  "rules": {
+    "onlyimage": {
+      "name": "Only image (allowlist)",
+      "field": "image",
+      "blocked": "outside the allowlist",
+      "meaning": "The full image name must match an allowed pattern."
+    },
+    "localimage": {
+      "name": "Local-only container images",
+      "field": "imagePullPolicy",
+      "blocked": "Never",
+      "meaning": "The container relies exclusively on a local image.",
+      "container": "!has(c.imagePullPolicy) || c.imagePullPolicy != \"Never\""
+    },
+    "privileged": {
+      "name": "Privileged containers",
+      "field": "securityContext.privileged",
+      "blocked": "true",
+      "meaning": "The container runs in privileged mode.",
+      "cis": "5.2.2",
+      "container": "!has(c.securityContext) || !has(c.securityContext.privileged) || !c.securityContext.privileged"
+    },
+    "nonroot": {
+      "name": "Running as root",
+      "field": "runAsUser / runAsNonRoot",
+      "blocked": "UID 0 or runAsNonRoot=false without a positive UID",
+      "meaning": "The container setting overrides the corresponding Pod setting.",
+      "cis": "5.2.7",
+      "container": "(has(c.securityContext) && has(c.securityContext.runAsUser) ? c.securityContext.runAsUser : (has(object.spec.securityContext) && has(object.spec.securityContext.runAsUser) ? object.spec.securityContext.runAsUser : -1)) != 0 && ((has(c.securityContext) && has(c.securityContext.runAsUser) ? c.securityContext.runAsUser : (has(object.spec.securityContext) && has(object.spec.securityContext.runAsUser) ? object.spec.securityContext.runAsUser : -1)) > 0 || (has(c.securityContext) && has(c.securityContext.runAsNonRoot) ? c.securityContext.runAsNonRoot : (has(object.spec.securityContext) && has(object.spec.securityContext.runAsNonRoot) ? object.spec.securityContext.runAsNonRoot : true)))",
+      "linux": true
+    },
+    "escalate": {
+      "name": "Privilege escalation",
+      "field": "securityContext.allowPrivilegeEscalation",
+      "blocked": "true",
+      "meaning": "The container explicitly allows privilege escalation.",
+      "cis": "5.2.6",
+      "container": "!has(c.securityContext) || !has(c.securityContext.allowPrivilegeEscalation) || !c.securityContext.allowPrivilegeEscalation",
+      "linux": true
+    },
+    "hostpath": {
+      "name": "Host path volumes",
+      "field": "spec.volumes[].hostPath",
+      "blocked": "field is present",
+      "meaning": "The Pod mounts a file or directory from the node.",
+      "cis": "5.2.12",
+      "expr": "!has(object.spec.volumes) || object.spec.volumes.all(v, !has(v.hostPath))"
+    },
+    "writable": {
+      "name": "Writable root filesystem",
+      "field": "securityContext.readOnlyRootFilesystem",
+      "blocked": "false",
+      "meaning": "The Linux container explicitly permits writes to its root filesystem.",
+      "container": "!has(c.securityContext) || !has(c.securityContext.readOnlyRootFilesystem) || c.securityContext.readOnlyRootFilesystem",
+      "linux": true
+    },
+    "emptylimit": {
+      "name": "Nonpositive emptyDir size limit",
+      "field": "spec.volumes[].emptyDir.sizeLimit",
+      "blocked": "≤ 0",
+      "meaning": "Checks the size limit set on the emptyDir volume.",
+      "expr": "!has(object.spec.volumes) || object.spec.volumes.all(v, !has(v.emptyDir) || !has(v.emptyDir.sizeLimit) || quantity(string(v.emptyDir.sizeLimit)).isGreaterThan(quantity(\"0\")))"
+    },
+    "hostpid": {
+      "name": "Host PID namespace",
+      "field": "spec.hostPID",
+      "blocked": "true",
+      "meaning": "The Pod can see processes on the node.",
+      "cis": "5.2.3",
+      "expr": "!has(object.spec.hostPID) || !object.spec.hostPID"
+    },
+    "hostipc": {
+      "name": "Host IPC namespace",
+      "field": "spec.hostIPC",
+      "blocked": "true",
+      "meaning": "The Pod shares the IPC namespace with the node.",
+      "cis": "5.2.4",
+      "expr": "!has(object.spec.hostIPC) || !object.spec.hostIPC"
+    },
+    "sharedpid": {
+      "name": "Shared process namespace",
+      "field": "spec.shareProcessNamespace",
+      "blocked": "true",
+      "meaning": "Containers in the Pod can see each other's processes.",
+      "expr": "!has(object.spec.shareProcessNamespace) || !object.spec.shareProcessNamespace"
+    },
+    "hostprocess": {
+      "name": "Windows HostProcess",
+      "field": "securityContext.windowsOptions.hostProcess",
+      "blocked": "true",
+      "meaning": "Checks the setting on both the Pod and its containers.",
+      "cis": "5.2.11",
+      "container": "!has(c.securityContext) || !has(c.securityContext.windowsOptions) || !has(c.securityContext.windowsOptions.hostProcess) || !c.securityContext.windowsOptions.hostProcess",
+      "podGuard": "!has(object.spec.securityContext) || !has(object.spec.securityContext.windowsOptions) || !has(object.spec.securityContext.windowsOptions.hostProcess) || !object.spec.securityContext.windowsOptions.hostProcess"
+    },
+    "hostnet": {
+      "name": "Host network",
+      "field": "spec.hostNetwork",
+      "blocked": "true",
+      "meaning": "The Pod uses the network namespace of the node.",
+      "cis": "5.2.5",
+      "expr": "!has(object.spec.hostNetwork) || !object.spec.hostNetwork"
+    },
+    "hostport": {
+      "name": "Host port binding",
+      "field": "ports[].hostPort",
+      "blocked": "greater than 0",
+      "meaning": "The container reserves a network port on the node.",
+      "cis": "5.2.13",
+      "container": "!has(c.ports) || c.ports.all(port, !has(port.hostPort) || port.hostPort == 0)"
+    },
+    "netraw": {
+      "name": "Raw network sockets",
+      "field": "securityContext.capabilities.add",
+      "blocked": "NET_RAW or ALL",
+      "meaning": "The container adds NET_RAW or all Linux capabilities.",
+      "cis": "5.2.8",
+      "container": "!(has(c.securityContext) && has(c.securityContext.capabilities)) || !has(c.securityContext.capabilities.add) || !c.securityContext.capabilities.add.exists(x, x in [\"NET_RAW\",\"ALL\"])",
+      "linux": true
+    },
+    "capadd": {
+      "name": "Additional Linux capabilities",
+      "field": "securityContext.capabilities.add",
+      "blocked": "nonempty list",
+      "meaning": "The container requests additional Linux capabilities.",
+      "cis": "5.2.9",
+      "container": "!(has(c.securityContext) && has(c.securityContext.capabilities)) || !has(c.securityContext.capabilities.add) || size(c.securityContext.capabilities.add) == 0",
+      "linux": true
+    },
+    "capdrop": {
+      "name": "Retained Linux capabilities",
+      "field": "securityContext.capabilities",
+      "blocked": "drop excludes ALL or add is nonempty",
+      "meaning": "If set, the drop list must include ALL. Any added capability also triggers the rule.",
+      "cis": "5.2.10",
+      "container": "!(has(c.securityContext) && has(c.securityContext.capabilities)) || ((!has(c.securityContext.capabilities.drop) || \"ALL\" in c.securityContext.capabilities.drop) && (!has(c.securityContext.capabilities.add) || size(c.securityContext.capabilities.add) == 0))",
+      "linux": true
+    },
+    "requests": {
+      "name": "Nonpositive CPU or memory requests",
+      "field": "resources.requests",
+      "blocked": "cpu ≤ 0 or memory ≤ 0",
+      "meaning": "Checks CPU and memory requests independently in app and init containers.",
+      "container": "!has(c.resources) || !has(c.resources.requests) || ((!(\"cpu\" in c.resources.requests) || quantity(string(c.resources.requests[\"cpu\"])).isGreaterThan(quantity(\"0\"))) && (!(\"memory\" in c.resources.requests) || quantity(string(c.resources.requests[\"memory\"])).isGreaterThan(quantity(\"0\"))))",
+      "lists": ["containers", "initContainers"]
+    },
+    "memlimit": {
+      "name": "Nonpositive memory limit",
+      "field": "resources.limits.memory",
+      "blocked": "≤ 0",
+      "meaning": "Checks memory limits in app and init containers.",
+      "container": "!has(c.resources) || !has(c.resources.limits) || ((!(\"memory\" in c.resources.limits) || quantity(string(c.resources.limits[\"memory\"])).isGreaterThan(quantity(\"0\"))))",
+      "lists": ["containers", "initContainers"]
+    }
+  }
+}
