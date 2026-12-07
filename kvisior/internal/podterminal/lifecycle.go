@@ -109,6 +109,16 @@ func (g *handshakeInput) Read(p []byte) (int, error) {
 	return g.input.Read(p)
 }
 
+// Noninteractive Bash in POSIX mode skips BASH_ENV. Leave interactive startup
+// alone so that the operator gets the image's normal shell configuration.
+func fixedCommand(shell, script string, args ...string) []string {
+	cmd := []string{shell}
+	if shell == "/bin/bash" {
+		cmd = append(cmd, "--posix")
+	}
+	return append(append(cmd, "-c", script), args...)
+}
+
 func runShell(ctx context.Context, k runner, t target, shell string, opts remotecommand.StreamOptions, ready func() bool) error {
 	marker := "wolfee-tty-" + rand.Text()
 
@@ -143,7 +153,7 @@ func runShell(ctx context.Context, k runner, t target, shell string, opts remote
 		}
 		cancel()
 	})
-	err := k.exec(run, t, []string{shell, "-c", launchShell, shell, "\n" + marker + "\n"}, opts)
+	err := k.exec(run, t, fixedCommand(shell, launchShell, shell, "\n"+marker+"\n"), opts)
 	if !stop() {
 		<-stopped
 	}
@@ -159,11 +169,15 @@ func runShell(ctx context.Context, k runner, t target, shell string, opts remote
 	// still connected. Cleanup uses the same restricted identity and a fresh deadline.
 	cleanup, done := context.WithTimeout(context.Background(), 5*time.Second)
 	defer done()
+	t.cleanup = true
 	for _, signal := range []string{"HUP", "KILL"} {
 		if signal == "KILL" {
 			time.Sleep(150 * time.Millisecond)
 		}
-		if ce := k.exec(cleanup, t, []string{shell, "-c", stopShell, "cleanup", pid, marker, signal}, remotecommand.StreamOptions{Stdout: io.Discard, Stderr: io.Discard}); ce != nil {
+		if ce := k.exec(cleanup, t, fixedCommand(shell, stopShell, "cleanup", pid, marker, signal), remotecommand.StreamOptions{Stdout: io.Discard, Stderr: io.Discard}); ce != nil {
+			if signal == "HUP" && cleanup.Err() == nil {
+				continue
+			}
 			slog.Warn("pod_terminal_cleanup_unconfirmed", "namespace", t.ns, "pod", t.pod, "uid", t.uid, "container", t.container)
 			return errors.Join(err, errors.New("shell cleanup could not be confirmed"))
 		}

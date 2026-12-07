@@ -64,13 +64,23 @@ func (f *testRunner) exec(ctx context.Context, _ target, cmd []string, opts remo
 	return ctx.Err()
 }
 func TestSessionDisconnect(t *testing.T) {
+	for _, revoke := range []bool{false, true} {
+		t.Run(map[bool]string{false: "window", true: "revoked"}[revoke], func(t *testing.T) { checkSessionDisconnect(t, revoke) })
+	}
+}
+func checkSessionDisconnect(t *testing.T, revoke bool) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
 	f := &testRunner{available: "/bin/sh", closed: make(chan struct{})}
 	s := &Service{grants: map[string][]string{"operator": {"team"}}, runner: func(string) (runner, error) { return f, nil }, active: map[string]int{}}
 	finished := make(chan struct{})
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { defer close(finished); s.Open(w, r, "operator") }))
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer close(finished)
+		s.Open(w, r.WithContext(ctx), "operator", false)
+	}))
 	defer server.Close()
 	dial := websocket.Dialer{Subprotocols: []string{protocol}}
-	ws, resp, err := dial.Dial("ws"+strings.TrimPrefix(server.URL, "http")+"?ns=team&pod=demo&uid=uid&container=api&containerId=containerd%3A%2F%2Fabc", nil)
+	ws, resp, err := dial.Dial("ws"+strings.TrimPrefix(server.URL, "http")+"?ns=team&pod=demo&uid=uid&container=api&containerId=containerd%3A%2F%2Fabc", http.Header{"Origin": []string{"https" + strings.TrimPrefix(server.URL, "http")}})
 	if resp != nil {
 		defer resp.Body.Close()
 	}
@@ -90,7 +100,14 @@ func TestSessionDisconnect(t *testing.T) {
 	if err != nil || typ != websocket.BinaryMessage || string(data) != "example" {
 		t.Fatalf("stream %s %v", data, err)
 	}
-	_ = ws.Close()
+	if revoke {
+		cancel()
+		if _, _, err := ws.ReadMessage(); err == nil {
+			t.Fatal("revoked session kept streaming")
+		}
+	} else {
+		_ = ws.Close()
+	}
 	select {
 	case <-f.closed:
 	case <-time.After(4 * time.Second):
@@ -98,12 +115,15 @@ func TestSessionDisconnect(t *testing.T) {
 	}
 	select {
 	case <-finished:
+		if !s.acquire("operator") || !s.acquire("operator") {
+			t.Fatal("session slot not released")
+		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("cleanup not finished")
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if len(f.commands) != 5 || f.commands[0] != "/bin/bash -c :" || f.commands[1] != "/bin/sh -c :" || !strings.HasSuffix(f.commands[3], " HUP") || !strings.HasSuffix(f.commands[4], " KILL") {
+	if len(f.commands) != 5 || f.commands[0] != "/bin/bash --posix -c :" || f.commands[1] != "/bin/sh -c :" || !strings.HasSuffix(f.commands[3], " HUP") || !strings.HasSuffix(f.commands[4], " KILL") {
 		t.Fatal(f.commands)
 	}
 }
@@ -114,6 +134,16 @@ func TestTargetIdentityAndGrants(t *testing.T) {
 	if !v.matches(p) {
 		t.Fatal("live target rejected")
 	}
+	p.DeletionTimestamp = &metav1.Time{}
+	if v.matches(p) {
+		t.Fatal("terminating pod accepted for a new shell")
+	}
+	cleanup := v
+	cleanup.cleanup = true
+	if !cleanup.matches(p) {
+		t.Fatal("cleanup denied during termination")
+	}
+	p.DeletionTimestamp = nil
 	p.Status.ContainerStatuses[0].ContainerID = "containerd://new"
 	if v.matches(p) {
 		t.Fatal("replaced container accepted")
@@ -182,5 +212,37 @@ func TestDrainWaitsForShellCleanup(t *testing.T) {
 	defer cancel()
 	if err := s.Drain(wait); err != nil {
 		t.Fatal(err)
+	}
+}
+
+type hupFailureRunner struct {
+	testRunner
+	fallback bool
+}
+
+func (r *hupFailureRunner) exec(_ context.Context, t target, cmd []string, o remotecommand.StreamOptions) error {
+	if o.Tty {
+		if _, err := io.WriteString(o.Stdout, "WOLFEE-TTY 123\n"); err != nil {
+			return err
+		}
+		var b [1]byte
+		_, err := io.ReadFull(o.Stdin, b[:])
+		return err
+	}
+	if !t.cleanup {
+		return io.ErrUnexpectedEOF
+	}
+	if cmd[len(cmd)-1] == "HUP" {
+		return io.ErrUnexpectedEOF
+	}
+	r.fallback = cmd[len(cmd)-1] == "KILL"
+	return nil
+}
+func TestCleanupRetriesTransientHUP(t *testing.T) {
+	r := &hupFailureRunner{}
+	tgt := target{uid: "uid", container: "api", id: "containerd://abc"}
+	err := runShell(context.Background(), r, tgt, "/bin/sh", remotecommand.StreamOptions{Tty: true, Stdin: strings.NewReader(""), Stdout: io.Discard}, func() bool { return true })
+	if err != nil || !r.fallback {
+		t.Fatalf("fallback=%t err=%v", r.fallback, err)
 	}
 }

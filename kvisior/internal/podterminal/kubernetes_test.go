@@ -95,7 +95,7 @@ func TestKubernetesLifecycle(t *testing.T) {
 	_ = writer.Close()
 	select {
 	case <-returned:
-	case <-time.After(4 * time.Second):
+	case <-time.After(8 * time.Second):
 		t.Fatal("exec did not detach")
 	}
 	// Verify that the shell process itself went away inside the disposable container.

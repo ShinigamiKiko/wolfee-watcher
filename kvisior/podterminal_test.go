@@ -6,18 +6,20 @@ import (
 	"github.com/gorilla/websocket"
 	"github.com/wolfee-watcher/kvisior/internal/accounts"
 	"github.com/wolfee-watcher/kvisior/internal/auth"
+	"github.com/wolfee-watcher/kvisior/internal/podterminal"
 	"strings"
 
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 )
 
 func TestTerminalOriginAndPeer(t *testing.T) {
 	r := httptest.NewRequest(http.MethodGet, "https://edge.example/v1/forensics/terminal/stream", nil)
 	for origin, want := range map[string]bool{"https://edge.example": true, "https://other.example": false, "null": false, "http://edge.example": false, "https://user@edge.example": false, "": false} {
 		r.Header.Set("Origin", origin)
-		if terminalOrigin(r) != want {
+		if podterminal.BrowserOrigin(r) != want {
 			t.Errorf("origin %q", origin)
 		}
 	}
@@ -48,10 +50,16 @@ func TestTerminalRejectsSpoofedActor(t *testing.T) {
 
 type terminalAuthStore struct {
 	auth.Store
-	role string
+	role    string
+	revoked chan struct{}
 }
 
 func (s *terminalAuthStore) LookupSession(_ context.Context, id string) (accounts.User, error) {
+	select {
+	case <-s.revoked:
+		return accounts.User{}, errors.New("revoked")
+	default:
+	}
 	if id != "test-browser" {
 		return accounts.User{}, errors.New("invalid session")
 	}
@@ -142,5 +150,70 @@ func TestTerminalClusterAvailabilityFailsClosed(t *testing.T) {
 		if g.clusterEnabled(context.Background(), "example") != test.want {
 			t.Fatal("unexpected availability", test)
 		}
+	}
+}
+
+func TestRevokedBrowserSessionClosesHubUpgrade(t *testing.T) {
+	const protocol = "wolfee.terminal.v1"
+	const key = "dedicated-test-key-000000000000000000"
+	upstreamClosed := make(chan struct{})
+	edge := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get(terminalKey) != key || r.Header.Get(terminalActor) != "alice" || r.Header.Get("Cookie") != "" {
+			http.Error(w, "denied", 403)
+			return
+		}
+		u := websocket.Upgrader{Subprotocols: []string{protocol}}
+		ws, err := u.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer close(upstreamClosed)
+		defer ws.Close()
+		for {
+			if _, _, err := ws.ReadMessage(); err != nil {
+				return
+			}
+		}
+	}))
+	defer edge.Close()
+	store := &terminalAuthStore{role: "admin", revoked: make(chan struct{})}
+	g := terminalGateway{hub: true, root: context.Background(), auth: auth.New(store, true), transport: edge.Client().Transport, peers: map[string]terminalPeer{"team": {edge.URL, key}}, lookupCluster: func(context.Context, string) (string, bool, error) { return "", true, nil }}
+	hub := httptest.NewServer(&g)
+	defer hub.Close()
+	header := http.Header{}
+	header.Set("Cookie", auth.CookieName+"=test-browser")
+	header.Set("Origin", "https://other.invalid")
+	d := websocket.Dialer{Subprotocols: []string{protocol}}
+	url := "ws" + strings.TrimPrefix(hub.URL, "http") + podterminal.Path + "/stream?cluster=team"
+	if conn, resp, err := d.Dial(url, header); err == nil {
+		conn.Close()
+		t.Fatal("cross-origin upgrade")
+	} else if resp == nil {
+		t.Fatal(err)
+	} else {
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusForbidden {
+			t.Fatal(resp.StatusCode)
+		}
+	}
+	header.Set("Origin", "https"+strings.TrimPrefix(hub.URL, "http"))
+	ws, resp, err := d.Dial(url, header)
+	if resp != nil {
+		defer resp.Body.Close()
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ws.Close()
+	close(store.revoked)
+	ws.SetReadDeadline(time.Now().Add(25 * time.Second))
+	_, _, err = ws.ReadMessage()
+	if err == nil {
+		t.Fatal("stream still connected")
+	}
+	select {
+	case <-upstreamClosed:
+	case <-time.After(2 * time.Second):
+		t.Fatal("edge upgrade still attached")
 	}
 }

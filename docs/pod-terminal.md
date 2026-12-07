@@ -17,7 +17,7 @@ Open Kvisior over HTTPS. The pod picker obtains live container IDs from Kubernet
 
 The chart allows the Kvisior service account to impersonate only the listed synthetic users. A namespaced Role grants each selected user `get` on pods and `create` on `pods/exec`. Kubernetes audit records include the impersonated identity `wolfee-terminal:<installation namespace>:<release>:<username>`. Keep these identities free of other role bindings. Kvisior logs the target and session lifecycle. Input and output are not recorded.
 
-Each edge replica allows two concurrent sessions per user and twelve in total. The idle timeout is three minutes, the hard limit fifteen minutes, and the output limit is 8 MiB per session. A lost connection requires a fresh session. Browser sessions are checked every fifteen seconds.
+Each edge replica allows two concurrent sessions per user and twelve in total. The idle timeout is three minutes without terminal input, including while a command is printing output, the hard limit fifteen minutes, and the output limit is 8 MiB per session. A lost connection requires a fresh session. Browser sessions are checked every fifteen seconds.
 
 ## Connect a hub
 

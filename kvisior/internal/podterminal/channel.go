@@ -28,6 +28,7 @@ func newChannel(ctx context.Context, ws *websocket.Conn, cancel context.CancelFu
 }
 func (c *channel) read(cancel context.CancelFunc, idle *time.Timer) {
 	defer cancel()
+	defer idle.Stop()
 	c.ws.SetReadLimit(16 << 10)
 	for {
 		kind, b, err := c.ws.ReadMessage()
@@ -61,6 +62,9 @@ func (c *channel) read(cancel context.CancelFunc, idle *time.Timer) {
 	}
 }
 func (c *channel) Read(p []byte) (int, error) {
+	if c.ctx.Err() != nil {
+		return 0, io.EOF
+	}
 	if len(c.pending) == 0 {
 		select {
 		case <-c.ctx.Done():

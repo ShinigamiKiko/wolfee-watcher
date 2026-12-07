@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"os"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -26,14 +27,17 @@ import (
 
 const Path = "/v1/forensics/terminal"
 
-type target struct{ ns, pod, uid, container, id string }
+type target struct {
+	ns, pod, uid, container, id string
+	cleanup                     bool
+}
 
 func parseTarget(q url.Values) (target, bool) {
-	t := target{q.Get("ns"), q.Get("pod"), q.Get("uid"), q.Get("container"), q.Get("containerId")}
+	t := target{ns: q.Get("ns"), pod: q.Get("pod"), uid: q.Get("uid"), container: q.Get("container"), id: q.Get("containerId")}
 	return t, len(validation.IsDNS1123Label(t.ns)) == 0 && len(validation.IsDNS1123Subdomain(t.pod)) == 0 && len(validation.IsDNS1123Label(t.container)) == 0 && t.uid != "" && len(t.uid) <= 128 && t.id != "" && len(t.id) <= 256
 }
 func (t target) matches(p *v1.Pod) bool {
-	if string(p.UID) != t.uid || p.DeletionTimestamp != nil || p.Status.Phase != v1.PodRunning {
+	if string(p.UID) != t.uid || (p.DeletionTimestamp != nil && !t.cleanup) || p.Status.Phase != v1.PodRunning {
 		return false
 	}
 	for _, c := range p.Status.ContainerStatuses {
@@ -163,7 +167,16 @@ func (s *Service) Drain(ctx context.Context) error {
 
 const protocol = "wolfee.terminal.v1"
 
-func (s *Service) Open(w http.ResponseWriter, r *http.Request, user string) {
+func BrowserOrigin(r *http.Request) bool {
+	origins := r.Header.Values("Origin")
+	if len(origins) != 1 {
+		return false
+	}
+	u, err := url.Parse(origins[0])
+	return err == nil && u.Scheme == "https" && strings.EqualFold(u.Host, r.Host) && u.User == nil && u.Path == "" && u.RawQuery == "" && u.Fragment == ""
+}
+
+func (s *Service) Open(w http.ResponseWriter, r *http.Request, user string, delegated bool) {
 	t, ok := parseTarget(r.URL.Query())
 	if !ok {
 		http.Error(w, "invalid live container", http.StatusBadRequest)
@@ -189,7 +202,9 @@ func (s *Service) Open(w http.ResponseWriter, r *http.Request, user string) {
 	}
 	// The outer gateway validates the browser Origin before routing. A paired edge
 	// receives an authenticated internal upgrade without an Origin header.
-	up := websocket.Upgrader{Subprotocols: []string{protocol}, CheckOrigin: func(*http.Request) bool { return true }, HandshakeTimeout: 5 * time.Second}
+	up := websocket.Upgrader{Subprotocols: []string{protocol}, CheckOrigin: func(req *http.Request) bool {
+		return BrowserOrigin(req) || (delegated && len(req.Header.Values("Origin")) == 0)
+	}, HandshakeTimeout: 5 * time.Second}
 	ws, err := up.Upgrade(w, r, nil)
 	if err != nil {
 		return
@@ -199,7 +214,6 @@ func (s *Service) Open(w http.ResponseWriter, r *http.Request, user string) {
 	defer cancel()
 	ch := newChannel(ctx, ws, cancel)
 	idle := time.AfterFunc(3*time.Minute, cancel)
-	defer idle.Stop()
 	stop := context.AfterFunc(ctx, func() { _ = ws.Close() })
 	defer stop()
 	go ch.read(cancel, idle)
@@ -211,7 +225,7 @@ func (s *Service) Open(w http.ResponseWriter, r *http.Request, user string) {
 	shell := ""
 	for _, candidate := range []string{"/bin/bash", "/bin/sh"} {
 		probe, done := context.WithTimeout(ctx, 4*time.Second)
-		err = backend.exec(probe, t, []string{candidate, "-c", ":"}, remotecommand.StreamOptions{Stdout: io.Discard, Stderr: io.Discard})
+		err = backend.exec(probe, t, fixedCommand(candidate, ":"), remotecommand.StreamOptions{Stdout: io.Discard, Stderr: io.Discard})
 		done()
 		if ctx.Err() != nil {
 			return

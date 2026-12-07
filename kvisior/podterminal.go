@@ -9,7 +9,6 @@ import (
 	"net/http/httputil"
 	"net/url"
 	"os"
-	"strings"
 	"time"
 
 	"github.com/wolfee-watcher/kvisior/internal/auth"
@@ -27,6 +26,7 @@ type terminalPeer struct {
 	Key string
 }
 type terminalGateway struct {
+	hub           bool
 	root          context.Context
 	auth          *auth.Manager
 	transport     http.RoundTripper
@@ -37,7 +37,7 @@ type terminalGateway struct {
 }
 
 func registerPodTerminal(ctx context.Context, mux *http.ServeMux, mgr *auth.Manager, fed *federation) func() {
-	g := &terminalGateway{root: ctx, auth: mgr, transport: fed.transport, local: podterminal.InCluster(),
+	g := &terminalGateway{hub: clusterctx.Hub(), root: ctx, auth: mgr, transport: fed.transport, local: podterminal.InCluster(),
 		key: os.Getenv("KVISIOR_TERMINAL_EDGE_KEY")}
 	if fed.st != nil {
 		g.lookupCluster = fed.st.ClusterEndpoint
@@ -75,11 +75,6 @@ func terminalEndpoint(p terminalPeer) (*url.URL, bool) {
 	return u, err == nil && u.Scheme == "https" && u.Hostname() != "" && u.User == nil && (u.Path == "" || u.Path == "/") && u.RawQuery == "" && u.Fragment == "" && len(p.Key) >= 32
 }
 
-func terminalOrigin(r *http.Request) bool {
-	origin, err := url.Parse(r.Header.Get("Origin"))
-	return err == nil && origin.Scheme == "https" && strings.EqualFold(origin.Host, r.Host) && origin.User == nil && origin.Path == "" && origin.RawQuery == "" && origin.Fragment == ""
-}
-
 func (g *terminalGateway) clusterEnabled(ctx context.Context, cluster string) bool {
 	if g.lookupCluster == nil {
 		return false
@@ -114,13 +109,13 @@ func (g *terminalGateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	var actor string
 	delegated := r.Header.Get(terminalKey) != ""
 	if delegated {
-		if clusterctx.Hub() || r.TLS == nil || cluster != clusterctx.Local() || len(g.key) < 32 || subtle.ConstantTimeCompare([]byte(g.key), []byte(r.Header.Get(terminalKey))) != 1 {
+		if g.hub || r.TLS == nil || cluster != clusterctx.Local() || len(g.key) < 32 || subtle.ConstantTimeCompare([]byte(g.key), []byte(r.Header.Get(terminalKey))) != 1 {
 			http.Error(w, "terminal delegation denied", http.StatusForbidden)
 			return
 		}
 		actor = r.Header.Get(terminalActor)
 	} else {
-		if stream && !terminalOrigin(r) {
+		if stream && !podterminal.BrowserOrigin(r) {
 			http.Error(w, "secure same-origin session required", http.StatusForbidden)
 			return
 		}
@@ -134,7 +129,7 @@ func (g *terminalGateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 	stop := context.AfterFunc(g.root, cancel)
 	defer stop()
-	hub := clusterctx.Hub()
+	hub := g.hub
 	if hub && !g.clusterEnabled(ctx, cluster) {
 		terminalUnavailable(w, stream)
 		return
@@ -178,7 +173,7 @@ func (g *terminalGateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		g.local.Containers(w, r.WithContext(ctx), actor)
 		return
 	}
-	g.local.Open(w, r.WithContext(ctx), actor)
+	g.local.Open(w, r.WithContext(ctx), actor, delegated)
 }
 
 func (g *terminalGateway) proxyToPeer(w http.ResponseWriter, r *http.Request, target *url.URL, key, actor string) {
