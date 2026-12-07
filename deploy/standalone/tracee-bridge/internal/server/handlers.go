@@ -223,34 +223,16 @@ func (s *Server) handleEventsQuery(w http.ResponseWriter, r *http.Request) {
 
 	ctx, cancel := context.WithTimeout(r.Context(), s.queryTimeout)
 	defer cancel()
-	type queryResult struct {
-		raw       [][]byte
-		truncated bool
-		err       error
-	}
-	resCh := make(chan queryResult, 1)
-	go func() {
-		raw, truncated, err := s.hub.GetWindowHistory(ctx, hours, limit, nsFilter, podFilter, containerFilter)
-		resCh <- queryResult{raw: raw, truncated: truncated, err: err}
-	}()
-
-	var (
-		rawEvents [][]byte
-		truncated bool
-	)
-	select {
-	case <-ctx.Done():
-		s.eventsRejected.Add(1)
-		s.queryTimeouts.Add(1)
-		http.Error(w, "query timeout", http.StatusGatewayTimeout)
-		return
-	case res := <-resCh:
-		if res.err != nil {
+	rawEvents, truncated, err := s.hub.GetWindowHistory(ctx, hours, limit, nsFilter, podFilter, containerFilter)
+	if err != nil {
+		if ctx.Err() != nil {
+			s.eventsRejected.Add(1)
+			s.queryTimeouts.Add(1)
+			http.Error(w, "query timeout", http.StatusGatewayTimeout)
+		} else {
 			http.Error(w, "history read failed", http.StatusInternalServerError)
-			return
 		}
-		rawEvents = res.raw
-		truncated = res.truncated
+		return
 	}
 
 	if len(rawEvents) == 0 {

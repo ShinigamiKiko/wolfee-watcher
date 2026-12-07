@@ -5,14 +5,16 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"github.com/wolfee-watcher/tracee-bridge/internal/hub"
-	"github.com/wolfee-watcher/tracee-bridge/internal/k8s"
-	"github.com/wolfee-watcher/tracee-bridge/internal/mapper"
 	"net/http/httptest"
 	"os"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/twmb/franz-go/pkg/kgo"
+	"github.com/wolfee-watcher/tracee-bridge/internal/hub"
+	"github.com/wolfee-watcher/tracee-bridge/internal/k8s"
+	"github.com/wolfee-watcher/tracee-bridge/internal/mapper"
 )
 
 func TestTraceeAcknowledgement(t *testing.T) {
@@ -88,5 +90,50 @@ func TestForensicKafkaDeliverySource(t *testing.T) {
 	if h.Passed() != 10100 {
 		t.Fatal(h.Passed())
 	}
-	t.Log("Kafka acknowledged 10,000 distinct inputs and one replay of 100.")
+	reader, err := kgo.NewClient(kgo.SeedBrokers(broker), kgo.ConsumeTopics(topic), kgo.ConsumeResetOffset(kgo.NewOffset().AtStart()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+	readCtx, stop := context.WithTimeout(ctx, 30*time.Second)
+	defer stop()
+	ids := make(map[int]string)
+	uniqueIDs := make(map[string]bool)
+	counts := make(map[int]int)
+	for received := 0; received < 10100; {
+		fetches := reader.PollFetches(readCtx)
+		if errs := fetches.Errors(); len(errs) != 0 {
+			t.Fatal(errs)
+		}
+		fetches.EachRecord(func(rec *kgo.Record) {
+			var ev mapper.UIEvent
+			if err := json.Unmarshal(rec.Value, &ev); err != nil {
+				t.Fatal(err)
+			}
+			if ev.PID < 1 || ev.PID > 10000 || ev.EventID == "" || ev.PodUID != "verify-uid" || ev.Node != "test-node" {
+				t.Fatalf("unexpected stored event: %+v", ev)
+			}
+			if id, seen := ids[ev.PID]; seen && id != ev.EventID {
+				t.Fatalf("PID %d changed event ID on retry", ev.PID)
+			}
+			ids[ev.PID] = ev.EventID
+			uniqueIDs[ev.EventID] = true
+			counts[ev.PID]++
+			received++
+		})
+	}
+	if len(uniqueIDs) != 10000 {
+		t.Fatalf("Kafka contained %d distinct event IDs", len(uniqueIDs))
+	}
+	for pid := 1; pid <= 10000; pid++ {
+		want := 1
+		if pid <= 100 {
+			want = 2
+		}
+		if counts[pid] != want {
+			t.Fatalf("PID %d appeared %d times, want %d", pid, counts[pid], want)
+		}
+	}
+	t.Log("Read 10,000 distinct event IDs and the expected 100 replay records from Kafka.")
+
 }

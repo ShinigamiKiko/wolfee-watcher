@@ -2,10 +2,11 @@ package hub
 
 import (
 	"context"
+	"errors"
+	"github.com/twmb/franz-go/pkg/kerr"
 	"log"
 	"log/slog"
 	"os"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -28,6 +29,7 @@ type Hub struct {
 	mu             sync.RWMutex
 	clients        map[*client]struct{}
 	memHistory     [][]byte
+	historyStart   int
 	ctx            context.Context
 	producer       *kgo.Client
 	produceRecords func(context.Context, ...*kgo.Record) error
@@ -98,23 +100,13 @@ func New(ctx context.Context, brokers []string, topic string, pgDSN string) *Hub
 		"topic", topic,
 		"required_acks", "all_isr")
 
-	go func() {
-		ctxC, cancel := context.WithTimeout(ctx, 10*time.Second)
-		defer cancel()
-		adm := kadm.NewClient(producer)
-		partitions := int32(envInt("KAFKA_TOPIC_PARTITIONS", 6))
-		replicas := int16(envInt("KAFKA_TOPIC_REPLICATION", -1))
-		if _, err := adm.CreateTopic(ctxC, partitions, replicas, nil, topic); err != nil {
-			if !strings.Contains(err.Error(), "TOPIC_ALREADY_EXISTS") {
-				slog.Warn("kafka_topic_ensure_failed",
-					"component", "tracee-bridge/hub",
-					"topic", topic,
-					"partitions", partitions,
-					"replication_factor", replicas,
-					"error", err)
-			}
-		}
-	}()
+	partitions := int32(envInt("KAFKA_TOPIC_PARTITIONS", 6))
+	replicas := int16(envInt("KAFKA_TOPIC_REPLICATION", -1))
+	adm := kadm.NewClient(producer)
+	go ensureTopic(ctx, adm, topic, partitions, replicas)
+	if pgDSN != "" && os.Getenv("DELIVERY_SPOOL_DIR") != "" {
+		go ensureTopic(ctx, adm, topic+"-quarantine", partitions, replicas)
+	}
 
 	sseConsumer, err := kgo.NewClient(
 		kgo.SeedBrokers(brokers...),
@@ -158,4 +150,24 @@ func New(ctx context.Context, brokers []string, topic string, pgDSN string) *Hub
 	slog.Info("postgres_pool_configured", "component", "tracee-bridge/hub")
 
 	return h
+}
+
+func ensureTopic(ctx context.Context, adm *kadm.Client, topic string, partitions int32, replicas int16) {
+	for ctx.Err() == nil {
+		attempt, cancel := context.WithTimeout(ctx, 10*time.Second)
+		_, err := adm.CreateTopic(attempt, partitions, replicas, nil, topic)
+		cancel()
+		if err == nil || errors.Is(err, kerr.TopicAlreadyExists) {
+			return
+		}
+		if ctx.Err() != nil {
+			return
+		}
+		slog.Warn("kafka_topic_ensure_failed", "topic", topic, "partitions", partitions, "replication_factor", replicas, "error", err)
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(30 * time.Second):
+		}
+	}
 }
