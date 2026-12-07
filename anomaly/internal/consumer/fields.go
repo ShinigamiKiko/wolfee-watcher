@@ -1,8 +1,8 @@
 package consumer
 
 import (
+	"net/netip"
 	"strconv"
-	"strings"
 )
 
 func clone(base *AnomalyEvent) *AnomalyEvent {
@@ -17,79 +17,59 @@ func strVal(m map[string]any, k string) string {
 	return ""
 }
 
-func extractIP(ev map[string]any) string {
-	if ip := addrFieldIP(ev); ip != "" {
-		return ip
-	}
-	if cmdline, _ := ev["cmdline"].(string); cmdline != "" {
-		if parseIPFromAddr(cmdline) != "" {
-			return cmdline
-		}
-	}
-	return ""
-}
-
-func extractPort(ev map[string]any) uint32 {
+func endpoint(ev map[string]any) (string, uint32) {
 	args, _ := ev["args"].(map[string]any)
-	if args != nil {
-		for _, key := range []string{"addr", "address", "sockaddr"} {
-			addr, _ := args[key].(map[string]any)
-			if addr == nil {
-				continue
-			}
-			switch v := addr["sin_port"].(type) {
-			case string:
-				if p, err := strconv.ParseUint(v, 10, 16); err == nil && p > 0 {
-					return uint32(p)
-				}
-			case float64:
-				if v > 0 && v <= 65535 {
-					return uint32(v)
-				}
-			}
-		}
-	}
-	return 0
-}
-
-func addrFieldIP(ev map[string]any) string {
-	args, _ := ev["args"].(map[string]any)
-	if args == nil {
-		return ""
-	}
+	var ip string
+	var port uint32
 	for _, key := range []string{"addr", "address", "sockaddr"} {
 		addr, _ := args[key].(map[string]any)
 		if addr == nil {
 			continue
 		}
-
-		if ip, ok := addr["sin_addr"].(string); ok && ip != "" {
-			return ip
+		for _, field := range []string{"sin_addr", "sin6_addr"} {
+			if parsed, err := netip.ParseAddr(strVal(addr, field)); err == nil {
+				ip = parsed.String()
+				break
+			}
 		}
-		if ip, ok := addr["sin6_addr"].(string); ok && ip != "" {
-			return ip
+		for _, field := range []string{"sin_port", "sin6_port"} {
+			switch v := addr[field].(type) {
+			case string:
+				if n, err := strconv.ParseUint(v, 10, 16); err == nil {
+					port = uint32(n)
+				}
+			case float64:
+				if v >= 0 && v <= 65535 && v == float64(uint32(v)) {
+					port = uint32(v)
+				}
+			}
+			if port != 0 {
+				break
+			}
+		}
+		if ip != "" || port != 0 {
+			break
 		}
 	}
-	return ""
+	if ip != "" && port != 0 {
+		return ip, port
+	}
+	fallbackIP, fallbackPort := parseEndpoint(strVal(ev, "cmdline"))
+	if ip == "" {
+		ip = fallbackIP
+	}
+	if port == 0 && ip == fallbackIP {
+		port = fallbackPort
+	}
+	return ip, port
 }
 
-func parseIPFromAddr(addr string) string {
-	if addr == "" {
-		return ""
+func parseEndpoint(value string) (string, uint32) {
+	if ep, err := netip.ParseAddrPort(value); err == nil {
+		return ep.Addr().String(), uint32(ep.Port())
 	}
-	if addr[0] == '[' {
-		if end := strings.Index(addr, "]"); end > 0 {
-			return addr[1:end]
-		}
+	if ip, err := netip.ParseAddr(value); err == nil {
+		return ip.String(), 0
 	}
-	if idx := strings.LastIndex(addr, ":"); idx > 0 {
-		ip := addr[:idx]
-		if strings.Count(ip, ".") == 3 || strings.Contains(ip, ":") {
-			return ip
-		}
-	}
-	if strings.Count(addr, ".") == 3 {
-		return addr
-	}
-	return ""
+	return "", 0
 }

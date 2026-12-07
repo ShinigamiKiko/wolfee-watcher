@@ -1,0 +1,128 @@
+package consumer
+
+import (
+	"context"
+	"encoding/json"
+	"os"
+	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/twmb/franz-go/pkg/kgo"
+	"github.com/wolfee-watcher/anomaly-detector/internal/broadcast"
+)
+
+// Keep temporary tables on a single session for isolation from other consumers.
+func testDB(t *testing.T) (context.Context, *pgxpool.Pool) {
+	t.Helper()
+	dsn := os.Getenv("ANOMALY_TEST_DSN")
+	if dsn == "" {
+		t.Skip("set ANOMALY_TEST_DSN to a disposable database migrated by central")
+	}
+	t.Setenv("CLUSTER_ID", "default")
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	t.Cleanup(cancel)
+	cfg, err := pgxpool.ParseConfig(dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.MaxConns = 1
+	pool, err := pgxpool.NewWithConfig(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(pool.Close)
+	return ctx, pool
+}
+
+func TestAnomalyDeliveryReplay(t *testing.T) {
+	ctx, pool := testDB(t)
+	exec := func(sql string, args ...any) {
+		t.Helper()
+		if _, err := pool.Exec(ctx, sql, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	exec("CREATE TEMP TABLE anomaly_events (LIKE public.anomaly_events INCLUDING ALL)")
+	exec("CREATE TEMP TABLE alerts (LIKE public.alerts INCLUDING ALL)")
+	exec("CREATE TEMP SEQUENCE alert_attempt")
+	exec(`CREATE FUNCTION pg_temp.fail_first_alert() RETURNS trigger LANGUAGE plpgsql AS $$
+	BEGIN IF nextval('pg_temp.alert_attempt')=1 THEN RAISE EXCEPTION 'transient alert failure'; END IF; RETURN NEW; END $$`)
+	exec("CREATE TRIGGER fail_first BEFORE INSERT ON alerts FOR EACH ROW EXECUTE FUNCTION pg_temp.fail_first_alert()")
+	c := testConsumer()
+	defer c.recon.Stop()
+	c.pool = pool
+	c.bcast = broadcast.New()
+	c.recordMemfd("src", "sample", "7")
+	r := &kgo.Record{Topic: "events", Partition: 0, Offset: 10, Value: event(map[string]any{"namespace": "src", "pod": "sample", "pid": "7", "syscall": "execve"})}
+	if err := c.persistRecord(ctx, r); err != nil {
+		t.Fatal(err)
+	}
+	if got := c.emitFailures.Load(); got != 1 {
+		t.Fatalf("expected one retry, got %d", got)
+	}
+	assertCounts := func(want int) {
+		t.Helper()
+		var events, alerts, linked int
+		err := pool.QueryRow(ctx, `SELECT (SELECT count(*) FROM anomaly_events),(SELECT count(*) FROM alerts),
+		 (SELECT count(*) FROM anomaly_events e JOIN alerts a ON a.cluster_id=e.cluster_id AND a.data->>'id'=e.id::text AND a.rule_name=e.kind)`).Scan(&events, &alerts, &linked)
+		if err != nil || events != want || alerts != want || linked != want {
+			t.Fatalf("events=%d alerts=%d linked=%d want=%d err=%v", events, alerts, linked, want, err)
+		}
+	}
+	assertCounts(1)
+	a := &AnomalyEvent{Ts: time.Now().UTC(), Kind: KindFilelessExec, SrcPod: "sample"}
+	if err := c.emit(ctx, a, r); err != nil {
+		t.Fatal(err)
+	}
+	assertCounts(1)
+
+	// A pre-upgrade record once had two results. Replay them in reversed order.
+	r.Offset++
+	old := &AnomalyEvent{Ts: time.Now().UTC(), Kind: KindPolicyBlocked, SrcPod: "sample"}
+	raw, err := json.Marshal(old)
+	if err != nil {
+		t.Fatal(err)
+	}
+	exec(`INSERT INTO anomaly_events(ts,kind,data,ext_id) VALUES($1,$2,$3,'0:11:0')`, old.Ts, string(old.Kind), raw)
+	other := &AnomalyEvent{Ts: old.Ts, Kind: KindSuspiciousPort}
+	for _, e := range []*AnomalyEvent{other, old, old, other} {
+		if err := c.emit(ctx, e, r); err != nil {
+			t.Fatal(err)
+		}
+	}
+	assertCounts(3)
+
+	// When an existing positional row already has an alert, adoption preserves it.
+	exec(`UPDATE anomaly_events SET ext_id='0:11:1' WHERE ext_id='events:0:11:suspicious_port'`)
+	if err := c.emit(ctx, other, r); err != nil {
+		t.Fatal(err)
+	}
+	assertCounts(3)
+}
+
+func TestTrapRefreshKeepsLastCompleteSnapshot(t *testing.T) {
+	ctx, pool := testDB(t)
+	// An invalid row occurs after a valid one. Neither may replace the old snapshot.
+	_, err := pool.Exec(ctx, `CREATE TEMP TABLE honeypots AS SELECT 'default'::text cluster_id, 'first'::text id,
+ 'ns'::text namespace, 'name'::text name, 'svc'::text service, 'kind'::text kind, 1 port, 1 target_port,
+ '10.0.0.1'::text cluster_ip, '{}'::jsonb selector`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, "INSERT INTO honeypots SELECT cluster_id,NULL,namespace,name,service,kind,port,target_port,cluster_ip,selector FROM honeypots"); err != nil {
+		t.Fatal(err)
+	}
+	index := newTrapIndex(pool)
+	index.list = []trap{{ID: "old"}}
+	if got := index.load(ctx); len(got) != 1 || got[0].ID != "old" {
+		t.Fatalf("partial refresh: %v", got)
+	}
+	if _, err := pool.Exec(ctx, "TRUNCATE honeypots"); err != nil {
+		t.Fatal(err)
+	}
+	index.at = time.Time{}
+	if got := index.load(ctx); len(got) != 0 {
+		t.Fatalf("empty registry: %v", got)
+	}
+}

@@ -56,14 +56,7 @@ func (t *trapIndex) load(ctx context.Context) []trap {
 		`SELECT id, namespace, name, service, kind, port, target_port, cluster_ip, selector
 		   FROM honeypots WHERE cluster_id = $1`, mtls.ClusterID())
 	if err != nil {
-		t.mu.Lock()
-		t.at = time.Now()
-		if t.warns < 3 {
-			slog.Error("honeypot_registry_read_failed", "component", "anomaly-detector/honeypots", "error", err)
-			t.warns++
-		}
-		t.mu.Unlock()
-		return list
+		return t.refreshFailed(err)
 	}
 	defer rows.Close()
 	var out []trap
@@ -72,17 +65,35 @@ func (t *trapIndex) load(ctx context.Context) []trap {
 		var port, target int32
 		var sel []byte
 		if err := rows.Scan(&tr.ID, &tr.Namespace, &tr.Name, &tr.Service, &tr.Kind, &port, &target, &tr.ClusterIP, &sel); err != nil {
-			continue
+			return t.refreshFailed(err)
 		}
 		tr.Port, tr.TargetPort = uint32(port), uint32(target)
-		_ = json.Unmarshal(sel, &tr.Selector)
+		if len(sel) > 0 {
+			if err := json.Unmarshal(sel, &tr.Selector); err != nil {
+				return t.refreshFailed(err)
+			}
+		}
 		out = append(out, tr)
+	}
+	if err := rows.Err(); err != nil {
+		return t.refreshFailed(err)
 	}
 	t.mu.Lock()
 	t.list = out
 	t.at = time.Now()
 	t.mu.Unlock()
 	return out
+}
+
+func (t *trapIndex) refreshFailed(err error) []trap {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.at = time.Now()
+	if t.warns < 3 {
+		slog.Error("honeypot_registry_read_failed", "component", "anomaly-detector/honeypots", "error", err)
+		t.warns++
+	}
+	return t.list
 }
 
 func (c *Consumer) matchTrap(ctx context.Context, dstIP string, dstPort uint32) (trap, bool) {
@@ -148,7 +159,8 @@ func (c *Consumer) honeypotProbe(ev map[string]any, base *AnomalyEvent, tr trap,
 	a.SrcPID = anyString(ev["pid"])
 	a.SrcUID = anyString(ev["uid"])
 	a.SrcCmdline = strVal(ev, "execpath")
-	if cmd := strVal(ev, "cmdline"); cmd != "" && cmd != dstIP && parseIPFromAddr(cmd) == "" {
+	cmd := strVal(ev, "cmdline")
+	if ip, _ := parseEndpoint(cmd); cmd != "" && ip == "" {
 		a.SrcCmdline = cmd
 	}
 	a.Detail = fmt.Sprintf("connect to honeypot %s/%s (%s) from %s", tr.Namespace, tr.Name, tr.Service, base.SrcProcess)

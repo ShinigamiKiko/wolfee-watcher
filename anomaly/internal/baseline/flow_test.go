@@ -4,6 +4,8 @@ import (
 	"context"
 	"testing"
 	"time"
+
+	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 func extEgress(dep, dstIP string, port uint32) ConnIndicator {
@@ -43,5 +45,30 @@ func TestUserLockEnforcesBeforeObservationEnds(t *testing.T) {
 
 	if got := s.ProcessFlowUpdate(ctx, extEgress("api", "198.51.100.9", 443)); got != ResultAnomaly {
 		t.Fatalf("unseen destination after early lock: got %v, want anomaly", got)
+	}
+}
+
+func TestDirtyBaselineSurvivesFailedFlush(t *testing.T) {
+	ctx := context.Background()
+	// A cancelled flush must retain the key even when no further mutation occurs.
+	pool, err := pgxpool.New(ctx, "host=/tmp/anomaly-test-unused")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Close()
+	store := New(ctx, nil, time.Hour)
+	store.pool = pool
+	store.baselines["ns/api"] = &BaselineInfo{Namespace: "ns", DeploymentName: "api", UserLocked: true}
+	store.dirty["ns/api"] = struct{}{}
+	cancelled, cancel := context.WithCancel(ctx)
+	cancel()
+	store.flushDirty(cancelled)
+	if _, ok := store.dirty["ns/api"]; !ok {
+		t.Fatal("failed baseline was discarded")
+	}
+	select {
+	case <-store.notify:
+	default:
+		t.Fatal("retry not scheduled")
 	}
 }
