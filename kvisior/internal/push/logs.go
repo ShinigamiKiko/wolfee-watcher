@@ -158,7 +158,7 @@ func (h *Handler) HandleLogFileOffset(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if h.store == nil {
-		http.Error(w, "store unavailable", 503)
+		http.Error(w, "store unavailable", http.StatusServiceUnavailable)
 		return
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
@@ -182,7 +182,7 @@ func (h *Handler) HandleLogFile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if h.store == nil {
-		http.Error(w, "store unavailable", 503)
+		http.Error(w, "store unavailable", http.StatusServiceUnavailable)
 		return
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
