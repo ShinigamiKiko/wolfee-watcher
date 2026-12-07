@@ -1,8 +1,11 @@
 function mode(action) {
   switch (typeof action === 'string' && action.toLowerCase()) {
-    case 'enforce': return 'Deny';
-    case 'audit': return 'Audit';
-    default: return 'Unknown';
+    case 'enforce':
+      return 'Deny';
+    case 'audit':
+      return 'Audit';
+    default:
+      return 'Unknown';
   }
 }
 
