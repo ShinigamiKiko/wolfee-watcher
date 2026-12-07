@@ -48,7 +48,7 @@ func TestDeleteManaged(t *testing.T) {
 				tc.change(&pair, &seen)
 			}
 			f := fake.NewSimpleClientset(pair.Policy, pair.Binding)
-			f.PrependReactor("delete", "validatingadmissionpolicies", func(action ktesting.Action) (bool, runtime.Object, error) {
+			f.PrependReactor("delete", "validatingadmissionpolicybindings", func(action ktesting.Action) (bool, runtime.Object, error) {
 				opts := action.(ktesting.DeleteAction).GetDeleteOptions()
 				return len(opts.DryRun) > 0, nil, nil
 			})
@@ -120,6 +120,32 @@ func TestBindingDeleteFailurePreservesPolicy(t *testing.T) {
 	f.PrependReactor("delete", "validatingadmissionpolicybindings", func(ktesting.Action) (bool, runtime.Object, error) { return true, nil, changed })
 	c := Client{admissions: f.AdmissionregistrationV1()}
 	if err := c.deleteManaged(context.Background(), "managed", policyVersion{"current", "10"}); !errors.Is(err, changed) {
+		t.Fatal(err)
+	}
+}
+
+func TestRejectedPolicyDeleteKeepsEnforcement(t *testing.T) {
+	pair, err := Build(Selection{Name: "managed", Namespace: "blue", Mode: "Deny", Rules: []string{"privileged"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pair.Policy.UID, pair.Policy.ResourceVersion = "current", "10"
+	pair.Binding.OwnerReferences = []meta.OwnerReference{{APIVersion: apiVersion, Kind: "ValidatingAdmissionPolicy", Name: pair.Policy.Name, UID: pair.Policy.UID}}
+	f := fake.NewSimpleClientset(pair.Policy, pair.Binding)
+	f.PrependReactor("delete", "validatingadmissionpolicybindings", func(a ktesting.Action) (bool, runtime.Object, error) {
+		if len(a.(ktesting.DeleteAction).GetDeleteOptions().DryRun) == 0 {
+			t.Fatal("removed enforcement before policy deletion")
+		}
+		return true, nil, nil
+	})
+	f.PrependReactor("delete", "validatingadmissionpolicies", func(ktesting.Action) (bool, runtime.Object, error) {
+		return true, nil, conflict("managed", "policy changed")
+	})
+	c := Client{admissions: f.AdmissionregistrationV1()}
+	if err := c.deleteManaged(context.Background(), "managed", policyVersion{"current", "10"}); !apierrors.IsConflict(err) {
+		t.Fatal(err)
+	}
+	if _, err := f.AdmissionregistrationV1().ValidatingAdmissionPolicyBindings().Get(context.Background(), "managed", meta.GetOptions{}); err != nil {
 		t.Fatal(err)
 	}
 }

@@ -1,3 +1,4 @@
+import { kyvernoMode } from './kyvernoMode.js';
 import catalog from '../../../internal/blockpolicy/catalog.json';
 import legacyMessages from '../../../internal/blockpolicy/legacy-messages.json';
 import { dump, loadAll, JSON_SCHEMA } from 'js-yaml';
@@ -111,30 +112,12 @@ export function kyRow(doc, imported = false) {
   if (doc.metadata.namespace != null && typeof doc.metadata.namespace !== 'string')
     throw Error('Invalid namespace name.');
   const ns = doc.kind === 'Policy' ? doc.metadata.namespace || 'default' : '*';
-  const modes = new Set();
-  for (const rule of doc.spec.rules) {
-    const checks = rule.validate ? [rule.validate] : rule.verifyImages;
-    if (!Array.isArray(checks) || !checks.length) {
-      modes.add(checks ? 'Unknown' : 'Observe');
-      continue;
-    }
-    for (const check of checks) {
-      if (check?.failureActionOverrides?.length || doc.spec.validationFailureActionOverrides?.length) {
-        modes.add('Mixed');
-      } else {
-        const action = check?.failureAction || doc.spec.validationFailureAction || 'Audit';
-        const normalized = typeof action === 'string' ? action.toLowerCase() : '';
-        modes.add(normalized === 'enforce' ? 'Deny' : normalized === 'audit' ? 'Audit' : 'Unknown');
-      }
-    }
-  }
   return {
     id: [imported ? 'ky-file' : 'ky', doc.kind, ns, doc.metadata.name].join(':'),
     name: doc.metadata.name,
     source: 'ky',
     scope: ns === '*' ? 'all(cluster)' : 'ns/' + ns,
-    mode: !modes.size ? 'Observe' : modes.size === 1 ? [...modes][0] : 'Mixed',
-    blocking: modes.has('Deny'),
+    ...kyvernoMode(doc.spec),
     docs: [doc],
     imported,
   };

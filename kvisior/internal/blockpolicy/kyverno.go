@@ -1,6 +1,10 @@
 package blockpolicy
 
-import "k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+import (
+	"strings"
+
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+)
 
 // The viewer projection is an allowlist. Kyverno rule bodies and metadata can contain arbitrary Secret data.
 func kyvernoSummary(src unstructured.Unstructured) unstructured.Unstructured {
@@ -14,7 +18,18 @@ func kyvernoSummary(src unstructured.Unstructured) unstructured.Unstructured {
 			out[action] = v
 		}
 		if v, ok := in[overrides].([]any); ok && len(v) > 0 {
-			out[overrides] = []any{map[string]any{}}
+			var actions []any
+			for _, entry := range v {
+				override, _ := entry.(map[string]any)
+				action, _ := override["action"].(string)
+				switch strings.ToLower(action) {
+				case "audit", "enforce":
+					actions = append(actions, map[string]any{"action": action})
+				default:
+					actions = append(actions, map[string]any{})
+				}
+			}
+			out[overrides] = actions
 		}
 	}
 	spec, _, _ := unstructured.NestedMap(src.Object, "spec")

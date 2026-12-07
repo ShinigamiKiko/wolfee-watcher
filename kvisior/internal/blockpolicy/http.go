@@ -34,15 +34,7 @@ func InCluster() *Handler {
 	return &Handler{Client: c, Unavailable: err}
 }
 func loadKubeconfig(path string) (*rest.Config, error) {
-	paths := filepath.SplitList(path)
-	for _, file := range paths {
-		if file != "" {
-			if _, err := os.Stat(file); err != nil {
-				return nil, err
-			}
-		}
-	}
-	rules := &clientcmd.ClientConfigLoadingRules{Precedence: paths}
+	rules := &clientcmd.ClientConfigLoadingRules{Precedence: filepath.SplitList(path)}
 	config, err := rules.Load()
 	if err != nil {
 		return nil, err

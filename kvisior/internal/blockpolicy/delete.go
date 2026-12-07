@@ -97,23 +97,34 @@ func (c *Client) deleteManaged(ctx context.Context, name string, seen policyVers
 	}
 	orphan := meta.DeletePropagationOrphan
 	opts := meta.DeleteOptions{PropagationPolicy: &orphan, Preconditions: &meta.Preconditions{UID: &seen.UID, ResourceVersion: &seen.ResourceVersion}}
-	if binding != nil {
-		// Check policy authorization and admission before removing its enforcement binding.
-		probe := opts
-		probe.DryRun = []string{meta.DryRunAll}
-		if err := ps.Delete(ctx, name, probe); err != nil {
-			return err
-		}
-		err := c.admissions.ValidatingAdmissionPolicyBindings().Delete(ctx, name, meta.DeleteOptions{Preconditions: &meta.Preconditions{UID: &binding.UID, ResourceVersion: &binding.ResourceVersion}})
-		if err != nil {
-			return err
-		}
+	if binding == nil {
+		return ps.Delete(ctx, name, opts)
 	}
-	if err := ps.Delete(ctx, name, opts); err != nil {
-		if binding != nil {
-			return fmt.Errorf("binding deletion requested, but policy deletion failed. Refresh and retry: %w", err)
-		}
+	bs := c.admissions.ValidatingAdmissionPolicyBindings()
+	bindingOpts := meta.DeleteOptions{PropagationPolicy: &orphan, Preconditions: &meta.Preconditions{UID: &binding.UID, ResourceVersion: &binding.ResourceVersion}}
+	probe := bindingOpts
+	probe.DryRun = []string{meta.DryRunAll}
+	if err := bs.Delete(ctx, name, probe); err != nil {
 		return err
+	}
+	// The policy's real delete must succeed while its enforcement binding is intact.
+	if err := ps.Delete(ctx, name, opts); err != nil {
+		return err
+	}
+	// The orphan controller can remove our owner reference and advance the version.
+	current, err := bs.Get(ctx, name, meta.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("policy deletion accepted; check the remaining binding: %w", err)
+	}
+	if current.UID != binding.UID || !sameBinding(current, binding) || (len(current.OwnerReferences) != 0 && (len(current.OwnerReferences) != 1 || !ownedBy(current, p))) {
+		return conflict(name, "Policy deletion accepted. The binding changed and requires review.")
+	}
+	bindingOpts.Preconditions.ResourceVersion = &current.ResourceVersion
+	if err := bs.Delete(ctx, name, bindingOpts); err != nil && !apierrors.IsNotFound(err) {
+		return fmt.Errorf("policy deletion accepted; check the remaining binding: %w", err)
 	}
 	return nil
 }

@@ -149,12 +149,12 @@ func (c *Client) Create(ctx context.Context, p Pair) (Pair, error) {
 		if apierrors.IsAlreadyExists(err) {
 			bound, err = bs.Get(ctx, name, meta.GetOptions{})
 		}
-		if err == nil && (bound.DeletionTimestamp != nil || len(bound.OwnerReferences) != 1 || !ownedBy(bound, current) || !sameBinding(bound, p.Binding)) {
-			return Pair{}, conflict(name, "the existing binding has a different configuration")
-		}
 	}
 	if err != nil {
 		return Pair{}, fmt.Errorf("policy saved but binding not confirmed. Retry creation: %w", err)
+	}
+	if bound.DeletionTimestamp != nil || len(bound.OwnerReferences) != 1 || !ownedBy(bound, current) || !sameBinding(bound, p.Binding) {
+		return Pair{}, conflict(name, "the binding is being deleted or has a different configuration")
 	}
 	latest, err := ps.Get(ctx, name, meta.GetOptions{})
 	if apierrors.IsNotFound(err) {

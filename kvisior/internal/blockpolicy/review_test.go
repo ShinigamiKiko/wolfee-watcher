@@ -100,7 +100,7 @@ func TestRetryTerminatingPair(t *testing.T) {
 
 func TestKyvernoViewerProjection(t *testing.T) {
 	var src unstructured.Unstructured
-	if err := json.Unmarshal([]byte(`{"apiVersion":"kyverno.io/v1","kind":"ClusterPolicy","metadata":{"name":"example","annotations":{"note":"private-marker"}},"spec":{"rules":[{"name":"generated","generate":{"kind":"Secret","data":{"stringData":{"key":"private-marker"}}}},{"name":"validate","validate":{"failureAction":"Enforce","message":"private-marker"}},{"name":"verify","verifyImages":[{"failureAction":"Audit","attestors":["private-marker"]},{"failureAction":"Enforce"}]}]}}`), &src); err != nil {
+	if err := json.Unmarshal([]byte(`{"apiVersion":"kyverno.io/v1","kind":"ClusterPolicy","metadata":{"name":"example","annotations":{"note":"private-marker"}},"spec":{"rules":[{"name":"generated","generate":{"kind":"Secret","data":{"stringData":{"key":"private-marker"}}}},{"name":"validate","validate":{"failureAction":"Enforce","failureActionOverrides":[{"action":"Audit","namespaces":["private-marker"]}],"message":"private-marker"}},{"name":"verify","verifyImages":[{"failureAction":"Audit","attestors":["private-marker"]},{"failureAction":"Enforce"}]}]}}`), &src); err != nil {
 		t.Fatal(err)
 	}
 	out := kyvernoSummary(src)
@@ -108,7 +108,7 @@ func TestKyvernoViewerProjection(t *testing.T) {
 	if !strings.Contains(string(raw), `"verifyImages":[{"failureAction":"Audit"},{"failureAction":"Enforce"}]`) {
 		t.Fatalf("missing image verification actions: %s", raw)
 	}
-	if err != nil || strings.Contains(string(raw), "private-marker") || !strings.Contains(string(raw), "Enforce") || out.GetName() != "example" {
+	if !strings.Contains(string(raw), `"failureActionOverrides":[{"action":"Audit"}]`) || err != nil || strings.Contains(string(raw), "private-marker") || !strings.Contains(string(raw), "Enforce") || out.GetName() != "example" {
 		t.Fatalf("projection %s %v", raw, err)
 	}
 }
@@ -167,7 +167,18 @@ func TestScopedPolicyCompatibility(t *testing.T) {
 				t.Fatal("legacy retry attempted a write")
 			}
 		}
-
+		now := meta.Now()
+		old.Binding.DeletionTimestamp = &now
+		f = fake.NewSimpleClientset(old.Policy, old.Binding)
+		c = Client{admissions: f.AdmissionregistrationV1()}
+		if _, err := c.Create(context.Background(), want); !apierrors.IsConflict(err) {
+			t.Fatalf("terminating legacy binding: %v", err)
+		}
+		for _, action := range f.Actions() {
+			if action.GetVerb() != "get" && action.GetVerb() != "list" {
+				t.Fatalf("unexpected action: %s", action.GetVerb())
+			}
+		}
 	}
 }
 
@@ -239,7 +250,17 @@ func TestLoadExplicitKubeconfigs(t *testing.T) {
 	if cfg.Host != "https://example.test" {
 		t.Fatal(cfg.Host)
 	}
-	if _, err = loadKubeconfig(paths + string(os.PathListSeparator) + filepath.Join(dir, "missing")); err == nil {
-		t.Fatal("missing explicit file accepted")
+	missing := filepath.Join(dir, "missing")
+	bad := filepath.Join(dir, "malformed")
+	if err := os.WriteFile(bad, []byte("clusters: ["), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if cfg, err := loadKubeconfig(missing + string(os.PathListSeparator) + paths); err != nil || cfg.Host != "https://example.test" {
+		t.Fatalf("valid list with missing entry: %v", err)
+	}
+	for _, unusable := range []string{missing, contexts, paths + string(os.PathListSeparator) + bad} {
+		if _, err := loadKubeconfig(unusable); err == nil {
+			t.Fatal("accepted unusable configuration:", unusable)
+		}
 	}
 }
