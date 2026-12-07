@@ -406,3 +406,12 @@ func TestTailDeliversAsSoonAsTheReceiverIsBack(t *testing.T) {
 		time.Sleep(20 * time.Millisecond)
 	}
 }
+
+func TestDryRunWithMalformedUnrelatedQuery(t *testing.T) {
+	if !dryRun("/apis/example?dryRun=All&other=%ZZ") {
+		t.Fatal("dropped valid dryRun option")
+	}
+	if dryRun("/apis/example?dryRun=%ZZ") {
+		t.Fatal("accepted malformed dryRun option")
+	}
+}

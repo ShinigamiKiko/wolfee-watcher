@@ -190,6 +190,35 @@ func NewLogForwarder(pushURL, secret string, transport http.RoundTripper) *Kvisi
 	return newForwarder("kvisior-fwd/audit-log", pushURL, pathAuditLog, "records", secret, transport)
 }
 
+const maxDeliveryItems = 512
+const maxDeliveryBytes = 2 << 20
+
+// SendBatch makes one delivery decision. The log reader owns splitting and
+// checkpointing, so it must never receive an error after a partial success.
+func (f *KvisiorForwarder) SendBatch(ctx context.Context, items []json.RawMessage) error {
+	if f == nil {
+		return fmt.Errorf("audit forwarder is not configured")
+	}
+	if len(items) == 0 {
+		return nil
+	}
+	size := 0
+	for _, item := range items {
+		size += len(item) + 1
+	}
+	if len(items) > maxDeliveryItems || size > maxDeliveryBytes {
+		return fmt.Errorf("%w: batch too large", ErrPermanent)
+	}
+	switch result := f.deliverBatch(ctx, [][]json.RawMessage{items}); result {
+	case alertspkg.DeliveryOK:
+		return nil
+	case alertspkg.DeliveryPermanent:
+		return ErrPermanent
+	default:
+		return fmt.Errorf("audit delivery: %s", result)
+	}
+}
+
 func (f *KvisiorForwarder) Send(ctx context.Context, items []json.RawMessage) error {
 	if f == nil {
 		return fmt.Errorf("audit forwarder is not configured")
@@ -199,8 +228,8 @@ func (f *KvisiorForwarder) Send(ctx context.Context, items []json.RawMessage) er
 	}
 	for start := 0; start < len(items); {
 		end, size := start, 0
-		for end < len(items) && end-start < 512 {
-			if size+len(items[end])+1 > 2<<20 {
+		for end < len(items) && end-start < maxDeliveryItems {
+			if size+len(items[end])+1 > maxDeliveryBytes {
 				break
 			}
 			size += len(items[end]) + 1
@@ -209,12 +238,8 @@ func (f *KvisiorForwarder) Send(ctx context.Context, items []json.RawMessage) er
 		if end == start {
 			return fmt.Errorf("%w: record too large", ErrPermanent)
 		}
-		switch result := f.deliverBatch(ctx, [][]json.RawMessage{items[start:end]}); result {
-		case alertspkg.DeliveryOK:
-		case alertspkg.DeliveryPermanent:
-			return ErrPermanent
-		default:
-			return fmt.Errorf("audit delivery: %s", result)
+		if err := f.SendBatch(ctx, items[start:end]); err != nil {
+			return err
 		}
 		start = end
 	}

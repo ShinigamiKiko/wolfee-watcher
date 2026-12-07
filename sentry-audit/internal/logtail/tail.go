@@ -72,9 +72,9 @@ type backlog struct {
 }
 
 type checkpoint struct {
-	Inode  uint64 `json:"inode"`
-	Offset int64  `json:"offset"`
-	Mtime  int64  `json:"mtime,omitempty"`
+	Inode uint64 `json:"inode"`
+	cursor
+	Mtime int64 `json:"mtime,omitempty"`
 }
 
 type logFile struct {
@@ -94,19 +94,22 @@ type Tailer struct {
 
 	PollInterval time.Duration
 
-	file       *os.File
-	reader     *bufio.Reader
-	line       []byte
-	inode      uint64
-	offset     int64
-	committed  int64
-	pending    []Record
-	pendingEnd int64
-	saved      time.Time
-	written    checkpoint
-	state      atomic.Value
-	backlog    atomic.Value
-	riskWarned time.Time
+	file           *os.File
+	reader         *bufio.Reader
+	line           []byte
+	inode          uint64
+	read, acked    cursor
+	partialEnd     int64
+	sealedSince    time.Time
+	sealedMtime    time.Time
+	sealedSize     int64
+	pending        []Record
+	pendingCursors []cursor
+	saved          time.Time
+	written        checkpoint
+	state          atomic.Value
+	backlog        atomic.Value
+	riskWarned     time.Time
 }
 
 type tailState struct {
@@ -169,28 +172,44 @@ func (t *Tailer) measure() {
 	if err != nil {
 		return
 	}
-	b := backlog{bytes: max(cur.Size()-t.committed, 0)}
+	b := backlog{bytes: max(cur.Size()-t.acked.Offset, 0)}
 	if b.bytes > 0 {
 		b.files = 1
 	}
 	live, liveErr := os.Stat(t.path)
 	if liveErr != nil || inodeOf(live) != t.inode {
 		b.rotated = true
-		files, err := t.retained()
+		files, err := t.retained(t.inode)
 		if err != nil {
 			return
 		}
-		for _, f := range files {
-			if f.inode != t.inode && f.mtime.After(cur.ModTime()) {
-				b.bytes += f.size
-				b.files++
-			} else {
-				b.headroom++
+		if err := orderBackups(files, filepath.Base(t.path)); err != nil {
+			return
+		}
+		current := -1
+		for i, f := range files {
+			if f.inode == t.inode {
+				current = i
+				break
 			}
 		}
-		if liveErr == nil {
-			b.bytes += live.Size()
+		if current < 0 {
+			return
+		}
+		b.headroom = current + 1
+		for _, f := range files[current+1:] {
+			b.bytes += f.size
 			b.files++
+		}
+		now, err := os.Stat(t.path)
+		if liveErr == nil {
+			if err != nil || !os.SameFile(live, now) {
+				return
+			}
+			b.bytes += now.Size()
+			b.files++
+		} else if !errors.Is(liveErr, os.ErrNotExist) || !errors.Is(err, os.ErrNotExist) {
+			return
 		}
 	}
 	t.backlog.Store(b)
@@ -220,8 +239,12 @@ func (t *Tailer) loadCheckpoint() (checkpoint, error) {
 		return checkpoint{}, err
 	}
 	var cp checkpoint
-	if json.Unmarshal(raw, &cp) != nil || cp.Inode == 0 || cp.Offset < 0 {
+	if json.Unmarshal(raw, &cp) != nil || cp.Inode == 0 || cp.Offset < 0 || cp.Start < 0 || cp.Start > cp.Offset {
 		return checkpoint{}, errInvalidCheckpoint
+	}
+	// An old checkpoint has no byte identity: replay this file once on upgrade.
+	if cp.Offset > 0 && cp.Digest == "" {
+		cp.cursor = cursor{}
 	}
 	return cp, nil
 }
@@ -230,10 +253,10 @@ func (t *Tailer) saveCheckpoint(force bool) {
 	if t.stateDir == "" || t.file == nil || (!force && time.Since(t.saved) < saveEvery) {
 		return
 	}
-	if !t.saved.IsZero() && t.written.Inode == t.inode && t.written.Offset == t.committed {
+	if !t.saved.IsZero() && t.written.Inode == t.inode && t.written.cursor == t.acked {
 		return
 	}
-	cp := checkpoint{Inode: t.inode, Offset: t.committed}
+	cp := checkpoint{Inode: t.inode, cursor: t.acked}
 	if info, err := t.file.Stat(); err == nil {
 		cp.Mtime = info.ModTime().UnixNano()
 	}
@@ -267,7 +290,7 @@ func (t *Tailer) saveCheckpoint(force bool) {
 	t.saved, t.written = time.Now(), cp
 }
 
-func (t *Tailer) retained() ([]logFile, error) {
+func (t *Tailer) retained(knownInode uint64) ([]logFile, error) {
 	dir, base := filepath.Dir(t.path), filepath.Base(t.path)
 	ext := filepath.Ext(base)
 	stem := strings.TrimSuffix(base, ext)
@@ -279,14 +302,20 @@ func (t *Tailer) retained() ([]logFile, error) {
 	for _, entry := range entries {
 		name := entry.Name()
 		raw := strings.TrimSuffix(name, ".gz")
-		if !(strings.HasPrefix(raw, stem+"-") && filepath.Ext(raw) == ext) && !strings.HasPrefix(raw, base+".") {
+		_, numbered := backupNumber(base, name)
+		stamp, hasPrefix := strings.CutPrefix(raw, stem+"-")
+		stamp, hasExt := strings.CutSuffix(stamp, ext)
+		_, stampErr := time.Parse("2006-01-02T15-04-05.000", stamp)
+		recognized := numbered || hasPrefix && hasExt && stampErr == nil
+		// A previously opened log can have a custom rotation name. Its inode is proof of identity.
+		if !recognized && !(knownInode != 0 && hasPrefix && hasExt) {
 			continue
 		}
 		info, err := entry.Info()
 		if err != nil {
 			return nil, err
 		}
-		if info.Mode().IsRegular() {
+		if info.Mode().IsRegular() && (recognized || inodeOf(info) == knownInode) {
 			files = append(files, logFile{path: filepath.Join(dir, name), inode: inodeOf(info), mtime: info.ModTime(), size: info.Size()})
 		}
 	}
@@ -297,7 +326,7 @@ func backupNumber(base, path string) (int64, bool) {
 	name := strings.TrimSuffix(filepath.Base(path), ".gz")
 	suffix, ok := strings.CutPrefix(name, base+".")
 	n, err := strconv.ParseInt(suffix, 10, 64)
-	return n, ok && err == nil && n > 0
+	return n, ok && err == nil && n > 0 && suffix[0] >= '0' && suffix[0] <= '9'
 }
 
 // Sort Kubernetes timestamped backups by rotation time. For numbered backups
@@ -357,93 +386,106 @@ func orderBackups(files []logFile, base string) error {
 	return nil
 }
 
-func (t *Tailer) nextFile(first bool) (logFile, int64, error) {
+func (t *Tailer) nextFile(first bool) (logFile, cursor, error) {
 	info, err := os.Stat(t.path)
 	if err != nil {
-		return logFile{}, 0, err
+		return logFile{}, cursor{}, err
+	}
+	if !info.Mode().IsRegular() {
+		return logFile{}, cursor{}, errors.New("audit path is not a regular file")
 	}
 	live := logFile{path: t.path, inode: inodeOf(info), size: info.Size()}
-	cp := checkpoint{Inode: t.inode, Offset: t.committed}
+	cp := checkpoint{Inode: t.inode, cursor: t.acked}
 	if first {
 		cp, err = t.loadCheckpoint()
 		switch {
 		case errors.Is(err, os.ErrNotExist):
-			return live, live.size, nil
+			return live, cursor{Offset: live.size, Start: max(0, live.size-sampleBytes)}, nil
 		case errors.Is(err, errInvalidCheckpoint):
 			// A damaged cursor must replay from the oldest available file.
 			// A zero inode falls through to the ordered backup inventory below.
 			slog.Warn("audit_checkpoint_invalid_replaying", "path", t.path)
 		case err != nil:
-			return logFile{}, 0, fmt.Errorf("read audit checkpoint: %w", err)
+			return logFile{}, cursor{}, fmt.Errorf("read audit checkpoint: %w", err)
 		}
 	}
 	if live.inode == cp.Inode {
 		if cp.Offset <= live.size {
-			return live, cp.Offset, nil
+			return live, cp.cursor, nil
 		}
-		return live, 0, nil // copytruncate
+		return live, cursor{}, nil // copytruncate
 	}
-	files, err := t.retained()
+	files, err := t.retained(cp.Inode)
 	if err != nil {
-		return logFile{}, 0, err
+		return logFile{}, cursor{}, err
 	}
 	base := filepath.Base(t.path)
 	if err := orderBackups(files, base); err != nil {
-		return logFile{}, 0, err
+		return logFile{}, cursor{}, err
 	}
 	if cp.Inode == 0 {
 		if len(files) == 0 {
-			return live, 0, nil
+			return live, cursor{}, nil
 		}
 		if strings.HasSuffix(files[0].path, ".gz") {
-			return logFile{}, 0, fmt.Errorf("decompress oldest audit backup %s to replay", files[0].path)
+			return logFile{}, cursor{}, fmt.Errorf("decompress oldest audit backup %s to replay", files[0].path)
 		}
-		return files[0], 0, nil
+		return files[0], cursor{}, nil
 	}
 	for i, f := range files {
 		if f.inode != cp.Inode {
 			continue
 		}
 		if strings.HasSuffix(f.path, ".gz") || f.size < cp.Offset {
-			return logFile{}, 0, errors.New("checkpointed audit backup is compressed or truncated")
+			return logFile{}, cursor{}, errors.New("checkpointed audit backup is compressed or truncated")
 		}
 		if first {
-			return f, cp.Offset, nil
+			return f, cp.cursor, nil
 		}
-		if t.offset != f.size {
-			return logFile{}, 0, errors.New("rotated audit file still has unread or partial data")
+		if t.read.Offset != f.size {
+			// A renamed file can still receive a final write. Require its partial
+			// tail and metadata to stay unchanged for a poll before discarding it.
+			if t.partialEnd != f.size {
+				return logFile{}, cursor{}, errors.New("rotated audit file still has unread data")
+			}
+			if t.sealedSize != f.size || !t.sealedMtime.Equal(f.mtime) {
+				t.sealedSince, t.sealedSize, t.sealedMtime = time.Now(), f.size, f.mtime
+			}
+			if time.Since(t.sealedSince) < t.PollInterval {
+				return logFile{}, cursor{}, errors.New("waiting for rotated audit file to settle")
+			}
 		}
 		n, numbered := backupNumber(base, f.path)
 		if i+1 < len(files) {
 			next := files[i+1]
 			if m, ok := backupNumber(base, next.path); numbered && ok && m != n+1 && m != n-1 {
-				return logFile{}, 0, errors.New("missing intermediate numbered audit backup")
+				return logFile{}, cursor{}, errors.New("missing intermediate numbered audit backup")
 			}
 			if strings.HasSuffix(next.path, ".gz") {
-				return logFile{}, 0, fmt.Errorf("decompress next audit backup %s to resume", next.path)
+				return logFile{}, cursor{}, fmt.Errorf("decompress next audit backup %s to resume", next.path)
 			}
-			return next, 0, nil
+			return next, cursor{}, nil
 		}
 		if numbered && n > 1 {
 			if i == 0 {
-				return logFile{}, 0, errors.New("missing adjacent numbered audit backup")
+				return logFile{}, cursor{}, errors.New("missing adjacent numbered audit backup")
 			}
 			prev, _ := backupNumber(base, files[i-1].path)
 			if prev > n {
-				return logFile{}, 0, errors.New("missing newest numbered audit backup")
+				return logFile{}, cursor{}, errors.New("missing newest numbered audit backup")
 			}
 		}
-		return live, 0, nil
+		return live, cursor{}, nil
 	}
-	return logFile{}, 0, errors.New("checkpointed audit file missing; restore the backup or reconcile the checkpoint")
+	return logFile{}, cursor{}, errors.New("checkpointed audit file missing; restore the backup or reconcile the checkpoint")
 }
 
 func (t *Tailer) open(first bool) error {
-	next, offset, err := t.nextFile(first)
+	next, pos, err := t.nextFile(first)
 	if err != nil {
 		return err
 	}
-	f, err := os.Open(next.path)
+	f, err := os.OpenFile(next.path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return err
 	}
@@ -452,27 +494,53 @@ func (t *Tailer) open(first bool) error {
 		f.Close()
 		return err
 	}
-	if inodeOf(info) != next.inode || offset > info.Size() {
+	if !info.Mode().IsRegular() || inodeOf(info) != next.inode || pos.Offset > info.Size() {
 		f.Close()
 		return errors.New("audit file changed while opening; retrying")
 	}
-	if _, err := f.Seek(offset, io.SeekStart); err != nil {
+	if pos.Offset > 0 {
+		digest, err := pos.fileDigest(f)
+		if err != nil {
+			f.Close()
+			return err
+		}
+		if pos.Digest != "" && digest != pos.Digest {
+			pos = cursor{}
+		} else {
+			pos.Digest = digest
+		}
+	}
+	if _, err := f.Seek(pos.Offset, io.SeekStart); err != nil {
 		f.Close()
 		return err
 	}
 	if t.file != nil {
+		if t.partialEnd > t.read.Offset && next.inode != t.inode {
+			// Recheck the open descriptor after verifying the successor.
+			previous, err := t.file.Stat()
+			if err != nil || previous.Size() != t.sealedSize || !previous.ModTime().Equal(t.sealedMtime) {
+				f.Close()
+				return errors.New("rotated audit file changed while opening successor")
+			}
+			t.Stats.Rejected.Add(1)
+			slog.Warn("audit_partial_tail_rejected", "inode", t.inode, "offset", t.read.Offset, "bytes", t.partialEnd-t.read.Offset)
+		}
 		t.file.Close()
 	}
-	t.file, t.reader, t.inode, t.offset, t.committed = f, bufio.NewReaderSize(f, 256<<10), next.inode, offset, offset
-	t.pending, t.pendingEnd = nil, 0
+	t.file, t.reader, t.inode, t.read, t.acked = f, bufio.NewReaderSize(f, 256<<10), next.inode, pos, pos
+	t.pending, t.pendingCursors = nil, nil
+	t.partialEnd, t.sealedSize = 0, 0
 	t.saveCheckpoint(true)
-	slog.Info("audit_log_opened", "component", "sentry-audit/logtail", "path", next.path, "inode", next.inode, "offset", offset)
+	slog.Info("audit_log_opened", "component", "sentry-audit/logtail", "path", next.path, "inode", next.inode, "offset", pos.Offset)
 	return nil
 }
 
 func (t *Tailer) readLine() ([]byte, bool, error) {
 	t.line = t.line[:0]
 	var consumed int64
+	var previous [sampleBytes]byte
+	var tail []byte
+	t.partialEnd = 0
 	for {
 		chunk, err := t.reader.ReadSlice('\n')
 		consumed += int64(len(chunk))
@@ -480,27 +548,38 @@ func (t *Tailer) readLine() ([]byte, bool, error) {
 			t.line = append(t.line, chunk...)
 		}
 		if err == nil {
+			n := min(int64(sampleBytes), consumed)
+			if int64(len(chunk)) >= n {
+				tail = chunk[len(chunk)-int(n):]
+			} else {
+				// A final short fragment follows a full bufio chunk.
+				tail = append(previous[sampleBytes-int(n)+len(chunk):], chunk...)
+			}
 			break
 		}
 		if errors.Is(err, bufio.ErrBufferFull) {
+			copy(previous[:], chunk[len(chunk)-sampleBytes:])
 			continue
 		}
-		if _, seekErr := t.file.Seek(t.offset, io.SeekStart); seekErr == nil {
+		if _, seekErr := t.file.Seek(t.read.Offset, io.SeekStart); seekErr == nil {
 			t.reader.Reset(t.file)
 		}
 		if !errors.Is(err, io.EOF) {
 			return nil, false, err
+		}
+		if consumed > 0 {
+			t.partialEnd = t.read.Offset + consumed
 		}
 		return nil, false, nil
 	}
 	line := t.line
 	if consumed > maxLineBytes {
 		var err error
-		line, err = projectAuditLine(io.NewSectionReader(t.file, t.offset, consumed))
+		line, err = projectAuditLine(io.NewSectionReader(t.file, t.read.Offset, consumed))
 		if err != nil {
 			var readErr *os.PathError
 			if errors.As(err, &readErr) {
-				if _, seekErr := t.file.Seek(t.offset, io.SeekStart); seekErr != nil {
+				if _, seekErr := t.file.Seek(t.read.Offset, io.SeekStart); seekErr != nil {
 					return nil, false, seekErr
 				}
 				t.reader.Reset(t.file)
@@ -508,15 +587,15 @@ func (t *Tailer) readLine() ([]byte, bool, error) {
 			}
 			t.Stats.Rejected.Add(1)
 			slog.Error("audit_record_rejected", "component", "sentry-audit/logtail",
-				"inode", t.inode, "offset", t.offset, "bytes", consumed, "error", err)
+				"inode", t.inode, "offset", t.read.Offset, "bytes", consumed, "error", err)
 		}
 	}
-	t.offset += int64(consumed)
+	t.read = cursor{Offset: t.read.Offset + consumed, Start: t.read.Offset, Digest: fingerprint(t.line[:min(len(t.line), sampleBytes)], tail)}
 	t.Stats.Lines.Add(1)
 	return line, true, nil
 }
 
-func (t *Tailer) send(ctx context.Context, batch []Record) error {
+func (t *Tailer) send(ctx context.Context, batch []Record) (int, error) {
 	err := t.sink(ctx, batch)
 	if err == nil {
 		t.Stats.Sent.Add(int64(len(batch)))
@@ -524,56 +603,76 @@ func (t *Tailer) send(ctx context.Context, batch []Record) error {
 		if ts := batch[len(batch)-1].Event.Timestamp; !ts.IsZero() {
 			t.Stats.LastRecordTs.Store(ts.UnixNano())
 		}
-		return nil
+		return len(batch), nil
 	}
 	if !errors.Is(err, ErrRejected) {
-		return err
+		return 0, err
 	}
 	if len(batch) == 1 {
 		t.Stats.Rejected.Add(1)
 		slog.Error("audit_record_rejected",
 			"component", "sentry-audit/logtail",
 			"audit_id", batch[0].Event.AuditID, "error", err)
-		return nil
+		return len(batch), nil
 	}
 	mid := len(batch) / 2
-	if err := t.send(ctx, batch[:mid]); err != nil {
-		return err
+	done, err := t.send(ctx, batch[:mid])
+	if err != nil {
+		return done, err
 	}
-	return t.send(ctx, batch[mid:])
+	right, err := t.send(ctx, batch[mid:])
+	return done + right, err
+}
+
+func (t *Tailer) flush(ctx context.Context) error {
+	if len(t.pending) > 0 {
+		done, err := t.send(ctx, t.pending)
+		if done > 0 {
+			t.acked = t.pendingCursors[done-1]
+			t.pending = t.pending[done:]
+			t.pendingCursors = t.pendingCursors[done:]
+		}
+		if err != nil {
+			t.saveCheckpoint(done > 0)
+			return err
+		}
+	}
+	t.acked = t.read
+	t.saveCheckpoint(false)
+	return nil
 }
 
 func (t *Tailer) drain(ctx context.Context) error {
 	if len(t.pending) > 0 {
-		if err := t.send(ctx, t.pending); err != nil {
+		if err := t.flush(ctx); err != nil {
 			return err
 		}
-		t.committed = t.pendingEnd
-		t.pending, t.pendingEnd = nil, 0
-		t.saveCheckpoint(false)
 	}
-	batch := make([]Record, 0, maxBatch)
-	flush := func() error {
-		if len(batch) != 0 {
-			if err := t.send(ctx, batch); err != nil {
-				t.pending, t.pendingEnd = batch, t.offset
+	// Check acknowledged source bytes before consuming newly appended data.
+	if t.read.Offset > 0 {
+		digest, err := t.read.fileDigest(t.file)
+		if err != nil && !errors.Is(err, io.EOF) {
+			return err
+		}
+		if err != nil || digest != t.read.Digest {
+			if _, err := t.file.Seek(0, io.SeekStart); err != nil {
 				return err
 			}
-			batch = make([]Record, 0, maxBatch)
+			t.reader.Reset(t.file)
+			t.read, t.acked = cursor{}, cursor{}
+			t.partialEnd, t.sealedSize = 0, 0
+			t.saveCheckpoint(true)
 		}
-		t.committed = t.offset
-		t.saveCheckpoint(false)
-		return nil
 	}
 	for {
 		if ctx.Err() != nil {
-			return flush()
+			return t.flush(ctx)
 		}
-		start := t.offset
+		start := t.read.Offset
 		line, ok, readErr := t.readLine()
 		if readErr != nil {
 			// Earlier records in this batch must still be sent before retrying.
-			return errors.Join(flush(), readErr)
+			return errors.Join(t.flush(ctx), readErr)
 		}
 		if !ok {
 			break
@@ -581,19 +680,20 @@ func (t *Tailer) drain(ctx context.Context) error {
 		rec, keep := t.filter.Parse(line)
 		if !keep {
 			t.Stats.Skipped.Add(1)
-			if len(batch) == 0 {
-				t.committed = t.offset
+			if len(t.pending) == 0 {
+				t.acked = t.read
 			}
 			continue
 		}
-		batch = append(batch, rec)
-		if len(batch) == maxBatch || t.offset-start > maxLineBytes {
-			if err := flush(); err != nil {
+		t.pending = append(t.pending, rec)
+		t.pendingCursors = append(t.pendingCursors, t.read)
+		if len(t.pending) == maxBatch || t.read.Offset-start > maxLineBytes {
+			if err := t.flush(ctx); err != nil {
 				return err
 			}
 		}
 	}
-	if err := flush(); err != nil {
+	if err := t.flush(ctx); err != nil {
 		return err
 	}
 	t.Stats.LastAt.Store(time.Now().Unix())
@@ -605,7 +705,7 @@ func (t *Tailer) rotated() bool {
 	if err != nil {
 		return false
 	}
-	return inodeOf(info) != t.inode || info.Size() < t.offset
+	return inodeOf(info) != t.inode || info.Size() < t.read.Offset
 }
 
 func (t *Tailer) Run(ctx context.Context) {

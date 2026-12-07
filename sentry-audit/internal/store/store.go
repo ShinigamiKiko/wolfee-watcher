@@ -1,7 +1,9 @@
 package store
 
 import (
+	"crypto/rand"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -21,13 +23,14 @@ type entry struct {
 }
 
 type Store struct {
-	mu     sync.RWMutex
-	events []entry
-	nextID int64
+	mu         sync.RWMutex
+	events     []entry
+	nextID     int64
+	generation string
 }
 
 func New() *Store {
-	return &Store{nextID: 1}
+	return &Store{nextID: 1, generation: rand.Text()}
 }
 
 func (s *Store) Push(ev webhook.AuditEvent) {
@@ -41,31 +44,27 @@ func (s *Store) Push(ev webhook.AuditEvent) {
 }
 
 func (s *Store) GetSince(since string) (webhook.EventPage, error) {
-	sinceID, _ := strconv.ParseInt(since, 10, 64)
+	generation, sequence, _ := strings.Cut(since, ":")
+	sinceID, err := strconv.ParseInt(sequence, 10, 64)
 	cutoff := time.Now().Add(-AuditEventTTL)
 
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	events := []webhook.AuditEvent{}
-	lastID := since
-	if lastID == "" {
-		lastID = "0"
-	}
-	if sinceID >= s.nextID {
+	if generation != s.generation || err != nil || sinceID < 0 || sinceID >= s.nextID {
 		sinceID = 0
-		lastID = "0"
 	}
 	for _, e := range s.events {
 		if e.id <= sinceID || e.ts.Before(cutoff) {
 			continue
 		}
 		events = append(events, e.ev)
-		lastID = strconv.FormatInt(e.id, 10)
+		sinceID = e.id
 		if len(events) >= 200 {
 			break
 		}
 	}
-	return webhook.EventPage{Events: events, LastID: lastID}, nil
+	return webhook.EventPage{Events: events, LastID: s.generation + ":" + strconv.FormatInt(sinceID, 10)}, nil
 }
 
 func (s *Store) Len() int {

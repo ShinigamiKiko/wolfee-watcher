@@ -6,11 +6,13 @@ import (
 	"log/slog"
 	"net/http"
 	"path"
+	"regexp"
 	"sort"
 	"strings"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes"
 )
@@ -29,6 +31,8 @@ const (
 	auditPathFlag = "--audit-log-path"
 	interval      = 30 * time.Second
 )
+
+var managedVolume = regexp.MustCompile("^" + volumePrefix + `(-(0|[1-9][0-9]*))?$`)
 
 var controlPlaneLabels = []string{
 	"node-role.kubernetes.io/control-plane",
@@ -66,6 +70,55 @@ func flagValue(args []string, flag string) (string, bool) {
 	return "", false
 }
 
+// Kubernetes expands $(NAME) and treats $$ as a literal dollar sign.
+var subPathToken = regexp.MustCompile(`\$\$|\$\(([^)]*)\)`)
+
+func mountSubPath(pod *corev1.Pod, c *corev1.Container, m corev1.VolumeMount) (string, bool) {
+	if m.SubPathExpr == "" {
+		return m.SubPath, true
+	}
+	values := map[string]string{}
+	expand := func(expr string) (string, bool) {
+		known := true
+		value := subPathToken.ReplaceAllStringFunc(expr, func(token string) string {
+			if token == "$$" {
+				return "$"
+			}
+			v, ok := values[token[2:len(token)-1]]
+			if !ok || v == "" {
+				known = false
+			}
+			return v
+		})
+		return value, known
+	}
+	for _, e := range c.Env {
+		if e.ValueFrom == nil {
+			if v, ok := expand(e.Value); ok {
+				values[e.Name] = v
+			} else {
+				delete(values, e.Name)
+			}
+			continue
+		}
+		delete(values, e.Name)
+		if field := e.ValueFrom.FieldRef; field != nil {
+			switch field.FieldPath {
+			case "metadata.name":
+				values[e.Name] = pod.Name
+			case "metadata.namespace":
+				values[e.Name] = pod.Namespace
+			case "metadata.uid":
+				values[e.Name] = string(pod.UID)
+			case "spec.nodeName":
+				values[e.Name] = pod.Spec.NodeName
+			}
+		}
+	}
+	sub, ok := expand(m.SubPathExpr)
+	return sub, ok && !path.IsAbs(sub) && !strings.Contains("/"+sub+"/", "/../")
+}
+
 func hostPathFor(pod *corev1.Pod, c *corev1.Container, inside string) string {
 	best, host := "", ""
 	for _, m := range c.VolumeMounts {
@@ -76,10 +129,14 @@ func hostPathFor(pod *corev1.Pod, c *corev1.Container, inside string) string {
 		if len(mount) <= len(best) {
 			continue
 		}
+		best, host = mount, ""
+		sub, known := mountSubPath(pod, c, m)
+		if !known {
+			continue
+		}
 		for _, v := range pod.Spec.Volumes {
 			if v.Name == m.Name && v.HostPath != nil {
-				best = mount
-				host = path.Join(v.HostPath.Path, m.SubPath, strings.TrimPrefix(inside, mount))
+				host = path.Join(v.HostPath.Path, sub, strings.TrimPrefix(inside, mount))
 			}
 		}
 	}
@@ -193,9 +250,7 @@ func Apply(ctx context.Context, client kubernetes.Interface, namespace string, p
 		return false, fmt.Errorf("get daemonset %s: %w", DaemonSetName, err)
 	}
 	tpl := &ds.Spec.Template
-	if tpl.Annotations[RevAnnotation] == plan.Rev {
-		return false, nil
-	}
+	original := tpl.DeepCopy()
 	var container *corev1.Container
 	for i := range tpl.Spec.Containers {
 		if tpl.Spec.Containers[i].Name == ContainerName {
@@ -209,13 +264,13 @@ func Apply(ctx context.Context, client kubernetes.Interface, namespace string, p
 
 	volumes := tpl.Spec.Volumes[:0:0]
 	for _, v := range tpl.Spec.Volumes {
-		if !strings.HasPrefix(v.Name, volumePrefix) {
+		if !managedVolume.MatchString(v.Name) {
 			volumes = append(volumes, v)
 		}
 	}
 	mounts := container.VolumeMounts[:0:0]
 	for _, m := range container.VolumeMounts {
-		if !strings.HasPrefix(m.Name, volumePrefix) {
+		if !managedVolume.MatchString(m.Name) {
 			mounts = append(mounts, m)
 		}
 	}
@@ -243,6 +298,9 @@ func Apply(ctx context.Context, client kubernetes.Interface, namespace string, p
 		tpl.Annotations = map[string]string{}
 	}
 	tpl.Annotations[RevAnnotation] = plan.Rev
+	if equality.Semantic.DeepEqual(original, tpl) {
+		return false, nil
+	}
 	if _, err := api.Update(ctx, ds, metav1.UpdateOptions{}); err != nil {
 		return false, fmt.Errorf("update daemonset %s: %w", DaemonSetName, err)
 	}

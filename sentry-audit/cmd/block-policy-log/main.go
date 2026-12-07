@@ -38,7 +38,7 @@ func run(ctx context.Context) error {
 	}
 	forwarder := webhook.NewLogForwarder(endpoint, secret, webhook.ReaderTransport{})
 	defer forwarder.Close()
-	tailer := logtail.New(path, state, logtail.DefaultFilter(), policySink(forwarder.Send))
+	tailer := logtail.New(path, state, logtail.DefaultFilter(), policySink(forwarder.SendBatch))
 	tailer.Probe = forwarder.Reachable
 	reportDone := make(chan struct{})
 	go func() {

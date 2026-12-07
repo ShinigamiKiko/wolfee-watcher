@@ -269,7 +269,7 @@ func main() {
 				}
 				batch = append(batch, raw)
 			}
-			err := fwd.Send(deliveryCtx, batch)
+			err := fwd.SendBatch(deliveryCtx, batch)
 			if errors.Is(err, webhook.ErrPermanent) {
 				return fmt.Errorf("%w: %v", logtail.ErrRejected, err)
 			}
