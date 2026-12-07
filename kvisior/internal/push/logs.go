@@ -3,6 +3,7 @@ package push
 import (
 	"bufio"
 	"context"
+	"encoding/hex"
 	"encoding/json"
 	"log/slog"
 	"net/http"
@@ -136,4 +137,67 @@ func (h *Handler) HandleLogCursors(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(map[string]any{"cursors": cursors})
+}
+
+func validFileSource(node, source string) bool {
+	if node == "" || len(source) != 64 {
+		return false
+	}
+	_, err := hex.DecodeString(source)
+	return err == nil
+}
+
+func (h *Handler) HandleLogFileOffset(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	q := r.URL.Query()
+	if !validFileSource(q.Get("node"), q.Get("source")) {
+		http.Error(w, "invalid log file identity", 400)
+		return
+	}
+	if h.store == nil {
+		http.Error(w, "store unavailable", 503)
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+	defer cancel()
+	offset, err := h.cluster(r).LogFileOffset(ctx, q.Get("node"), q.Get("source"))
+	writeFileOffset(w, offset, err)
+}
+
+func (h *Handler) HandleLogFile(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	var b store.LogFileBatch
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 9<<20)).Decode(&b); err != nil {
+		http.Error(w, "invalid log file batch", 400)
+		return
+	}
+	if !validFileSource(b.Node, b.Source) || b.NS == "" || b.Pod == "" || b.Container == "" || b.Start < 0 || b.End <= b.Start || len(b.Entries) > 5000 || (b.ResetFrom != nil && (b.Start != 0 || *b.ResetFrom <= b.End)) {
+		http.Error(w, "invalid log file checkpoint", 400)
+		return
+	}
+	if h.store == nil {
+		http.Error(w, "store unavailable", 503)
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+	defer cancel()
+	offset, err := h.cluster(r).InsertLogFileBatch(ctx, b)
+	writeFileOffset(w, offset, err)
+}
+
+func writeFileOffset(w http.ResponseWriter, offset int64, err error) {
+	if err != nil {
+		slog.Error("log_file_checkpoint_failed", "error", err)
+		http.Error(w, "checkpoint failed", 500)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	_ = json.NewEncoder(w).Encode(map[string]int64{"offset": offset})
 }

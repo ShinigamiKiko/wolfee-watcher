@@ -118,7 +118,7 @@ export function PolicyDetails({ row, isAdmin, onToggle, onActivity, busy, cluste
         if (!abort.signal.aborted) setAccess(null);
       });
     return () => abort.abort();
-  }, [isAdmin, name, uid, resourceVersion]);
+  }, [isAdmin, name, uid, resourceVersion, policy]);
   const permitted =
     isAdmin && policy && access?.uid === policy.uid && access?.version === policy.resourceVersion ? access : null;
   if (!row) return <aside className="bp-panel bp-empty">Select a policy to view its details.</aside>;

@@ -1,6 +1,6 @@
 module github.com/wolfee-watcher/forensic-watcher
 
-go 1.22
+go 1.25.0
 
 require (
 	k8s.io/api v0.29.2

@@ -1,6 +1,6 @@
 package schema
 
-const Version = "0024-runtime-delivery"
+const Version = "0025-log-file-offsets"
 
 var DDL = []string{
 	`CREATE TABLE IF NOT EXISTS schema_migrations (

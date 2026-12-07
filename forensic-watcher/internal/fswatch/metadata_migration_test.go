@@ -40,3 +40,29 @@ func TestMetadataChangesAndSymlinkAreCaptured(t *testing.T) {
 	}
 	t.Fatal("chmod was not reported")
 }
+
+func TestHashTracksRewritesWithOriginalMtime(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "file")
+	writeFile(t, dir, "file", "old")
+	w := new(Watcher)
+	before, err := w.snapDir(dir, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, dir, "file", "new")
+	if err = os.Chtimes(path, info.ModTime(), info.ModTime()); err != nil {
+		t.Fatal(err)
+	}
+	after, err := w.snapDir(dir, before)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if before["/file"].SHA256 == after["/file"].SHA256 {
+		t.Fatal("stale hash")
+	}
+}

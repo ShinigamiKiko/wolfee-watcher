@@ -129,18 +129,28 @@ func TestKubernetesAdmission(t *testing.T) {
 	if code, _ := post(s); code != 409 {
 		t.Fatalf("conflicting retry: %d", code)
 	}
-	if err = c.Alerts(ctx, id, false); err != nil {
+	policy, err := c.admissions.ValidatingAdmissionPolicies().Get(ctx, id, meta.GetOptions{})
+	if err != nil {
 		t.Fatal(err)
 	}
-	if err = c.Alerts(ctx, id, true); err != nil {
-		t.Fatal(err)
+	for _, enabled := range []bool{false, true} {
+		policy, err = c.Alerts(ctx, id, policyVersion{policy.UID, policy.ResourceVersion}, enabled)
+		if err != nil {
+			t.Fatal(err)
+		}
 	}
 	for _, name := range []string{ns, ns + "-outside"} {
 		_, err = coreAPI.Namespaces().Create(ctx, &core.Namespace{ObjectMeta: meta.ObjectMeta{Name: name}}, meta.CreateOptions{})
 		if err != nil {
 			t.Fatal(err)
 		}
-		t.Cleanup(func() { _ = coreAPI.Namespaces().Delete(context.Background(), name, meta.DeleteOptions{}) })
+		t.Cleanup(func() {
+			cleanupCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer cancel()
+			if err := coreAPI.Namespaces().Delete(cleanupCtx, name, meta.DeleteOptions{}); err != nil && !apierrors.IsNotFound(err) {
+				t.Errorf("clean up namespace %s: %v", name, err)
+			}
+		})
 		_, err = coreAPI.ServiceAccounts(name).Create(ctx, &core.ServiceAccount{ObjectMeta: meta.ObjectMeta{Name: "default"}}, meta.CreateOptions{})
 		if err != nil && !apierrors.IsAlreadyExists(err) {
 			t.Fatal(err)

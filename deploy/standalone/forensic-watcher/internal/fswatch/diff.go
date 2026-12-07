@@ -2,8 +2,10 @@ package fswatch
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
+	"os"
 	"reflect"
 	"sort"
 	"strings"
@@ -50,25 +52,31 @@ func (w *Watcher) diffAndStore(ctx context.Context, s *watchState) error {
 	w.mu.RLock()
 	active := w.watches[s.ns+"/"+s.pod] == s
 	w.mu.RUnlock()
-	if !active { return nil }
-	if len(s.pending) > 0 {
-		if err := w.insertDiffs(ctx, s, s.pending); err != nil { return err }
-		previous, pending, pendingSnap := s.lastSnap, s.pending, s.pendingSnap
-		w.storeLastSnap(s, pendingSnap)
-		s.pending, s.pendingSnap = nil, nil
-		if err := w.saveState(s); err != nil {
-			w.storeLastSnap(s, previous)
-			s.pending, s.pendingSnap = pending, pendingSnap
-			return fmt.Errorf("persist acknowledged snapshot: %w", err)
-		}
+	if !active {
+		return nil
 	}
-	if w.client != nil {
+	if err := w.persistWatch(ctx, s); err != nil {
+		return err
+	}
+	return w.collectDiff(ctx, s, false)
+}
+
+// The caller holds opMu. During stop, use the last known container layers.
+func (w *Watcher) collectDiff(ctx context.Context, s *watchState, final bool) error {
+	if err := w.flushPending(ctx, s); err != nil {
+		return err
+	}
+	if w.client != nil && !final {
 		upper, err := w.findAllUpperDirs(ctx, s.ns, s.pod)
-		if err != nil { return fmt.Errorf("resolve container filesystem: %w", err) }
+		if err != nil {
+			return fmt.Errorf("resolve container filesystem: %w", err)
+		}
 		if !reflect.DeepEqual(upper, s.upperDirs) {
 			previous, previousDirs := s.upperDir, s.upperDirs
 			names := make([]string, 0, len(upper))
-			for name := range upper { names = append(names, name) }
+			for name := range upper {
+				names = append(names, name)
+			}
 			sort.Strings(names)
 			w.mu.Lock()
 			s.upperDir, s.upperDirs = upper[names[0]], upper
@@ -84,7 +92,29 @@ func (w *Watcher) diffAndStore(ctx context.Context, s *watchState) error {
 	var current []FileEntry
 	var gaps []string
 	var err error
-	if len(s.upperDirs) > 0 { current, gaps, err = w.snapContainersWithGaps(s.upperDirs) } else { current, gaps, err = w.snapDirWithGaps(s.upperDir) }
+	if len(s.upperDirs) > 0 {
+		dirs := s.upperDirs
+		if final {
+			dirs = make(map[string]string)
+			for name, dir := range s.upperDirs {
+				if _, err := os.Stat(dir); errors.Is(err, os.ErrNotExist) {
+					gaps = append(gaps, "/containers/"+name)
+				} else if err != nil {
+					return err
+				} else {
+					dirs[name] = dir
+				}
+			}
+		}
+		var missing []string
+		current, missing, err = w.snapContainersWithGaps(dirs)
+		gaps = append(gaps, missing...)
+	} else {
+		current, gaps, err = w.snapDirWithGaps(s.upperDir)
+		if final && errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+	}
 	if err != nil {
 		return err
 	}
@@ -98,10 +128,16 @@ func (w *Watcher) diffAndStore(ctx context.Context, s *watchState) error {
 	// its previous snapshot until that container can be inspected again.
 	if len(s.upperDirs) > 0 {
 		for path, previous := range prevSnap {
-			if !strings.HasPrefix(path, "/containers/") { continue }
+			if !strings.HasPrefix(path, "/containers/") {
+				continue
+			}
 			rest := strings.TrimPrefix(path, "/containers/")
 			name, _, ok := strings.Cut(rest, "/")
-			if ok { if _, running := s.upperDirs[name]; !running { currentMap[path] = previous } }
+			if ok {
+				if _, running := s.upperDirs[name]; !running {
+					currentMap[path] = previous
+				}
+			}
 		}
 	}
 	diffs := buildDiffs(currentMap, prevSnap)
@@ -122,6 +158,14 @@ func (w *Watcher) diffAndStore(ctx context.Context, s *watchState) error {
 		s.pending, s.pendingSnap = nil, nil
 		return fmt.Errorf("persist pending changes: %w", err)
 	}
+	return w.flushPending(ctx, s)
+}
+
+func (w *Watcher) flushPending(ctx context.Context, s *watchState) error {
+	if len(s.pending) == 0 {
+		return nil
+	}
+
 	if err := w.insertDiffs(ctx, s, s.pending); err != nil {
 		return err
 	}
@@ -133,6 +177,7 @@ func (w *Watcher) diffAndStore(ctx context.Context, s *watchState) error {
 		s.pending, s.pendingSnap = pending, pendingSnap
 		return fmt.Errorf("persist acknowledged snapshot: %w", err)
 	}
+
 	return nil
 }
 
@@ -140,7 +185,9 @@ func preserveInaccessible(current, previous map[string]FileEntry, gaps []string)
 	for path, entry := range previous {
 		for _, gap := range gaps {
 			if path == gap || strings.HasPrefix(path, strings.TrimSuffix(gap, "/")+"/") {
-				if _, present := current[path]; !present { current[path] = entry }
+				if _, present := current[path]; !present {
+					current[path] = entry
+				}
 				break
 			}
 		}
@@ -181,7 +228,9 @@ func buildDiffs(currentMap, prevSnap map[string]FileEntry) []FileEntry {
 		if cur.Metadata != nil && cur.Metadata.OverlayOpaque {
 			prev, ok := prevSnap[path]
 			if !ok || prev.Metadata == nil || !prev.Metadata.OverlayOpaque {
-				e := cur; e.Op = "opaque"; diffs = append(diffs, e)
+				e := cur
+				e.Op = "opaque"
+				diffs = append(diffs, e)
 			}
 		}
 		if prev, ok := prevSnap[path]; !ok {
@@ -196,7 +245,9 @@ func buildDiffs(currentMap, prevSnap map[string]FileEntry) []FileEntry {
 		if _, ok := currentMap[path]; ok {
 			continue
 		}
-		if prev.Metadata != nil && prev.Metadata.Whiteout { continue }
+		if prev.Metadata != nil && prev.Metadata.Whiteout {
+			continue
+		}
 		diffs = append(diffs, FileEntry{
 			Path:      path,
 			Op:        "deleted",

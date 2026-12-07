@@ -9,7 +9,7 @@ rules:
     verbs: ["list"]
   {{- with .Values.ui.blockPolicyDeleteNames }}
   - apiGroups: ["admissionregistration.k8s.io"]
-    resources: ["validatingadmissionpolicies"]
+    resources: ["validatingadmissionpolicies", "validatingadmissionpolicybindings"]
     resourceNames: {{ . | toJson }}
     verbs: ["delete"]
   {{- end }}

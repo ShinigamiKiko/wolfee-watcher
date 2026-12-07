@@ -57,6 +57,8 @@ func registerInternalRoutes(mux *http.ServeMux, pushH *push.Handler, st *store.S
 		"/internal/pull/forensic":           pushH.HandleForensicDiff,
 		"/internal/pull/forensic-watches":   pushH.HandleForensicWatchesPull,
 		"/internal/pull/alert-rules":        pushH.HandleAlertRules,
+		"/internal/push/log-file":           pushH.HandleLogFile,
+		"/internal/pull/log-file-offset":    pushH.HandleLogFileOffset,
 		"/internal/push/logs":               pushH.HandleLogs,
 		"/internal/pull/logs":               pushH.HandleLogsPull,
 		"/internal/pull/log-cursors":        pushH.HandleLogCursors,

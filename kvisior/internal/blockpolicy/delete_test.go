@@ -2,6 +2,8 @@ package blockpolicy
 
 import (
 	"context"
+	"errors"
+	"k8s.io/apimachinery/pkg/runtime"
 	"testing"
 
 	admission "k8s.io/api/admissionregistration/v1"
@@ -14,22 +16,22 @@ import (
 func TestDeleteManaged(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
-		change func(*Pair, *deletion)
+		change func(*Pair, *policyVersion)
 		allow  bool
 	}{
 		{"managed", nil, true},
-		{"recreated", func(_ *Pair, d *deletion) { d.UID = "old" }, false},
-		{"stale version", func(_ *Pair, d *deletion) { d.ResourceVersion = "1" }, false},
-		{"externally owned policy", func(p *Pair, _ *deletion) {
+		{"recreated", func(_ *Pair, d *policyVersion) { d.UID = "old" }, false},
+		{"stale version", func(_ *Pair, d *policyVersion) { d.ResourceVersion = "1" }, false},
+		{"externally owned policy", func(p *Pair, _ *policyVersion) {
 			p.Policy.OwnerReferences = []meta.OwnerReference{{Name: "external", UID: "controller"}}
 		}, false},
-		{"external policy", func(p *Pair, _ *deletion) { delete(p.Policy.Labels, managedKey) }, false},
-		{"changed checks", func(p *Pair, _ *deletion) { p.Policy.Spec.Validations[0].Expression = "true" }, false},
-		{"external binding", func(p *Pair, _ *deletion) { p.Binding.OwnerReferences = nil }, false},
-		{"additional owner", func(p *Pair, _ *deletion) {
+		{"external policy", func(p *Pair, _ *policyVersion) { delete(p.Policy.Labels, managedKey) }, false},
+		{"changed checks", func(p *Pair, _ *policyVersion) { p.Policy.Spec.Validations[0].Expression = "true" }, false},
+		{"external binding", func(p *Pair, _ *policyVersion) { p.Binding.OwnerReferences = nil }, false},
+		{"additional owner", func(p *Pair, _ *policyVersion) {
 			p.Binding.OwnerReferences = append(p.Binding.OwnerReferences, meta.OwnerReference{Name: "other", UID: "other"})
 		}, false},
-		{"additional binding", func(p *Pair, _ *deletion) { p.Binding.Name = "external" }, false},
+		{"additional binding", func(p *Pair, _ *policyVersion) { p.Binding.Name = "external" }, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			pair, err := Build(Selection{Name: "managed", Namespace: "default", Mode: "Deny", Rules: []string{"privileged"}})
@@ -38,12 +40,18 @@ func TestDeleteManaged(t *testing.T) {
 			}
 			pair.Policy.UID = "current"
 			pair.Policy.ResourceVersion = "10"
+			pair.Binding.UID = "binding"
+			pair.Binding.ResourceVersion = "7"
 			pair.Binding.OwnerReferences = []meta.OwnerReference{{APIVersion: apiVersion, Kind: "ValidatingAdmissionPolicy", Name: "managed", UID: "current"}}
-			seen := deletion{UID: "current", ResourceVersion: "10"}
+			seen := policyVersion{UID: "current", ResourceVersion: "10"}
 			if tc.change != nil {
 				tc.change(&pair, &seen)
 			}
 			f := fake.NewSimpleClientset(pair.Policy, pair.Binding)
+			f.PrependReactor("delete", "validatingadmissionpolicybindings", func(action ktesting.Action) (bool, runtime.Object, error) {
+				opts := action.(ktesting.DeleteAction).GetDeleteOptions()
+				return len(opts.DryRun) > 0, nil, nil
+			})
 			c := Client{admissions: f.AdmissionregistrationV1()}
 			err = c.deleteManaged(context.Background(), "managed", seen)
 			if !tc.allow && !apierrors.IsConflict(err) {
@@ -57,17 +65,21 @@ func TestDeleteManaged(t *testing.T) {
 				if a.GetVerb() != "delete" {
 					continue
 				}
-				count++
-				if !a.Matches("delete", "validatingadmissionpolicies") {
-					t.Fatalf("unexpected delete: %v", a)
-				}
 				o := a.(ktesting.DeleteAction).GetDeleteOptions()
-				if o.Preconditions == nil || *o.Preconditions.UID != "current" || *o.Preconditions.ResourceVersion != "10" {
-					t.Fatal("missing delete preconditions")
+				if o.Preconditions == nil || o.Preconditions.UID == nil || o.Preconditions.ResourceVersion == nil {
+					t.Fatal("missing preconditions")
 				}
+				if a.Matches("delete", "validatingadmissionpolicybindings") {
+					if *o.Preconditions.UID != "binding" || *o.Preconditions.ResourceVersion != "7" {
+						t.Fatal("wrong binding preconditions")
+					}
+				} else if !a.Matches("delete", "validatingadmissionpolicies") || *o.Preconditions.UID != "current" || *o.Preconditions.ResourceVersion != "10" || o.PropagationPolicy == nil || *o.PropagationPolicy != meta.DeletePropagationOrphan {
+					t.Fatalf("unexpected policy delete: %v", a)
+				}
+				count++
 			}
-			if (count == 1) != tc.allow || count > 1 {
-				t.Fatalf("delete count %d", count)
+			if (tc.allow && count != 3) || (!tc.allow && count != 0) {
+				t.Fatalf("delete requests: %d", count)
 			}
 		})
 	}
@@ -86,5 +98,54 @@ func TestWebhookInventoryExposesOnlyMatchingRulesAndHandler(t *testing.T) {
 	}
 	if len(f.Actions()) != 1 || !f.Actions()[0].Matches("list", "validatingwebhookconfigurations") {
 		t.Fatal(f.Actions())
+	}
+}
+
+func TestBindingDeleteFailurePreservesPolicy(t *testing.T) {
+	pair, err := Build(Selection{Name: "managed", Namespace: "blue", Mode: "Deny", Rules: []string{"privileged"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pair.Policy.UID = "current"
+	pair.Policy.ResourceVersion = "10"
+	pair.Binding.OwnerReferences = []meta.OwnerReference{{APIVersion: apiVersion, Kind: "ValidatingAdmissionPolicy", Name: pair.Policy.Name, UID: pair.Policy.UID}}
+	f := fake.NewSimpleClientset(pair.Policy, pair.Binding)
+	f.PrependReactor("delete", "validatingadmissionpolicies", func(action ktesting.Action) (bool, runtime.Object, error) {
+		if len(action.(ktesting.DeleteAction).GetDeleteOptions().DryRun) == 0 {
+			t.Fatal("deleted policy after binding conflict")
+		}
+		return true, nil, nil
+	})
+	changed := conflict("managed", "binding changed")
+	f.PrependReactor("delete", "validatingadmissionpolicybindings", func(ktesting.Action) (bool, runtime.Object, error) { return true, nil, changed })
+	c := Client{admissions: f.AdmissionregistrationV1()}
+	if err := c.deleteManaged(context.Background(), "managed", policyVersion{"current", "10"}); !errors.Is(err, changed) {
+		t.Fatal(err)
+	}
+}
+
+func TestRejectedPolicyDeleteKeepsEnforcement(t *testing.T) {
+	pair, err := Build(Selection{Name: "managed", Namespace: "blue", Mode: "Deny", Rules: []string{"privileged"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pair.Policy.UID, pair.Policy.ResourceVersion = "current", "10"
+	pair.Binding.OwnerReferences = []meta.OwnerReference{{APIVersion: apiVersion, Kind: "ValidatingAdmissionPolicy", Name: pair.Policy.Name, UID: pair.Policy.UID}}
+	f := fake.NewSimpleClientset(pair.Policy, pair.Binding)
+	f.PrependReactor("delete", "validatingadmissionpolicybindings", func(a ktesting.Action) (bool, runtime.Object, error) {
+		if len(a.(ktesting.DeleteAction).GetDeleteOptions().DryRun) == 0 {
+			t.Fatal("removed enforcement before policy deletion")
+		}
+		return true, nil, nil
+	})
+	f.PrependReactor("delete", "validatingadmissionpolicies", func(ktesting.Action) (bool, runtime.Object, error) {
+		return true, nil, conflict("managed", "policy changed")
+	})
+	c := Client{admissions: f.AdmissionregistrationV1()}
+	if err := c.deleteManaged(context.Background(), "managed", policyVersion{"current", "10"}); !apierrors.IsConflict(err) {
+		t.Fatal(err)
+	}
+	if _, err := f.AdmissionregistrationV1().ValidatingAdmissionPolicyBindings().Get(context.Background(), "managed", meta.GetOptions{}); err != nil {
+		t.Fatal(err)
 	}
 }

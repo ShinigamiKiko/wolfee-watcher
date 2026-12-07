@@ -39,13 +39,16 @@ function Workspace({ cluster }) {
     [busy, setBusy] = useState(false),
     [notice, setNotice] = useState('');
   const reload = useCallback(() => setTick(x => x + 1), []);
+  const registryGeneration = useRef(0);
   const showingWebhooks = tab === 'webhooks';
   useEffect(() => {
     if (showingWebhooks) return;
     const a = new AbortController();
+    const generation = registryGeneration.current;
     setError('');
     request(root, { signal: a.signal })
       .then(raw => {
+        if (a.signal.aborted || generation !== registryGeneration.current) return;
         setRows(registry(raw));
         setWarnings(raw.warnings || []);
       })
@@ -116,10 +119,24 @@ function Workspace({ cluster }) {
   async function toggle(alerts) {
     setBusy(true);
     try {
-      await send(root + '/' + encodeURIComponent(row.name), 'PATCH', { alerts });
+      const { uid, resourceVersion } = row.docs[0].metadata;
+      const updated = await send(root + '/' + encodeURIComponent(row.name), 'PATCH', { alerts, uid, resourceVersion });
+      registryGeneration.current++;
+      setRows(current =>
+        current?.map(p => {
+          if (p.docs[0].metadata.uid !== uid || p.docs[0].metadata.resourceVersion !== resourceVersion) return p;
+          return {
+            ...p,
+            selection: { ...p.selection, alerts },
+            docs: [{ ...p.docs[0], ...updated }, ...p.docs.slice(1)],
+          };
+        }),
+      );
+
       reload();
     } catch (e) {
       setNotice(e.message);
+      reload();
     } finally {
       setBusy(false);
     }

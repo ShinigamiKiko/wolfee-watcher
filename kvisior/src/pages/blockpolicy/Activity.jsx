@@ -12,6 +12,13 @@ export function Activity({ policies, filter, setFilter, onSelect }) {
     [page, setPage] = useState(null),
     [error, setError] = useState(''),
     [tick, setTick] = useState(0);
+  const [previousFilter, setPreviousFilter] = useState(filter);
+  if (previousFilter !== filter) {
+    setPreviousFilter(filter);
+    setCursor(0);
+    setTrail([]);
+    setPage(null);
+  }
   useEffect(() => {
     const abort = new AbortController();
     const query = new URLSearchParams({
@@ -37,14 +44,7 @@ export function Activity({ policies, filter, setFilter, onSelect }) {
     <section className="bp-panel bp-history">
       <h2>Policy activity · last 24 hours</h2>
       <div className="bp-actions">
-        <select
-          aria-label="Filter activity by policy"
-          value={filter}
-          onChange={e => {
-            setFilter(e.target.value);
-            reset();
-          }}
-        >
+        <select aria-label="Filter activity by policy" value={filter} onChange={e => setFilter(e.target.value)}>
           <option value="">All policies</option>
           {[...new Set([...policies.map(p => p.name), ...(filter ? [filter] : [])])].map(n => (
             <option key={n}>{n}</option>

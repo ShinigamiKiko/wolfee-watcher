@@ -117,21 +117,38 @@ type LogEntry struct {
 	Log string    `json:"log"`
 }
 
-func (c *CentralClient) PushLogEntries(ctx context.Context, node, ns, pod, container string, entries []LogEntry) error {
-	return c.do(ctx, http.MethodPost, "/internal/push/logs", map[string]any{
-		"node": node, "ns": ns, "pod": pod, "container": container, "entries": entries,
-	}, nil)
+type LogFileBatch struct {
+	Node      string     `json:"node"`
+	NS        string     `json:"ns"`
+	Pod       string     `json:"pod"`
+	Container string     `json:"container"`
+	Source    string     `json:"source"`
+	Start     int64      `json:"start"`
+	End       int64      `json:"end"`
+	ResetFrom *int64     `json:"resetFrom,omitempty"`
+	Entries   []LogEntry `json:"entries"`
 }
 
-func (c *CentralClient) PullLogCursors(ctx context.Context, node string) (map[string]time.Time, error) {
-	var out struct {
-		Cursors map[string]time.Time `json:"cursors"`
+func (c *CentralClient) LogFileOffset(ctx context.Context, node, source string) (int64, error) {
+	q := url.Values{"node": {node}, "source": {source}}
+	return c.fileOffset(ctx, http.MethodGet, "/internal/pull/log-file-offset?"+q.Encode(), nil)
+}
+
+func (c *CentralClient) PushLogFile(ctx context.Context, b LogFileBatch) (int64, error) {
+	return c.fileOffset(ctx, http.MethodPost, "/internal/push/log-file", b)
+}
+
+func (c *CentralClient) fileOffset(ctx context.Context, method, path string, body any) (int64, error) {
+	var reply struct {
+		Offset *int64 `json:"offset"`
 	}
-	q := url.Values{"node": {node}}.Encode()
-	if err := c.do(ctx, http.MethodGet, "/internal/pull/log-cursors?"+q, nil, &out); err != nil {
-		return nil, err
+	if err := c.do(ctx, method, path, body, &reply); err != nil {
+		return 0, err
 	}
-	return out.Cursors, nil
+	if reply.Offset == nil || *reply.Offset < 0 {
+		return 0, fmt.Errorf("missing valid log file checkpoint")
+	}
+	return *reply.Offset, nil
 }
 
 func clusterID() string {

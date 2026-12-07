@@ -1,3 +1,4 @@
+import { kyvernoMode } from './kyvernoMode.js';
 import catalog from '../../../internal/blockpolicy/catalog.json';
 import legacyMessages from '../../../internal/blockpolicy/legacy-messages.json';
 import { dump, loadAll, JSON_SCHEMA } from 'js-yaml';
@@ -78,13 +79,14 @@ function matchScope(m) {
   return name && Object.keys(labels).length === 1 ? 'ns/' + name : 'Namespace labels';
 }
 export function kyRow(doc, imported = false) {
+  if (!imported && doc?.spec && doc.spec.rules == null) doc = { ...doc, spec: { ...doc.spec, rules: [] } };
   if (
     doc?.apiVersion !== 'kyverno.io/v1' ||
     !['Policy', 'ClusterPolicy'].includes(doc.kind) ||
     typeof doc.metadata?.name !== 'string' ||
     !doc.metadata.name ||
     !Array.isArray(doc.spec?.rules) ||
-    !doc.spec.rules.length ||
+    (imported && !doc.spec.rules.length) ||
     doc.spec.rules.some(r => !r || typeof r.name !== 'string')
   )
     throw Error('Provide a kyverno.io/v1 Policy or ClusterPolicy with named rules.');
@@ -110,28 +112,12 @@ export function kyRow(doc, imported = false) {
   if (doc.metadata.namespace != null && typeof doc.metadata.namespace !== 'string')
     throw Error('Invalid namespace name.');
   const ns = doc.kind === 'Policy' ? doc.metadata.namespace || 'default' : '*';
-  const modes = new Set();
-  for (const rule of doc.spec.rules) {
-    const checks = rule.validate ? [rule.validate] : rule.verifyImages;
-    if (!Array.isArray(checks) || !checks.length) {
-      modes.add(checks ? 'Unknown' : 'Observe');
-      continue;
-    }
-    for (const check of checks) {
-      if (check?.failureActionOverrides?.length || doc.spec.validationFailureActionOverrides?.length) {
-        modes.add('Mixed');
-      } else {
-        const action = check?.failureAction || doc.spec.validationFailureAction || 'Audit';
-        modes.add(action === 'Enforce' ? 'Deny' : action === 'Audit' ? 'Audit' : 'Unknown');
-      }
-    }
-  }
   return {
     id: [imported ? 'ky-file' : 'ky', doc.kind, ns, doc.metadata.name].join(':'),
     name: doc.metadata.name,
     source: 'ky',
     scope: ns === '*' ? 'all(cluster)' : 'ns/' + ns,
-    mode: modes.size === 1 ? [...modes][0] : 'Mixed',
+    ...kyvernoMode(doc.spec),
     docs: [doc],
     imported,
   };
@@ -184,6 +170,7 @@ export function registry(raw) {
         id: 'vap:' + name,
         name,
         source: 'vap',
+        blocking: modes.has('Deny'),
         mode: !linked.length ? 'Unbound' : modes.size === 1 ? [...modes][0] : 'Mixed',
         scope: [...scopes].join(', ') || '—',
         selection,

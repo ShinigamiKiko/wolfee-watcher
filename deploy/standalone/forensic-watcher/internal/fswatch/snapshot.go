@@ -8,45 +8,51 @@ import (
 	"io/fs"
 	"log"
 	"os"
-	"path/filepath"
-	"strings"
+	"syscall"
 	"time"
-
-	"golang.org/x/sys/unix"
 )
 
 func (w *Watcher) snapDir(dir string) ([]FileEntry, error) {
 	entries, gaps, err := w.snapDirWithGaps(dir)
-	if len(gaps) > 0 { log.Printf("[fswatch] snapshot has %d unreadable paths under %s", len(gaps), dir) }
+	if len(gaps) > 0 {
+		log.Printf("[fswatch] snapshot has %d unreadable paths under %s", len(gaps), dir)
+	}
 	return entries, err
 }
 
 func (w *Watcher) snapDirWithGaps(dir string) ([]FileEntry, []string, error) {
-	if _, err := os.Stat(dir); os.IsNotExist(err) {
-		return nil, nil, fmt.Errorf("upperdir not found: %s", dir)
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return nil, nil, err
 	}
+	defer root.Close()
 
 	var entries []FileEntry
 	var gaps []string
-	err := filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
+	err = fs.WalkDir(root.FS(), ".", func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
-			if path != dir && os.IsPermission(err) {
-				gaps = append(gaps, strings.TrimPrefix(path, dir))
-				if d != nil && d.IsDir() { return filepath.SkipDir }
+			if path != "." && os.IsPermission(err) {
+				gaps = append(gaps, "/"+path)
+				if d != nil && d.IsDir() {
+					return fs.SkipDir
+				}
 				return nil
 			}
 			return err
 		}
-		if path == dir {
+		if path == "." {
 			return nil
 		}
 		if len(entries) >= maxFilesPerDiff {
 			return fmt.Errorf("snapshot exceeds limit of %d files", maxFilesPerDiff)
 		}
-		rel := strings.TrimPrefix(path, dir)
-		info, err := d.Info()
+		rel := "/" + path
+		info, err := root.Lstat(path)
 		if err != nil {
-			if os.IsPermission(err) { gaps = append(gaps, rel); return nil }
+			if os.IsPermission(err) {
+				gaps = append(gaps, rel)
+				return nil
+			}
 			return err
 		}
 		e := FileEntry{
@@ -54,15 +60,24 @@ func (w *Watcher) snapDirWithGaps(dir string) ([]FileEntry, []string, error) {
 			Size:  info.Size(),
 			Mtime: info.ModTime().UTC().Format(time.RFC3339Nano),
 		}
-		e.Metadata, err = readMetadata(path, info)
+		e.Metadata, err = readMetadata(root, path, info)
 		if err != nil {
-			if os.IsPermission(err) { gaps = append(gaps, rel); if d.IsDir() { return filepath.SkipDir }; return nil }
+			if os.IsPermission(err) {
+				gaps = append(gaps, rel)
+				if d.IsDir() {
+					return fs.SkipDir
+				}
+				return nil
+			}
 			return err
 		}
 		if info.Mode().IsRegular() && info.Size() > 0 && info.Size() <= 10*1024*1024 {
-			e.SHA256, err = hashFile(path, info)
+			e.SHA256, err = hashFile(root, path, info)
 			if err != nil {
-				if os.IsPermission(err) { gaps = append(gaps, rel); return nil }
+				if os.IsPermission(err) {
+					gaps = append(gaps, rel)
+					return nil
+				}
 				return err
 			}
 		}
@@ -75,7 +90,9 @@ func (w *Watcher) snapDirWithGaps(dir string) ([]FileEntry, []string, error) {
 // Container-qualified virtual paths keep identically named files independent.
 func (w *Watcher) snapContainers(dirs map[string]string) ([]FileEntry, error) {
 	entries, gaps, err := w.snapContainersWithGaps(dirs)
-	if len(gaps) > 0 { log.Printf("[fswatch] snapshot has %d unreadable paths", len(gaps)) }
+	if len(gaps) > 0 {
+		log.Printf("[fswatch] snapshot has %d unreadable paths", len(gaps))
+	}
 	return entries, err
 }
 
@@ -84,31 +101,40 @@ func (w *Watcher) snapContainersWithGaps(dirs map[string]string) ([]FileEntry, [
 	var gaps []string
 	for name, dir := range dirs {
 		entries, missing, err := w.snapDirWithGaps(dir)
-		if err != nil { return nil, nil, fmt.Errorf("container %s: %w", name, err) }
-		for i := range entries { entries[i].Path = "/containers/" + name + entries[i].Path }
-		for _, path := range missing { gaps = append(gaps, "/containers/"+name+path) }
+		if err != nil {
+			return nil, nil, fmt.Errorf("container %s: %w", name, err)
+		}
+		for i := range entries {
+			entries[i].Path = "/containers/" + name + entries[i].Path
+		}
+		for _, path := range missing {
+			gaps = append(gaps, "/containers/"+name+path)
+		}
 		all = append(all, entries...)
 	}
 	return all, gaps, nil
 }
 
-func hashFile(path string, expected os.FileInfo) (string, error) {
-	fd, err := unix.Open(path, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
+func hashFile(root *os.Root, name string, expected os.FileInfo) (string, error) {
+	f, err := root.OpenFile(name, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return "", err
 	}
-	f := os.NewFile(uintptr(fd), path)
 	defer f.Close()
-	opened, err := f.Stat()
-	if err != nil { return "", err }
-	if !opened.Mode().IsRegular() || !os.SameFile(expected, opened) || opened.Size() != expected.Size() {
-		return "", fmt.Errorf("file changed during snapshot: %s", path)
+	info, err := f.Stat()
+	if err != nil {
+		return "", err
+	}
+	if !info.Mode().IsRegular() || !os.SameFile(info, expected) || info.Size() != expected.Size() {
+		return "", fmt.Errorf("file changed before hashing %s", name)
 	}
 	h := sha256.New()
-	n, err := io.Copy(h, io.LimitReader(f, expected.Size()+1))
+	n, err := io.Copy(h, io.LimitReader(f, info.Size()+1))
 	if err != nil {
 		return "", err
 	}
-	if n != expected.Size() { return "", fmt.Errorf("file size changed during snapshot: %s", path) }
+	if n != info.Size() {
+		return "", fmt.Errorf("file size changed while hashing %s", name)
+	}
 	return hex.EncodeToString(h.Sum(nil)), nil
 }
