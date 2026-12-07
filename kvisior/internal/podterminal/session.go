@@ -85,11 +85,12 @@ func (k kubeRunner) exec(ctx context.Context, t target, cmd []string, streams re
 }
 
 type Service struct {
-	grants map[string][]string
-	runner func(string) (runner, error)
-	mu     sync.Mutex
-	active map[string]int
-	count  int
+	grants  map[string][]string
+	runner  func(string) (runner, error)
+	mu      sync.Mutex
+	active  map[string]int
+	count   int
+	drained chan struct{}
 }
 
 func InCluster() *Service {
@@ -120,7 +121,7 @@ func (s *Service) Allowed(user, namespace string) bool {
 func (s *Service) acquire(user string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.count >= 12 || s.active[user] >= 2 {
+	if s.drained != nil || s.count >= 12 || s.active[user] >= 2 {
 		return false
 	}
 	s.count++
@@ -131,9 +132,32 @@ func (s *Service) release(user string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.count--
+	if s.count == 0 && s.drained != nil {
+		close(s.drained)
+	}
 	s.active[user]--
 	if s.active[user] == 0 {
 		delete(s.active, user)
+	}
+}
+
+// Wait for registered shells to be cleaned up on graceful exit. net/http
+// Shutdown does not wait for hijacked WebSocket connections.
+func (s *Service) Drain(ctx context.Context) error {
+	s.mu.Lock()
+	if s.drained == nil {
+		s.drained = make(chan struct{})
+		if s.count == 0 {
+			close(s.drained)
+		}
+	}
+	drained := s.drained
+	s.mu.Unlock()
+	select {
+	case <-drained:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
 	}
 }
 

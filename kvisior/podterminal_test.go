@@ -125,3 +125,22 @@ func TestTerminalProxyUpgradeIsolatesCredentials(t *testing.T) {
 		}
 	}
 }
+
+func TestTerminalClusterAvailabilityFailsClosed(t *testing.T) {
+	g := terminalGateway{}
+	if g.clusterEnabled(context.Background(), "example") {
+		t.Fatal("missing registry allowed")
+	}
+	for _, test := range []struct {
+		enabled bool
+		err     error
+		want    bool
+	}{{true, nil, true}, {false, nil, false}, {true, errors.New("offline"), false}} {
+		g.lookupCluster = func(context.Context, string) (string, bool, error) {
+			return "https://untrusted.invalid", test.enabled, test.err
+		}
+		if g.clusterEnabled(context.Background(), "example") != test.want {
+			t.Fatal("unexpected availability", test)
+		}
+	}
+}

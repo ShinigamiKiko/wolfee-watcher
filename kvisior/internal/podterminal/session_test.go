@@ -163,3 +163,24 @@ func TestReplacementAfterUpgradeRefusesUserInput(t *testing.T) {
 		t.Fatalf("err=%v ready=%t input=%q", err, ready, r.received)
 	}
 }
+
+func TestDrainWaitsForShellCleanup(t *testing.T) {
+	s := &Service{active: map[string]int{}}
+	if !s.acquire("alice") {
+		t.Fatal("session was not acquired")
+	}
+	ctx, done := context.WithCancel(context.Background())
+	done()
+	if s.Drain(ctx) == nil {
+		t.Fatal("returned before cleanup")
+	}
+	if s.acquire("late") {
+		t.Fatal("session admitted during shutdown")
+	}
+	s.release("alice")
+	wait, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if err := s.Drain(wait); err != nil {
+		t.Fatal(err)
+	}
+}

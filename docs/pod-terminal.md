@@ -1,6 +1,6 @@
 # Pod terminal
 
-In **Forensics**, open a running pod, choose **Terminal**, select a running container and press **Start terminal**. The window checks `/bin/bash` and `/bin/sh` with a fixed no-op, then starts the first available shell with an interactive TTY. Close the window, type `exit` or choose **Disconnect** to end the exec stream. On disconnect the backend checks the original container and signals the registered shell, using a per-session marker to guard against PID reuse. If the API becomes unreachable or permission is withdrawn during cleanup, the edge logs an unconfirmed cleanup. Detached processes started by the user follow the container's own process lifecycle.
+In **Forensics**, open a running pod, choose **Terminal**, select a running container and press **Start terminal**. The window checks `/bin/bash` and `/bin/sh` with a fixed no-op, then starts the first available shell with an interactive TTY. Close the window, type `exit` or choose **Disconnect** to end the exec stream. On disconnect the backend checks the original container and signals the registered shell, using a per-session marker to guard against PID reuse. If the API becomes unreachable or permission is withdrawn during cleanup, the edge logs an unconfirmed cleanup. If the edge process is killed abruptly, it cannot run its cleanup. Processes detached by a command, or explicitly substituted for the shell with exec, follow the container's own process lifecycle.
 
 ## Enable on an edge
 
@@ -21,7 +21,7 @@ Each edge replica allows two concurrent sessions per user and twelve in total. T
 
 ## Connect a hub
 
-On a hub, the browser connects to the same HTTPS origin. Configure a separate, randomly generated key of at least 32 bytes per edge. Store the key outside Git. On the edge, set `ui.terminal.edgeKeySecret` to an existing Secret in the installation namespace containing the key under `key`. On the hub, set `ui.terminal.peersSecret` to an existing Secret with a `peers.json` entry. For a hub running outside Helm, supply its contents in `KVISIOR_TERMINAL_PEERS`.
+On a hub, the browser connects to the same HTTPS origin. The selected cluster must be enabled in the registry. The hub rechecks both cluster availability and the administrator session during use. Configure a separate, randomly generated key of at least 32 bytes per edge. Store the key outside Git. On the edge, set `ui.terminal.edgeKeySecret` to an existing Secret in the installation namespace containing the key under `key`. On the hub, set `ui.terminal.peersSecret` to an existing Secret with a `peers.json` entry. For a hub running outside Helm, supply its contents in `KVISIOR_TERMINAL_PEERS`.
 
 ```json
 {"staging":{"url":"https://edge.example.org:8443","key":"<the dedicated random key for staging>"}}

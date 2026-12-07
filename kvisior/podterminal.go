@@ -27,17 +27,21 @@ type terminalPeer struct {
 	Key string
 }
 type terminalGateway struct {
-	root      context.Context
-	auth      *auth.Manager
-	transport http.RoundTripper
-	peers     map[string]terminalPeer
-	key       string
-	local     *podterminal.Service
+	root          context.Context
+	auth          *auth.Manager
+	transport     http.RoundTripper
+	peers         map[string]terminalPeer
+	key           string
+	local         *podterminal.Service
+	lookupCluster func(context.Context, string) (string, bool, error)
 }
 
-func registerPodTerminal(ctx context.Context, mux *http.ServeMux, mgr *auth.Manager, fed *federation) {
+func registerPodTerminal(ctx context.Context, mux *http.ServeMux, mgr *auth.Manager, fed *federation) func() {
 	g := &terminalGateway{root: ctx, auth: mgr, transport: fed.transport, local: podterminal.InCluster(),
 		key: os.Getenv("KVISIOR_TERMINAL_EDGE_KEY")}
+	if fed.st != nil {
+		g.lookupCluster = fed.st.ClusterEndpoint
+	}
 	if raw := os.Getenv("KVISIOR_TERMINAL_PEERS"); raw != "" && clusterctx.Hub() {
 		peers := map[string]terminalPeer{}
 		if err := json.Unmarshal([]byte(raw), &peers); err != nil {
@@ -54,6 +58,16 @@ func registerPodTerminal(ctx context.Context, mux *http.ServeMux, mgr *auth.Mana
 	}
 	mux.Handle("GET "+podterminal.Path+"/access", g)
 	mux.Handle("GET "+podterminal.Path+"/stream", g)
+	return func() {
+		if g.local == nil {
+			return
+		}
+		timeout, done := context.WithTimeout(context.Background(), 8*time.Second)
+		defer done()
+		if err := g.local.Drain(timeout); err != nil {
+			slog.Warn("pod_terminal_shutdown_timed_out")
+		}
+	}
 }
 
 func terminalEndpoint(p terminalPeer) (*url.URL, bool) {
@@ -64,6 +78,17 @@ func terminalEndpoint(p terminalPeer) (*url.URL, bool) {
 func terminalOrigin(r *http.Request) bool {
 	origin, err := url.Parse(r.Header.Get("Origin"))
 	return err == nil && origin.Scheme == "https" && strings.EqualFold(origin.Host, r.Host) && origin.User == nil && origin.Path == "" && origin.RawQuery == "" && origin.Fragment == ""
+}
+
+func (g *terminalGateway) clusterEnabled(ctx context.Context, cluster string) bool {
+	if g.lookupCluster == nil {
+		return false
+	}
+	// The registry controls availability. Only the operator-pinned URL is dialed.
+	check, done := context.WithTimeout(ctx, 3*time.Second)
+	defer done()
+	_, enabled, err := g.lookupCluster(check, cluster)
+	return err == nil && enabled
 }
 
 func (g *terminalGateway) browserActor(r *http.Request) string {
@@ -109,6 +134,11 @@ func (g *terminalGateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 	stop := context.AfterFunc(g.root, cancel)
 	defer stop()
+	hub := clusterctx.Hub()
+	if hub && !g.clusterEnabled(ctx, cluster) {
+		terminalUnavailable(w, stream)
+		return
+	}
 	if stream && !delegated {
 		// Resolve the original browser session again even on a long-lived upgrade.
 		go func() {
@@ -120,7 +150,7 @@ func (g *terminalGateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 					return
 				case <-tick.C:
 					check, finish := context.WithTimeout(ctx, 4*time.Second)
-					valid := g.browserActor(r.WithContext(check)) == actor
+					valid := g.browserActor(r.WithContext(check)) == actor && (!hub || g.clusterEnabled(check, cluster))
 					finish()
 					if !valid {
 						cancel()
@@ -130,7 +160,7 @@ func (g *terminalGateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 		}()
 	}
-	if clusterctx.Hub() {
+	if hub {
 		peer := g.peers[cluster]
 		target, ok := terminalEndpoint(peer)
 		if !ok {
