@@ -290,17 +290,17 @@ func (c *Consumer) Run(ctx context.Context) error {
 func (c *Consumer) persistRecord(ctx context.Context, r *kgo.Record) error {
 	// Evaluation can consume correlation state. Keep its results until every write succeeds.
 	for _, a := range c.evaluateRaw(ctx, r.Value) {
-		if c.isDuplicate(a) {
-			continue
-		}
 		for {
 			if err := ctx.Err(); err != nil {
 				return err
 			}
 			ruleID, err := runtimepolicy.FirstMatch(ctx, c.pool, r.Value)
 			if err == nil {
+				a.PolicyID = ruleID
+				if c.isDuplicate(a) {
+					break
+				}
 				if ruleID != "" {
-					a.PolicyID = ruleID
 					err = c.emit(ctx, a, r)
 				} else {
 					a.ID = fmt.Sprintf("%s:%d:%d:%s", r.Topic, r.Partition, r.Offset, a.Kind)
@@ -312,6 +312,8 @@ func (c *Consumer) persistRecord(ctx context.Context, r *kgo.Record) error {
 				}
 			}
 			if err == nil {
+				c.markEmitted(a)
+				c.anomalies.Add(1)
 				break
 			}
 
@@ -323,8 +325,6 @@ func (c *Consumer) persistRecord(ctx context.Context, r *kgo.Record) error {
 			case <-time.After(time.Second):
 			}
 		}
-		c.markEmitted(a)
-		c.anomalies.Add(1)
 	}
 	return nil
 }

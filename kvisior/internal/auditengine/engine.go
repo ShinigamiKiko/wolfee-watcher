@@ -30,9 +30,10 @@ var sevRank = map[string]int{
 }
 
 type LogRecord struct {
-	PolicyHits []activity.Hit   `json:"blockPolicyHits,omitempty"`
-	EventUID   string           `json:"eventUid,omitempty"`
-	Event      auditrules.Event `json:"event"`
+	BlockHitsOnly bool             `json:"blockHitsOnly,omitempty"`
+	PolicyHits    []activity.Hit   `json:"blockPolicyHits,omitempty"`
+	EventUID      string           `json:"eventUid,omitempty"`
+	Event         auditrules.Event `json:"event"`
 }
 
 type Engine struct {

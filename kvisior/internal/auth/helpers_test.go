@@ -24,7 +24,7 @@ func (f *fakeStore) VerifyPassword(ctx context.Context, u, p string) (accounts.U
 	return accounts.User{}, fmt.Errorf("invalid credentials")
 }
 
-func (f *fakeStore) CreateSession(ctx context.Context, userID string, ttl time.Duration) (accounts.Session, error) {
+func (f *fakeStore) CreateSession(ctx context.Context, userID, credential string, ttl time.Duration) (accounts.Session, error) {
 	if f.createSession != nil {
 		return f.createSession(ctx, userID, ttl)
 	}

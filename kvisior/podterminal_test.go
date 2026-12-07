@@ -63,7 +63,7 @@ func (s *terminalAuthStore) LookupSession(_ context.Context, id string) (account
 	if id != "test-browser" {
 		return accounts.User{}, errors.New("invalid session")
 	}
-	return accounts.User{Username: "alice", EffectiveRole: s.role}, nil
+	return accounts.User{Username: "alice", EffectiveRole: s.role, TerminalSubject: strings.Repeat("a", 64)}, nil
 }
 
 func TestTerminalRequiresCurrentBrowserAdmin(t *testing.T) {
@@ -71,7 +71,7 @@ func TestTerminalRequiresCurrentBrowserAdmin(t *testing.T) {
 	g := terminalGateway{auth: auth.New(store, true)}
 	r := httptest.NewRequest(http.MethodGet, "https://hub.example", nil)
 	r.AddCookie(&http.Cookie{Name: auth.CookieName, Value: "test-browser"})
-	if g.browserActor(r) != "alice" {
+	if g.browserActor(r) != strings.Repeat("a", 64) {
 		t.Fatal("valid session denied")
 	}
 	store.role = "viewer"
@@ -111,7 +111,7 @@ func TestTerminalProxyUpgradeIsolatesCredentials(t *testing.T) {
 	headers.Set("Origin", "https://hub.example")
 	headers.Set(federationTokenHeader, "ordinary")
 	d := websocket.Dialer{Subprotocols: []string{protocol}}
-	ws, res, err := d.Dial("ws"+strings.TrimPrefix(hub.URL, "http"), headers)
+	ws, res, err := d.Dial("ws"+strings.TrimPrefix(hub.URL, "http")+podterminal.Path+"/stream", headers)
 	if res != nil {
 		defer res.Body.Close()
 	}
@@ -158,7 +158,7 @@ func TestRevokedBrowserSessionClosesHubUpgrade(t *testing.T) {
 	const key = "dedicated-test-key-000000000000000000"
 	upstreamClosed := make(chan struct{})
 	edge := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get(terminalKey) != key || r.Header.Get(terminalActor) != "alice" || r.Header.Get("Cookie") != "" {
+		if r.Header.Get(terminalKey) != key || r.Header.Get(terminalActor) != strings.Repeat("a", 64) || r.Header.Get("Cookie") != "" {
 			http.Error(w, "denied", 403)
 			return
 		}

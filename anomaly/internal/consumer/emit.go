@@ -143,7 +143,7 @@ func (a *AnomalyEvent) dedupExtra() string {
 }
 
 func (c *Consumer) dedupKey(a *AnomalyEvent) string {
-	key := a.SrcNamespace + "/" + a.SrcPod + "/" + a.SrcProcess + "/" + a.Syscall + "/" + string(a.Kind)
+	key := a.PolicyID + "/" + a.SrcNamespace + "/" + a.SrcPod + "/" + a.SrcProcess + "/" + a.Syscall + "/" + string(a.Kind)
 	if a.DstIP != "" {
 		key += "/" + a.DstIP
 	}

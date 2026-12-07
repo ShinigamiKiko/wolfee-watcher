@@ -255,3 +255,96 @@ func migrateAuditRules(ctx context.Context, pool *pgxpool.Pool) error {
 	slog.Info("audit_rules_seeded", "component", "central/audit-rules", "builtins", builtins, "policies", len(convertedIDs), "converted", converted, "unconverted", kept, "violations_moved", moved.RowsAffected())
 	return nil
 }
+
+// Older releases converted collection policies into classifier rows and deleted
+// the original rows. Restore only scopes that the conversion actually retained.
+func restoreAuditCollection(ctx context.Context, pool *pgxpool.Pool) error {
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+	tag, err := tx.Exec(ctx, `INSERT INTO schema_migrations(version) VALUES('0028-restore-audit-collection') ON CONFLICT DO NOTHING`)
+	if err != nil || tag.RowsAffected() == 0 {
+		return err
+	}
+	// A prior schema marker proves 0013 ran with the destructive, pre-0027
+	// migrator. On newer installations an absent policy may be an explicit deletion.
+	var oldConversion bool
+	if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM schema_migrations old
+       JOIN schema_migrations later ON later.applied_at>=old.applied_at
+       WHERE old.version='0013-audit-rules' AND left(later.version,4) BETWEEN '0014' AND '0026')`).Scan(&oldConversion); err != nil {
+		return err
+	}
+	if !oldConversion {
+		return tx.Commit(ctx)
+	}
+	var ordinary []string
+	for _, c := range auditrules.Catalog {
+		if c.Kind != auditrules.KindExec && c.Kind != auditrules.KindAttach && c.Kind != auditrules.KindPortForward {
+			ordinary = append(ordinary, c.ID)
+		}
+	}
+	for _, check := range auditrules.Catalog {
+		access := check.Kind == auditrules.KindExec || check.Kind == auditrules.KindAttach || check.Kind == auditrules.KindPortForward
+		// New rules use generated custom IDs. Converted ones use parent:check.
+		// For access-only classifiers 0013 erased the namespace. Only an
+		// unambiguous sibling from the same conversion can supply it.
+		const scopes = `WITH candidates AS (
+           SELECT a.*, left(a.id,length(a.id)-length($1)-1) parent
+           FROM audit_rules a WHERE a.origin='custom' AND right(a.id,length($1)+1)=':'||$1
+        ), scoped AS (
+           SELECT c.*, CASE WHEN NOT $2::boolean THEN COALESCE(c.spec->>'ns','*') ELSE (
+             SELECT CASE WHEN count(DISTINCT COALESCE(s.spec->>'ns','*'))=1 THEN min(COALESCE(s.spec->>'ns','*')) END
+             FROM unnest($3::text[]) k JOIN audit_rules s ON s.id=c.parent||':'||k AND s.origin='custom'
+             WHERE s.created_at=c.created_at) END ns FROM candidates c
+           WHERE NOT EXISTS(SELECT 1 FROM runtime_policies p WHERE p.id=c.parent)
+        ) `
+		var missing int
+		if err := tx.QueryRow(ctx, scopes+`SELECT count(*) FROM scoped WHERE ns IS NULL AND (enabled OR alert)`, check.ID, access, ordinary).Scan(&missing); err != nil {
+			return err
+		}
+		if missing > 0 {
+			slog.Warn("audit_scope_requires_operator", "check", check.ID, "policies", missing, "action", "select the original namespace in Policy Management")
+		}
+		_, err = tx.Exec(ctx, scopes+`INSERT INTO runtime_policies(id,data,updated_at,active_from)
+           SELECT recovered,jsonb_build_object('id',recovered,'name',name,'detType','Audit','enabled',enabled OR alert,
+             'sev',severity,'alertOnly',alert,'namespace',CASE WHEN ns='*' THEN '' ELSE ns END,
+             'auditChecks',jsonb_build_array($1::text)),updated_at,created_at
+           FROM (SELECT scoped.*, 'restored-'||encode(sha256(convert_to(id,'UTF8')),'hex') recovered FROM scoped WHERE ns IS NOT NULL) r
+           ON CONFLICT(id) DO NOTHING`, check.ID, access, ordinary)
+		if err != nil {
+			return err
+		}
+	}
+	return tx.Commit(ctx)
+}
+
+// Upgrade only the policy selection schema on an existing managed installation.
+// Container-specific role and bootstrap credentials are intentionally unnecessary.
+func upgradePolicyRetention(ctx context.Context, pool *pgxpool.Pool) error {
+	var ready bool
+	if err := pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE version IN ('0027-policy-retention','0028-audit-admission'))`).Scan(&ready); err != nil {
+		return err
+	}
+	if !ready {
+		return fmt.Errorf("policy retention upgrade requires schema 0027")
+	}
+	if _, err := pool.Exec(ctx, `ALTER TABLE runtime_policies ADD COLUMN IF NOT EXISTS active_from timestamptz;
+       ALTER TABLE audit_rules ADD COLUMN IF NOT EXISTS active_from timestamptz;`); err != nil {
+		return err
+	}
+	for _, stmt := range schema.AuditSelectionInboxDDL {
+		if _, err := pool.Exec(ctx, stmt); err != nil {
+			return err
+		}
+	}
+	if err := restoreAuditCollection(ctx, pool); err != nil {
+		return err
+	}
+	if err := addBuiltinRules(ctx, pool); err != nil {
+		return err
+	}
+	_, err := pool.Exec(ctx, `INSERT INTO schema_migrations(version) VALUES($1) ON CONFLICT DO NOTHING`, schema.Version)
+	return err
+}

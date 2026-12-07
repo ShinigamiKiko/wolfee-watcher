@@ -409,3 +409,23 @@ func TestUnselectedEventNeverEntersInbox(t *testing.T) {
 		t.Fatalf("queued %d: %v", count, err)
 	}
 }
+
+func TestAcceptedBatchSurvivesPolicyRemoval(t *testing.T) {
+	f := database(t)
+	ctx := context.Background()
+	w := httptest.NewRecorder()
+	NewReceiver(f.st, 5).Events(w, f.request(`{"events":[`+string(rawEvent("accepted-before-removal"))+`]}`))
+	if w.Code != 202 {
+		t.Fatalf("status %d: %s", w.Code, w.Body.String())
+	}
+	if _, err := f.pool.Exec(ctx, `DELETE FROM runtime_policies WHERE id=$1`, "scope-"+f.cluster); err != nil {
+		t.Fatal(err)
+	}
+	worked, err := f.st.ProcessAuditBatch(ctx, func(ctx context.Context, b store.AuditBatch) error { return Process(ctx, f.engine, b) })
+	if err != nil || !worked {
+		t.Fatalf("process %v %v", worked, err)
+	}
+	if n, _, _ := f.counts(t); n != 1 {
+		t.Fatalf("accepted events persisted: %d", n)
+	}
+}

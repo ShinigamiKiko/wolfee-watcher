@@ -24,6 +24,10 @@ var Catalog = []Builtin{
 	{"job-create", "Workloads", "Job created", KindCreate, "jobs", SevLow, false},
 	{"cronjob-create", "Workloads", "CronJob created", KindCreate, "cronjobs", SevMedium, false},
 
+	{"get-secrets", "Reads", "Get secrets", KindGet, "secrets", SevLow, false},
+	{"list-secrets", "Reads", "List secrets", KindList, "secrets", SevLow, false},
+	{"get-pods", "Reads", "Get pods", KindGet, "pods", SevLow, false},
+	{"list-pods", "Reads", "List pods", KindList, "pods", SevLow, false},
 	{"secret-create", "Secrets", "Secret created", KindCreate, "secrets", SevMedium, false},
 	{"secret-delete", "Secrets", "Secret deleted", KindDelete, "secrets", SevMedium, true},
 	{"configmap-update", "Secrets", "ConfigMap updated", KindUpdate, "configmaps", SevLow, false},

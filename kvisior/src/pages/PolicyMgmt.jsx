@@ -1,4 +1,4 @@
-import { useState, useMemo, useEffect, useCallback } from 'react';
+import { useState, useMemo, useEffect, useCallback, useRef } from 'react';
 import { useApp } from '../context/AppContext';
 import { useBridge } from '../context/BridgeContext';
 import { SevBadge, Tabs } from '../components/ui';
@@ -25,13 +25,16 @@ export function PolicyMgmt() {
   const [tab, setTab] = useState('policies');
   const [search, setSearch] = useState('');
 
+  const revision = useRef(null);
+  const saving = useRef(false);
   useEffect(() => {
     let alive = true;
     const load = async () => {
-      const r = await fetchRulesFromAPI();
+      const r = await fetchRulesFromAPI(true);
       if (!alive) return;
       if (r !== null) {
-        setRules(r);
+        revision.current = r.revision;
+        setRules(r.rules);
         setLoading(false);
       } else {
         setTimeout(load, 3000);
@@ -50,19 +53,21 @@ export function PolicyMgmt() {
     return () => window.removeEventListener('sw-rules-save-failed', h);
   }, [toast]);
 
-  const persist = useCallback(computeNext => {
-    let prev, next;
-    setRules(p => {
-      prev = p;
-      next = computeNext(p);
-      return next;
-    });
-    Promise.resolve().then(() =>
-      saveRuntimeRules(next).then(ok => {
-        if (!ok) setRules(prev);
-      }),
-    );
-  }, []);
+  const persist = useCallback(async computeNext => {
+    if (saving.current || !revision.current) return;
+    saving.current = true;
+    try {
+      const next = computeNext(rules);
+      const tag = await saveRuntimeRules(next, revision.current);
+      if (tag) {
+        revision.current = tag;
+        setRules(next);
+      } else {
+        const fresh = await fetchRulesFromAPI(true);
+        if (fresh) { revision.current = fresh.revision; setRules(fresh.rules); }
+      }
+    } finally { saving.current = false; }
+  }, [rules]);
 
   const addOrUpdate = useCallback(
     rule => {

@@ -49,12 +49,23 @@ func main() {
 	}
 	defer pool.Close()
 
+	if len(os.Args) == 2 && os.Args[1] == "--upgrade-policy-retention" {
+		if err := upgradePolicyRetention(ctx, pool); err != nil {
+			slog.Error("policy_retention_upgrade_failed", "error", err)
+			os.Exit(1)
+		}
+		return
+	}
 	if err := applyDDL(ctx, pool); err != nil {
 		slog.Error("schema_failed", "component", "central/migrate", "error", err)
 		os.Exit(1)
 	}
 	if err := migrateAuditRules(ctx, pool); err != nil {
 		slog.Error("audit_rules_failed", "component", "central/migrate", "error", err)
+		os.Exit(1)
+	}
+	if err := restoreAuditCollection(ctx, pool); err != nil {
+		slog.Error("audit_collection_migration_failed", "error", err)
 		os.Exit(1)
 	}
 	if err := addBuiltinRules(ctx, pool); err != nil {

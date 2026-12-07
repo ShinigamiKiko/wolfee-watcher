@@ -94,21 +94,28 @@ func rejected(err error, cluster, key string) bool {
 }
 
 func (e *Engine) IngestEvents(ctx context.Context, cluster string, raws []json.RawMessage) error {
+	return e.ingestEvents(ctx, cluster, raws, false)
+}
+
+func (e *Engine) IngestAcceptedEvents(ctx context.Context, cluster string, raws []json.RawMessage) error {
+	return e.ingestEvents(ctx, cluster, raws, true)
+}
+
+func (e *Engine) ingestEvents(ctx context.Context, cluster string, raws []json.RawMessage, accepted bool) error {
 	if err := e.ensureRules(ctx); err != nil {
 		return err
 	}
 	e.store.EnsureClusterCached(cluster)
 	type item struct {
-		key string
-		p   prepared
+		key       string
+		p         prepared
+		candidate auditrules.Event
 	}
 	items := make([]item, 0, len(raws))
 	keys := make([]string, 0, len(raws))
 	scope := e.store.Cluster(cluster)
-	selection, err := scope.AuditSelection(ctx)
-	if err != nil {
-		return err
-	}
+	var selection store.AuditSelection
+	selectionLoaded := false
 	trusted, err := e.trusted(ctx, cluster)
 	if err != nil {
 		return err
@@ -119,9 +126,7 @@ func (e *Engine) IngestEvents(ctx context.Context, cluster string, raws []json.R
 			slog.Warn("audit_event_unreadable", "component", "kvisior/audit", "error", err)
 			continue
 		}
-		if !selection.Includes(ev) {
-			continue
-		}
+		candidate := *ev
 		sanitize(ev)
 		ev.ClientIP = auditrules.ClientIP(ev.SourceIPs, trusted)
 		ev.Allowed = nil
@@ -131,7 +136,7 @@ func (e *Engine) IngestEvents(ctx context.Context, cluster string, raws []json.R
 			continue
 		}
 		key := "admission:" + ev.ID
-		items = append(items, item{key: key, p: p})
+		items = append(items, item{key: key, p: p, candidate: candidate})
 		keys = append(keys, key)
 	}
 	progress, err := scope.AuditProgress(ctx, keys)
@@ -141,6 +146,18 @@ func (e *Engine) IngestEvents(ctx context.Context, cluster string, raws []json.R
 	for _, it := range items {
 		if done := progress[it.key]; done.Admitted && (done.Enriched || !done.Pending) {
 			continue
+		}
+		if !accepted {
+			if !selectionLoaded {
+				selection, err = scope.AuditSelection(ctx)
+				if err != nil {
+					return err
+				}
+				selectionLoaded = true
+			}
+			if !selection.Includes(&it.candidate) {
+				continue
+			}
 		}
 		key, p, ev := it.key, it.p, it.p.ev
 		var events eventBuffer
@@ -268,6 +285,14 @@ func (e *Engine) enrich(ctx context.Context, scoped *store.Scoped, cluster, key 
 }
 
 func (e *Engine) IngestLog(ctx context.Context, cluster string, records []LogRecord) error {
+	return e.ingestLog(ctx, cluster, records, false)
+}
+
+func (e *Engine) IngestAcceptedLog(ctx context.Context, cluster string, records []LogRecord) error {
+	return e.ingestLog(ctx, cluster, records, true)
+}
+
+func (e *Engine) ingestLog(ctx context.Context, cluster string, records []LogRecord, accepted bool) error {
 	if err := e.ensureRules(ctx); err != nil {
 		return err
 	}
@@ -293,9 +318,13 @@ func (e *Engine) IngestLog(ctx context.Context, cluster string, records []LogRec
 	items := make([]item, 0, len(records))
 	keys := make([]string, 0, len(records))
 	scope := e.store.Cluster(cluster)
-	selection, err := scope.AuditSelection(ctx)
-	if err != nil {
-		return err
+	var selection store.AuditSelection
+	if !accepted {
+		var err error
+		selection, err = scope.AuditSelection(ctx)
+		if err != nil {
+			return err
+		}
 	}
 	trusted, err := e.trusted(ctx, cluster)
 	if err != nil {
@@ -308,7 +337,8 @@ func (e *Engine) IngestLog(ctx context.Context, cluster string, records []LogRec
 		if !ev.Timestamp.IsZero() && ev.Timestamp.Before(time.Now().Add(-store.AuditRetention())) {
 			continue
 		}
-		if !selection.Includes(ev) {
+		selected := !rec.BlockHitsOnly && (accepted || selection.Includes(ev))
+		if !selected && len(rec.PolicyHits) == 0 {
 			continue
 		}
 		sanitize(ev)
@@ -332,6 +362,9 @@ func (e *Engine) IngestLog(ctx context.Context, cluster string, records []LogRec
 					}
 				}
 			}
+		}
+		if !selected {
+			continue
 		}
 		ev.ClientIP = auditrules.ClientIP(ev.SourceIPs, trusted)
 		it := item{rec: rec, key: "admission:" + rec.EventUID}
@@ -423,6 +456,7 @@ func (e *Engine) IngestLog(ctx context.Context, cluster string, records []LogRec
 				if !state.Admitted {
 					logged := *ev
 					en.Event = &logged
+					en.PolicySelected = true
 					state.Pending = &en
 					return nil
 				}

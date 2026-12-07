@@ -170,6 +170,7 @@ func (h *Receiver) receive(w http.ResponseWriter, r *http.Request, kind string) 
 		return
 	}
 	decoded := make([]auditrules.Event, len(records))
+	blockHits := make([]bool, len(records))
 	for i, raw := range records {
 		if len(raw) == 0 || raw[0] != '{' {
 			http.Error(w, "audit record must be an object", http.StatusBadRequest)
@@ -182,6 +183,7 @@ func (h *Receiver) receive(w http.ResponseWriter, r *http.Request, kind string) 
 			var rec auditengine.LogRecord
 			err = json.Unmarshal(raw, &rec)
 			ev = rec.Event
+			blockHits[i] = len(rec.PolicyHits) > 0
 		}
 		if err != nil {
 			http.Error(w, "invalid audit record", http.StatusBadRequest)
@@ -201,6 +203,19 @@ func (h *Receiver) receive(w http.ResponseWriter, r *http.Request, kind string) 
 	for i, raw := range records {
 		if selection.Includes(&decoded[i]) {
 			selected = append(selected, raw)
+		} else if blockHits[i] {
+			var rec auditengine.LogRecord
+			if err := json.Unmarshal(raw, &rec); err != nil {
+				http.Error(w, "invalid audit record", 400)
+				return
+			}
+			rec.BlockHitsOnly = true
+			encoded, err := json.Marshal(rec)
+			if err != nil {
+				http.Error(w, "invalid block policy hit", 400)
+				return
+			}
+			selected = append(selected, encoded)
 		}
 	}
 	if len(selected) == 0 {
@@ -221,6 +236,8 @@ func (h *Receiver) receive(w http.ResponseWriter, r *http.Request, kind string) 
 }
 
 type Processor interface {
+	IngestAcceptedEvents(context.Context, string, []json.RawMessage) error
+	IngestAcceptedLog(context.Context, string, []auditengine.LogRecord) error
 	IngestEvents(context.Context, string, []json.RawMessage) error
 	IngestLog(context.Context, string, []auditengine.LogRecord) error
 }
@@ -241,6 +258,9 @@ func Process(ctx context.Context, engine Processor, batch store.AuditBatch) erro
 			}
 			raws = append(raws, normalized)
 		}
+		if batch.Selected {
+			return engine.IngestAcceptedEvents(ctx, batch.Cluster, raws)
+		}
 		return engine.IngestEvents(ctx, batch.Cluster, raws)
 	}
 	if batch.Kind != "log" {
@@ -255,6 +275,9 @@ func Process(ctx context.Context, engine Processor, batch store.AuditBatch) erro
 		}
 		stableEvent(&rec.Event, raw, batch)
 		records = append(records, rec)
+	}
+	if batch.Selected {
+		return engine.IngestAcceptedLog(ctx, batch.Cluster, records)
 	}
 	return engine.IngestLog(ctx, batch.Cluster, records)
 }

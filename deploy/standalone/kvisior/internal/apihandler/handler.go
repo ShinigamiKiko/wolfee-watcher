@@ -2,6 +2,8 @@ package apihandler
 
 import (
 	"encoding/json"
+	"errors"
+	"github.com/wolfee-watcher/pkg/alerts/runtimepolicy"
 	"net/http"
 	"strconv"
 	"time"
@@ -33,6 +35,8 @@ func (h *Handler) handlePolicies(w http.ResponseWriter, r *http.Request) {
 			jsonErr(w, err, http.StatusInternalServerError)
 			return
 		}
+		w.Header().Set("ETag", store.PolicyRevision(items))
+		w.Header().Set("Cache-Control", "no-store")
 		json.NewEncoder(w).Encode(map[string]any{"policies": items})
 
 	case http.MethodPut:
@@ -46,18 +50,24 @@ func (h *Handler) handlePolicies(w http.ResponseWriter, r *http.Request) {
 		ids := make([]string, 0, len(body.Policies))
 		raws := make([][]byte, 0, len(body.Policies))
 		for _, raw := range body.Policies {
-			var id struct {
-				ID string `json:"id"`
+			var rule runtimepolicy.Rule
+			if err := json.Unmarshal(raw, &rule); err != nil || rule.ID == "" {
+				http.Error(w, "invalid policy fields", http.StatusBadRequest)
+				return
 			}
-			if json.Unmarshal(raw, &id) == nil && id.ID != "" {
-				ids = append(ids, id.ID)
-				raws = append(raws, []byte(raw))
-			}
+			ids = append(ids, rule.ID)
+			raws = append(raws, []byte(raw))
 		}
-		if err := h.st.ReplacePolicies(r.Context(), ids, raws); err != nil {
+		next, err := h.st.ReplacePolicies(r.Context(), ids, raws, r.Header.Get("If-Match"))
+		if errors.Is(err, store.ErrPolicyConflict) {
+			http.Error(w, err.Error(), http.StatusPreconditionFailed)
+			return
+		}
+		if err != nil {
 			jsonErr(w, err, http.StatusInternalServerError)
 			return
 		}
+		w.Header().Set("ETag", next)
 		json.NewEncoder(w).Encode(map[string]any{"ok": true, "count": len(ids)})
 
 	default:

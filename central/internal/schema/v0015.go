@@ -1,6 +1,6 @@
 package schema
 
-func init() { DDL = append(DDL, v0015DDL...) }
+func init() { DDL = append(DDL, v0015DDL...); DDL = append(DDL, AuditSelectionInboxDDL...) }
 
 var v0015DDL = []string{
 	`CREATE TABLE IF NOT EXISTS audit_inbox (
@@ -23,4 +23,18 @@ var v0015DDL = []string{
 	   ADD COLUMN IF NOT EXISTS backlog_files INTEGER NOT NULL DEFAULT 0,
 	   ADD COLUMN IF NOT EXISTS lag_seconds BIGINT NOT NULL DEFAULT 0,
 	   ADD COLUMN IF NOT EXISTS headroom INTEGER`,
+}
+
+var AuditSelectionInboxDDL = []string{
+	`ALTER TABLE audit_inbox ADD COLUMN IF NOT EXISTS policy_selected boolean NOT NULL DEFAULT false`,
+	`DO $$ DECLARE cut timestamptz; BEGIN
+       SELECT applied_at INTO cut FROM schema_migrations WHERE version='0027-policy-retention';
+       IF cut IS NOT NULL AND NOT EXISTS(SELECT 1 FROM schema_migrations WHERE version='0028-inbox-cutover') THEN
+          UPDATE audit_inbox SET policy_selected=true WHERE processed_at IS NULL AND created_at>=cut;
+          UPDATE audit_ingest_state SET pending=pending||'{"PolicySelected":true}'::jsonb
+            WHERE jsonb_typeof(pending->'Event')='object' AND created_at>=cut;
+          ALTER TABLE audit_inbox ALTER COLUMN policy_selected SET DEFAULT true;
+          INSERT INTO schema_migrations(version) VALUES('0028-inbox-cutover') ON CONFLICT DO NOTHING;
+       END IF;
+    END $$`,
 }

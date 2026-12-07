@@ -26,6 +26,10 @@ var auditChecks = map[string]auditCheck{
 	"job-create":       {kind: "create", resource: "jobs"},
 	"cronjob-create":   {kind: "create", resource: "cronjobs"},
 
+	"get-secrets":      {kind: "get", resource: "secrets"},
+	"list-secrets":     {kind: "list", resource: "secrets"},
+	"get-pods":         {kind: "get", resource: "pods"},
+	"list-pods":        {kind: "list", resource: "pods"},
 	"secret-create":    {kind: "create", resource: "secrets"},
 	"secret-delete":    {kind: "delete", resource: "secrets"},
 	"configmap-update": {kind: "update", resource: "configmaps"},

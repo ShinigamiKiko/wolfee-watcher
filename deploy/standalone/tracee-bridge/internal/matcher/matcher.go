@@ -1,13 +1,16 @@
 package matcher
 
+import "time"
+
 import (
 	"fmt"
 	"strings"
 )
 
 type Rule struct {
-	ID      string `json:"id"`
-	Enabled bool   `json:"enabled"`
+	ActiveFrom time.Time `json:"-"`
+	ID         string    `json:"id"`
+	Enabled    bool      `json:"enabled"`
 
 	AlertOnly     bool   `json:"alertOnly"`
 	DetType       string `json:"detType"`

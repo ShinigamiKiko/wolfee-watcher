@@ -2,41 +2,86 @@ package store
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
+	"errors"
+	"fmt"
+	"github.com/jackc/pgx/v5"
 	"strings"
 	"time"
 )
 
-func (s *Store) ListPolicies(ctx context.Context) ([]json.RawMessage, error) {
-	return s.listJSONBlobs(ctx, `SELECT data FROM runtime_policies ORDER BY data->>'name'`)
-}
+const listPoliciesSQL = `SELECT data FROM runtime_policies ORDER BY data->>'name',id`
 
-func (s *Store) ReplacePolicies(ctx context.Context, ids []string, raws [][]byte) error {
+var ErrPolicyConflict = errors.New("policies changed; reload before saving")
+
+func PolicyRevision(rows []json.RawMessage) string {
+	digest := sha256.New()
+	for _, row := range rows {
+		digest.Write(row)
+		digest.Write([]byte{0})
+	}
+	return fmt.Sprintf("\"%x\"", digest.Sum(nil))
+}
+func (s *Store) ListPolicies(ctx context.Context) ([]json.RawMessage, error) {
+	return s.listJSONBlobs(ctx, listPoliciesSQL)
+}
+func policyRevisionTx(ctx context.Context, tx pgx.Tx) (string, error) {
+	rows, err := tx.Query(ctx, listPoliciesSQL)
+	if err != nil {
+		return "", err
+	}
+	data, err := pgx.CollectRows(rows, pgx.RowTo[json.RawMessage])
+	if err != nil {
+		return "", err
+	}
+	return PolicyRevision(data), nil
+}
+func (s *Store) ReplacePolicies(ctx context.Context, ids []string, raws [][]byte, expected string) (string, error) {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
-		return err
+		return "", err
 	}
 	defer tx.Rollback(ctx)
+	if _, err = tx.Exec(ctx, "LOCK TABLE runtime_policies IN SHARE ROW EXCLUSIVE MODE"); err != nil {
+		return "", err
+	}
+	if expected != "" {
+		current, err := policyRevisionTx(ctx, tx)
+		if err != nil {
+			return "", err
+		}
+		if current != expected {
+			return "", ErrPolicyConflict
+		}
+	}
 	for i, raw := range raws {
 		if _, err := tx.Exec(ctx,
 			`INSERT INTO runtime_policies (id, data, updated_at) VALUES ($1, $2, NOW())
-			 ON CONFLICT (id) DO UPDATE SET data = EXCLUDED.data, updated_at = NOW()
+			 ON CONFLICT (id) DO UPDATE SET data = EXCLUDED.data, updated_at = NOW(),
+             active_from = CASE WHEN (runtime_policies.data - 'name' - 'description' - 'sev') =
+                                     (EXCLUDED.data - 'name' - 'description' - 'sev')
+                                THEN COALESCE(runtime_policies.active_from,runtime_policies.updated_at) ELSE NOW() END
 			 WHERE runtime_policies.data IS DISTINCT FROM EXCLUDED.data`,
 			ids[i], raw); err != nil {
-			return err
+			return "", err
 		}
 	}
 	if len(ids) == 0 {
 		if _, err := tx.Exec(ctx, `DELETE FROM runtime_policies`); err != nil {
-			return err
+			return "", err
 		}
 	} else {
 		if _, err := tx.Exec(ctx,
 			`DELETE FROM runtime_policies WHERE id <> ALL($1)`, ids); err != nil {
-			return err
+			return "", err
 		}
 	}
-	return tx.Commit(ctx)
+	next, err := policyRevisionTx(ctx, tx)
+	if err != nil {
+		return "", err
+	}
+	return next, tx.Commit(ctx)
 }
 
 type AckItem struct {

@@ -19,7 +19,7 @@ function honeypotTs(ts) {
 
 export function Alerts() {
   const { results } = useScanner();
-  const { honeypotEvents } = useBridge();
+  const { honeypotEvents, anomalyEvents } = useBridge();
   const [events,      setEvents]      = useState([]);
   const [selected,    setSelected]    = useState(null);
   const [kindFilter,  setKindFilter]  = useState('all');
@@ -267,7 +267,13 @@ export function Alerts() {
     return false;
   }, [buckets]);
 
-  const liveEvents   = useMemo(() => events.filter(e => !isBucketed(e)), [events, isBucketed]);
+  const liveEvents = useMemo(() => {
+    const merged = new Map();
+    for (const event of [...digestEvents, ...honeypotAlerts, ...anomalyEvents, ...events]) {
+      if (!isBucketed(event)) merged.set(event.id || event.ts, event);
+    }
+    return [...merged.values()].sort((a, b) => new Date(b.ts) - new Date(a.ts)).slice(0, 5000);
+  }, [digestEvents, honeypotAlerts, anomalyEvents, events, isBucketed]);
 
   const networkCount       = liveEvents.filter(e => NETWORK_KINDS.has(e.kind)).length;
   const evilCount          = liveEvents.filter(e => EVIL_KINDS.has(e.kind)).length;

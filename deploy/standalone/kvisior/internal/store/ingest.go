@@ -49,7 +49,7 @@ func (s *Store) InsertAlerts(ctx context.Context, alerts []IncomingAlert) error 
 			INSERT INTO alerts
 			  (source, det_type, rule_id, rule_name, severity, namespace, target, syscall, detail, fingerprint, data, delivery_id)
 			SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, NULLIF($12,'')
-            WHERE EXISTS (SELECT 1 FROM runtime_policies WHERE enabled AND id=$3 AND updated_at <= COALESCE($13::timestamptz,now()))
+            WHERE EXISTS (SELECT 1 FROM runtime_policies WHERE enabled AND id=$3 AND COALESCE(active_from,updated_at) <= COALESCE($13::timestamptz,now()))
 			ON CONFLICT (delivery_id) DO NOTHING`,
 			a.Source, a.DetType, a.RuleID, a.RuleName, a.Severity,
 			a.Namespace, a.Target, a.Syscall, a.Detail, a.Fingerprint, data, a.DeliveryID, a.Timestamp); err != nil {

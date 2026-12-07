@@ -42,6 +42,8 @@ func scanAuditRule(row pgx.Row) (auditrules.Rule, error) {
 
 const auditRuleColumns = `id, name, grp, origin, enabled, alert, severity, spec, updated_by, updated_at`
 
+const auditSelectionRuleColumns = `id, name, grp, origin, enabled, alert, severity, spec, updated_by, COALESCE(active_from,updated_at)`
+
 func (s *Store) ListAuditRules(ctx context.Context) ([]auditrules.Rule, error) {
 	rows, err := s.pool.Query(ctx,
 		`SELECT `+auditRuleColumns+` FROM audit_rules ORDER BY (origin = 'builtin'), created_at DESC, id`)
@@ -105,7 +107,8 @@ func (s *Store) UpdateAuditRule(ctx context.Context, r auditrules.Rule) (bool, e
 	}
 	tag, err := s.pool.Exec(ctx,
 		`UPDATE audit_rules
-		    SET name = $2, enabled = $3, alert = $4, severity = $5, spec = $6, updated_by = $7, updated_at = NOW()
+		    SET active_from = CASE WHEN spec IS DISTINCT FROM $6::jsonb OR (enabled OR alert) IS DISTINCT FROM ($3::boolean OR $4::boolean) THEN NOW() ELSE COALESCE(active_from,updated_at) END,
+		        name = $2, enabled = $3, alert = $4, severity = $5, spec = $6, updated_by = $7, updated_at = NOW()
 		  WHERE id = $1`,
 		r.ID, r.Name, r.Enabled, r.Alert, r.Severity, spec, r.UpdatedBy)
 	if err != nil {
@@ -294,6 +297,7 @@ func (c *Scoped) InsertAuditEvents(ctx context.Context, items []AuditEventInsert
 }
 
 type AuditEnrichment struct {
+	PolicySelected     bool `json:",omitempty"`
 	EventUID           string
 	SourceIPs          []string
 	ClientIP           string

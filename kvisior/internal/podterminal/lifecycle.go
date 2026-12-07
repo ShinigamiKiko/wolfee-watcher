@@ -28,13 +28,21 @@ exec "$0" -i -s -- "$1"`
 const stopShell = `case "$1" in ''|*[!0-9]*) exit 2;; esac
 [ "$1" -gt 1 ] || exit 2
 [ -d "/proc/$1" ] || exit 0
-while IFS= read -r line; do
-  if [ "$line" = "$2" ]; then
-    kill "-$3" "$1" || [ ! -d "/proc/$1" ]
-    exit $?
-  fi
-done < "/proc/$1/cmdline"
-exit 0`
+exec 3< "/proc/$1/cmdline" || { [ ! -d "/proc/$1" ] && exit 0; exit 1; }
+while IFS= read -r line <&3; do
+  [ "$line" = "$2" ] || continue
+  kill "-$3" "$1" || { [ ! -d "/proc/$1" ] && exit 0; exit 1; }
+  [ "$3" = KILL ] || exit 0
+  for attempt in 1 2 3 4 5; do
+    [ -d "/proc/$1" ] || exit 0
+    IFS= read -r stat < "/proc/$1/stat" || { [ ! -d "/proc/$1" ] && exit 0; exit 1; }
+    case "${stat##*) }" in Z\ *|X\ *) exit 0;; esac
+    sleep 0.1 || exit 1
+  done
+  exit 1
+done
+# No verified marker. Never signal this PID or claim its termination.
+[ ! -d "/proc/$1" ]`
 
 type registeredOutput struct {
 	dst    io.Writer

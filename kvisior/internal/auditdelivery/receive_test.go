@@ -54,6 +54,12 @@ func (p *countingProcessor) IngestLog(_ context.Context, _ string, records []aud
 	return nil
 }
 
+func (p *countingProcessor) IngestAcceptedEvents(ctx context.Context, cluster string, rows []json.RawMessage) error {
+	return p.IngestEvents(ctx, cluster, rows)
+}
+func (p *countingProcessor) IngestAcceptedLog(ctx context.Context, cluster string, rows []auditengine.LogRecord) error {
+	return p.IngestLog(ctx, cluster, rows)
+}
 func TestReceive_UnreadableRecord(t *testing.T) {
 	p := &countingProcessor{}
 	good := json.RawMessage(`{"id":"good","kind":"create"}`)

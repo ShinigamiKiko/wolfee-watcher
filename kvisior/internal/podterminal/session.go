@@ -15,10 +15,12 @@ import (
 	"time"
 
 	"github.com/gorilla/websocket"
+	authzv1 "k8s.io/api/authorization/v1"
 	v1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/client-go/kubernetes/scheme"
+	authorization "k8s.io/client-go/kubernetes/typed/authorization/v1"
 	core "k8s.io/client-go/kubernetes/typed/core/v1"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/remotecommand"
@@ -86,6 +88,30 @@ func (k kubeRunner) exec(ctx context.Context, t target, cmd []string, streams re
 		return err
 	}
 	return ex.StreamWithContext(ctx, streams)
+}
+
+// Kubernetes checks exec on upgrade. Revalidate the impersonated subject for
+// long-lived sessions when operators change namespace RBAC after admission.
+func (k kubeRunner) revalidate(ctx context.Context, t target) error {
+	if err := k.verify(ctx, t); err != nil {
+		return err
+	}
+	client, err := authorization.NewForConfig(k.cfg)
+	if err != nil {
+		return err
+	}
+	result, err := client.SelfSubjectAccessReviews().Create(ctx, &authzv1.SelfSubjectAccessReview{
+		Spec: authzv1.SelfSubjectAccessReviewSpec{ResourceAttributes: &authzv1.ResourceAttributes{
+			Namespace: t.ns, Verb: "create", Resource: "pods", Subresource: "exec", Name: t.pod,
+		}},
+	}, metav1.CreateOptions{})
+	if err != nil {
+		return err
+	}
+	if !result.Status.Allowed {
+		return errors.New("exec permission revoked")
+	}
+	return nil
 }
 
 type Service struct {
@@ -212,6 +238,26 @@ func (s *Service) Open(w http.ResponseWriter, r *http.Request, user string, dele
 	defer ws.Close()
 	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Minute)
 	defer cancel()
+	if k, ok := backend.(kubeRunner); ok {
+		go func() {
+			tick := time.NewTicker(15 * time.Second)
+			defer tick.Stop()
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case <-tick.C:
+					check, done := context.WithTimeout(ctx, 4*time.Second)
+					err := k.revalidate(check, t)
+					done()
+					if err != nil {
+						cancel()
+						return
+					}
+				}
+			}
+		}()
+	}
 	ch := newChannel(ctx, ws, cancel)
 	idle := time.AfterFunc(3*time.Minute, cancel)
 	stop := context.AfterFunc(ctx, func() { _ = ws.Close() })

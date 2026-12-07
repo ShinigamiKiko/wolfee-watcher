@@ -37,6 +37,8 @@ def source_sql():
     CREATE TABLE IF NOT EXISTS edge_export.policy_cutover (
       singleton boolean PRIMARY KEY CHECK(singleton), revision bigint NOT NULL);
     INSERT INTO edge_export.policy_cutover VALUES(true,nextval('edge_export.revision')) ON CONFLICT DO NOTHING;
+    CREATE TABLE IF NOT EXISTS edge_export.selected_identity (
+      kind text NOT NULL, identity jsonb NOT NULL, PRIMARY KEY(kind,identity));
     GRANT SELECT ON edge_export.policy_cutover TO ww_ui;
     GRANT USAGE ON SCHEMA edge_export TO ww_ui;
     GRANT SELECT, DELETE ON edge_export.pending TO ww_ui;
@@ -45,16 +47,31 @@ def source_sql():
     for table, (key, _) in TABLES.items():
         def key_expr(record):
             return "jsonb_build_array(" + ",".join(record + "." + quoted(c) for c in key.split()) + ")"
+        gate = ""
+        if table in {"audit_events", "alerts", "anomaly_events", "kvisior_violations", "honeypot_events"}:
+            gate = f"""
+            IF TG_OP='DELETE' THEN
+              DELETE FROM edge_export.selected_identity WHERE kind='{table}' AND identity={key_expr('OLD')};
+              RETURN NULL;
+            ELSIF TG_OP='INSERT' THEN
+              INSERT INTO edge_export.selected_identity VALUES ('{table}',{key_expr('NEW')}) ON CONFLICT DO NOTHING;
+            ELSIF NOT EXISTS (SELECT 1 FROM edge_export.selected_identity
+                              WHERE kind='{table}' AND identity={key_expr('NEW')}) THEN
+              RETURN NULL;
+            END IF;
+            """
+        operations = "INSERT OR UPDATE OR DELETE" if gate else "INSERT OR UPDATE"
         sql += f"""
         CREATE OR REPLACE FUNCTION edge_export.enqueue_{table}() RETURNS trigger
         LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
         BEGIN
+          {gate}
           INSERT INTO edge_export.pending(kind,identity,data)
           VALUES ('{table}',{key_expr('NEW')},to_jsonb(NEW))
           ON CONFLICT(kind,identity) DO UPDATE SET data=excluded.data, revision=excluded.revision;
           RETURN NULL;
         END $$;
-        CREATE OR REPLACE TRIGGER edge_export_result AFTER INSERT OR UPDATE ON public.{table}
+        CREATE OR REPLACE TRIGGER edge_export_result AFTER {operations} ON public.{table}
             FOR EACH ROW EXECUTE FUNCTION edge_export.enqueue_{table}();
         """
     sql += """

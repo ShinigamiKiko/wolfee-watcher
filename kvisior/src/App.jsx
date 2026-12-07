@@ -69,33 +69,7 @@ const Lsm = page(() => import('./pages/lsm'), 'Lsm');
 const RBAC = page(() => import('./pages/rbac'), 'RBAC');
 const Settings = page(() => import('./pages/Settings'), 'Settings');
 
-const initialPageReads = [
-  '/api/policies',
-  '/api/groups',
-  '/api/tokens',
-  '/audit/api/audit/current',
-  '/api/acks',
-  '/honey/api/honeypots',
-  '/v1/violations?state=suppressed&limit=1000',
-  '/anomaly/api/silents',
-  '/anomaly/api/stats',
-  '/anomaly/api/anomalies?limit=200',
-  '/anomaly/api/anomalies?limit=500',
-  '/api/alerts?since=0&limit=200',
-  '/v1/posture?type=build',
-  '/v1/posture?type=deploy',
-  '/v1/forensic-watches',
-  '/v1/audit/summary?hours=1&buckets=1',
-  '/api/block-policies',
-  '/api/block-policies/summary',
-  '/audit/runs?tool=bench&limit=50',
-  '/audit/runs?tool=hunter&limit=50',
-  '/api/audit/rules',
-  '/v1/audit/sources',
-  '/api/audit/silences',
-  '/v1/audit/events?hours=24&limit=200',
-  '/anomaly/api/anomalies?since=0&limit=150',
-];
+const initialPageReads = ['/anomaly/api/stats'];
 
 function AuthedShell() {
   return (
@@ -123,7 +97,7 @@ function ClusteredShell() {
                 <ClusterBanner />
                 <main className="main">
                   <RouteErrorBoundary>
-                    <Suspense fallback={<div className="page-loading">LoadingвЂ¦</div>}>
+                    <Suspense fallback={<div className="page-loading">Loading…</div>}>
                       <Routes>
                         <Route path="/" element={<Dashboard />} />
                         <Route path="/violations" element={<Violations />} />

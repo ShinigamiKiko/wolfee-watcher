@@ -37,7 +37,7 @@ func (c *Scoped) InsertPolicyAlerts(ctx context.Context, alerts []IncomingAlert)
 	selected := make([]IncomingAlert, 0, len(alerts))
 	for _, alert := range alerts {
 		var active bool
-		if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM runtime_policies WHERE enabled AND id=$1 AND updated_at <= $2)`, alert.RuleID, alert.Timestamp).Scan(&active); err != nil {
+		if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM runtime_policies WHERE enabled AND id=$1 AND COALESCE(active_from,updated_at) <= $2)`, alert.RuleID, alert.Timestamp).Scan(&active); err != nil {
 			return err
 		}
 		if active {

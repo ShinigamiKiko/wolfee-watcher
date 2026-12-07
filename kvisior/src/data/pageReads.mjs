@@ -79,7 +79,7 @@ export async function pageFetch(url, options = {}) {
     (name === 'content-type' && headers.get(name) === 'application/json'));
   if (method === 'GET' && sameHeaders && session?.cluster === headers.get('X-Cluster-ID') &&
       (!options.credentials || options.credentials === 'same-origin') &&
-      !options.signal?.aborted && options.cache !== 'no-store') {
+      !options.signal && options.cache !== 'no-store') {
     const entry = session.entries.get(url);
     session.entries.delete(url);
     if (entry && (!entry.expiresAt || Date.now() < entry.expiresAt)) {

@@ -200,3 +200,25 @@ func TestViolationSequenceUpgradeIsIdempotent(t *testing.T) {
 		t.Fatalf("not a global sequence: %d %d %d", id, auditID, runtimeID)
 	}
 }
+
+func TestHistoricalConversionRestoresOnlyProvenScope(t *testing.T) {
+	pool := migrationDatabase(t)
+	ctx := context.Background()
+	for _, q := range []string{
+		`INSERT INTO schema_migrations(version,applied_at) VALUES('0013-audit-rules',now()-interval '3 days'),('0026-anomaly-alerts',now()-interval '2 days'),('0027-policy-retention',now()-interval '1 day')`,
+		`INSERT INTO audit_rules(id,name,origin,spec,updated_by) VALUES ('m1:pod-create','Renamed','custom','{"ns":"payments"}','operator'),('m1:exec-pod','Access','custom','{}','migration'),('m2:exec-pod','Unknown','custom','{}','migration')`,
+	} {
+		if _, err := pool.Exec(ctx, q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i := 0; i < 2; i++ {
+		if err := upgradePolicyRetention(ctx, pool); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var n, good int
+	if err := pool.QueryRow(ctx, `SELECT count(*),count(*) FILTER(WHERE data->>'namespace'='payments') FROM runtime_policies`).Scan(&n, &good); err != nil || n != 2 || good != 2 {
+		t.Fatalf("restored=%d payments=%d err=%v", n, good, err)
+	}
+}

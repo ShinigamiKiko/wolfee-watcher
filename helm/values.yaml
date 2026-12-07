@@ -108,7 +108,7 @@ centralMigrate:
     repository: localhost/wolfee-watcher/central-migrate
     tag: latest
     pullPolicy: Never
-  schemaVersion: "0027-policy-retention"
+  schemaVersion: "0028-audit-admission"
   adminBootstrapPassword: ""
   resources:
     requests:

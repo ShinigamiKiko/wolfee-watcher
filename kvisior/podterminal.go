@@ -1,14 +1,19 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/subtle"
 	"encoding/json"
+	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httputil"
 	"net/url"
 	"os"
+	"regexp"
+	"strings"
 	"time"
 
 	"github.com/wolfee-watcher/kvisior/internal/auth"
@@ -19,6 +24,9 @@ import (
 // Terminal delegation uses a separate per-edge key and a pinned HTTPS endpoint.
 // Ordinary federation credentials never authorize interactive exec.
 const terminalActor = "X-Wolfee-Terminal-Actor"
+
+var terminalSubject = regexp.MustCompile(`^[a-f0-9]{64}$`)
+
 const terminalKey = "X-Wolfee-Terminal-Key"
 
 type terminalPeer struct {
@@ -92,8 +100,8 @@ func (g *terminalGateway) browserActor(r *http.Request) string {
 		return ""
 	}
 	u, err := g.auth.LookupBrowserSession(r.Context(), cookie.Value)
-	if err == nil && u.EffectiveRole == "admin" {
-		return u.Username
+	if err == nil && u.EffectiveRole == "admin" && terminalSubject.MatchString(u.TerminalSubject) {
+		return u.TerminalSubject
 	}
 	return ""
 }
@@ -113,7 +121,9 @@ func (g *terminalGateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "terminal delegation denied", http.StatusForbidden)
 			return
 		}
-		actor = r.Header.Get(terminalActor)
+		if subject := r.Header.Get(terminalActor); terminalSubject.MatchString(subject) {
+			actor = "hub:" + subject
+		}
 	} else {
 		if stream && !podterminal.BrowserOrigin(r) {
 			http.Error(w, "secure same-origin session required", http.StatusForbidden)
@@ -135,6 +145,7 @@ func (g *terminalGateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if stream && !delegated {
+		browserSubject := actor
 		// Resolve the original browser session again even on a long-lived upgrade.
 		go func() {
 			tick := time.NewTicker(15 * time.Second)
@@ -145,7 +156,7 @@ func (g *terminalGateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 					return
 				case <-tick.C:
 					check, finish := context.WithTimeout(ctx, 4*time.Second)
-					valid := g.browserActor(r.WithContext(check)) == actor && (!hub || g.clusterEnabled(check, cluster))
+					valid := g.browserActor(r.WithContext(check)) == browserSubject && (!hub || g.clusterEnabled(check, cluster))
 					finish()
 					if !valid {
 						cancel()
@@ -165,6 +176,9 @@ func (g *terminalGateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		g.proxyToPeer(w, r.WithContext(ctx), target, peer.Key, actor)
 		return
 	}
+	if !delegated {
+		actor = "edge:" + actor
+	}
 	if cluster != clusterctx.Local() || g.local == nil || !g.local.Allowed(actor, r.URL.Query().Get("ns")) {
 		terminalUnavailable(w, stream)
 		return
@@ -177,7 +191,58 @@ func (g *terminalGateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func (g *terminalGateway) proxyToPeer(w http.ResponseWriter, r *http.Request, target *url.URL, key, actor string) {
-	proxy := httputil.ReverseProxy{Transport: g.transport, Rewrite: func(pr *httputil.ProxyRequest) {
+	proxy := httputil.ReverseProxy{Transport: g.transport, ModifyResponse: func(resp *http.Response) error {
+		// Only the hub may set cookies, redirects or document headers for its origin.
+		headers := make(http.Header)
+		headers.Set("Cache-Control", "no-store")
+		headers.Set("X-Content-Type-Options", "nosniff")
+		if resp.StatusCode == http.StatusSwitchingProtocols {
+			if r.URL.Path != podterminal.Path+"/stream" || !strings.EqualFold(r.Header.Get("Upgrade"), "websocket") ||
+				!strings.EqualFold(resp.Header.Get("Upgrade"), "websocket") ||
+				resp.Header.Get("Sec-WebSocket-Protocol") != "wolfee.terminal.v1" {
+				return fmt.Errorf("invalid terminal upgrade")
+			}
+			headers.Set("Connection", "Upgrade")
+			headers.Set("Upgrade", "websocket")
+			for _, key := range []string{"Sec-WebSocket-Accept", "Sec-WebSocket-Protocol"} {
+				headers.Set(key, resp.Header.Get(key))
+			}
+			resp.Header = headers
+			return nil
+		}
+		defer resp.Body.Close()
+		var body []byte
+		if resp.StatusCode == http.StatusOK && r.URL.Path == podterminal.Path+"/access" {
+			var access struct {
+				Allowed    bool `json:"allowed"`
+				Containers []struct {
+					Name  string `json:"name"`
+					ID    string `json:"id"`
+					Image string `json:"image"`
+				} `json:"containers,omitempty"`
+			}
+			raw, err := io.ReadAll(io.LimitReader(resp.Body, (1<<20)+1))
+			if err != nil || len(raw) > 1<<20 || json.Unmarshal(raw, &access) != nil {
+				return fmt.Errorf("invalid terminal access response")
+			}
+			body, err = json.Marshal(access)
+			if err != nil {
+				return err
+			}
+			headers.Set("Content-Type", "application/json")
+		} else {
+			if resp.StatusCode < 400 || resp.StatusCode > 599 {
+				resp.StatusCode = http.StatusBadGateway
+			}
+			body = []byte(http.StatusText(resp.StatusCode))
+			headers.Set("Content-Type", "text/plain; charset=utf-8")
+		}
+		resp.Header = headers
+		resp.Trailer = nil
+		resp.ContentLength = int64(len(body))
+		resp.Body = io.NopCloser(bytes.NewReader(body))
+		return nil
+	}, Rewrite: func(pr *httputil.ProxyRequest) {
 		pr.SetURL(target)
 		pr.Out.Host = target.Host
 		// Forward only upgrade negotiation; never forward browser credentials or acting headers.
@@ -191,7 +256,18 @@ func (g *terminalGateway) proxyToPeer(w http.ResponseWriter, r *http.Request, ta
 		headers.Set(terminalActor, actor)
 		pr.Out.Header = headers
 	}}
-	proxy.ServeHTTP(w, r)
+	proxy.ServeHTTP(terminalResponseWriter{w}, r)
+}
+
+// ReverseProxy forwards informational responses before ModifyResponse.
+type terminalResponseWriter struct{ http.ResponseWriter }
+
+func (w terminalResponseWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+func (w terminalResponseWriter) WriteHeader(code int) {
+	if code >= 100 && code < 200 {
+		return
+	}
+	w.ResponseWriter.WriteHeader(code)
 }
 
 func terminalUnavailable(w http.ResponseWriter, stream bool) {

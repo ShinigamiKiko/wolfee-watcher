@@ -14,7 +14,7 @@ var journalReferencesEnable string
 //go:embed forensic_history_index.sql
 var forensicHistoryIndex string
 
-const Version = "0018-policy-retention"
+const Version = "0019-policy-activation"
 
 var DDL = []string{
 	`CREATE TABLE IF NOT EXISTS ui_event_journal (
@@ -72,6 +72,7 @@ var DDL = []string{
 	data       JSONB NOT NULL,
 	updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 )`,
+	`ALTER TABLE runtime_policies ADD COLUMN IF NOT EXISTS active_from timestamptz`,
 	`ALTER TABLE runtime_policies
 	  ADD COLUMN IF NOT EXISTS det_type   TEXT
 	  GENERATED ALWAYS AS ((data->>'detType')) STORED`,

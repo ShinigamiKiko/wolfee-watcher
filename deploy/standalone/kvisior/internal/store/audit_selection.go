@@ -13,7 +13,7 @@ func (s *Store) ActiveAuditMatcher(ctx context.Context) (*rules.AuditMatcher, er
 	if s == nil {
 		return nil, fmt.Errorf("policy storage unavailable")
 	}
-	rows, err := s.pool.Query(ctx, `SELECT data, updated_at FROM runtime_policies WHERE enabled AND det_type='Audit' ORDER BY id`)
+	rows, err := s.pool.Query(ctx, `SELECT data, COALESCE(active_from,updated_at) FROM runtime_policies WHERE enabled AND det_type='Audit' ORDER BY id`)
 	if err != nil {
 		return nil, err
 	}

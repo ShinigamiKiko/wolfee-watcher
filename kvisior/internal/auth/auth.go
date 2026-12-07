@@ -17,7 +17,7 @@ import (
 
 type Store interface {
 	VerifyPassword(ctx context.Context, username, password string) (accounts.User, error)
-	CreateSession(ctx context.Context, userID string, ttl time.Duration) (accounts.Session, error)
+	CreateSession(ctx context.Context, userID, credential string, ttl time.Duration) (accounts.Session, error)
 	LookupSession(ctx context.Context, id string) (accounts.User, error)
 	DeleteSession(ctx context.Context, id string) error
 	ValidateToken(ctx context.Context, plaintext string) (accounts.User, error)
@@ -55,16 +55,17 @@ const (
 )
 
 type UserInfo struct {
-	ID            string          `json:"id"`
-	Username      string          `json:"username"`
-	Email         string          `json:"email"`
-	FullName      string          `json:"full_name"`
-	Role          string          `json:"role"`
-	GroupRole     string          `json:"group_role,omitempty"`
-	EffectiveRole string          `json:"effective_role"`
-	GroupID       string          `json:"group_id,omitempty"`
-	GroupName     string          `json:"group_name,omitempty"`
-	Permissions   map[string]bool `json:"permissions"`
+	TerminalSubject string          `json:"-"`
+	ID              string          `json:"id"`
+	Username        string          `json:"username"`
+	Email           string          `json:"email"`
+	FullName        string          `json:"full_name"`
+	Role            string          `json:"role"`
+	GroupRole       string          `json:"group_role,omitempty"`
+	EffectiveRole   string          `json:"effective_role"`
+	GroupID         string          `json:"group_id,omitempty"`
+	GroupName       string          `json:"group_name,omitempty"`
+	Permissions     map[string]bool `json:"permissions"`
 }
 
 type Manager struct {
@@ -81,16 +82,17 @@ type Manager struct {
 
 func userInfo(u accounts.User) UserInfo {
 	return UserInfo{
-		ID:            u.ID,
-		Username:      u.Username,
-		Email:         u.Email,
-		FullName:      u.FullName,
-		Role:          u.Role,
-		GroupRole:     u.GroupRole,
-		EffectiveRole: u.EffectiveRole,
-		GroupID:       u.GroupID,
-		GroupName:     u.GroupName,
-		Permissions:   authz.Permissions(u.EffectiveRole),
+		TerminalSubject: u.TerminalSubject,
+		ID:              u.ID,
+		Username:        u.Username,
+		Email:           u.Email,
+		FullName:        u.FullName,
+		Role:            u.Role,
+		GroupRole:       u.GroupRole,
+		EffectiveRole:   u.EffectiveRole,
+		GroupID:         u.GroupID,
+		GroupName:       u.GroupName,
+		Permissions:     authz.Permissions(u.EffectiveRole),
 	}
 }
 
@@ -159,7 +161,7 @@ func (m *Manager) HandleLogin(w http.ResponseWriter, r *http.Request) {
 	}
 	m.rlReset(rlKey)
 
-	sess, err := m.store.CreateSession(r.Context(), u.ID, SessionTTL)
+	sess, err := m.store.CreateSession(r.Context(), u.ID, u.TerminalSubject, SessionTTL)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "session create failed")
 		return

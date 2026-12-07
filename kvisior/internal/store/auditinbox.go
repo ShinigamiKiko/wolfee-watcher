@@ -46,6 +46,7 @@ type AuditBatch struct {
 	Cluster, Kind string
 	Payload       []json.RawMessage
 	CreatedAt     time.Time
+	Selected      bool
 	Attempts      int
 }
 type AuditInboxStatus struct {
@@ -90,7 +91,7 @@ func (s *Store) EnqueueAudit(ctx context.Context, cluster, kind string, records 
 			return ErrAuditBacklogFull
 		}
 	}
-	if _, err = tx.Exec(ctx, `INSERT INTO audit_inbox(cluster_id,kind,batch_key,payload) VALUES($1,$2,$3,$4) ON CONFLICT DO NOTHING`, cluster, kind, key, payload); err != nil {
+	if _, err = tx.Exec(ctx, `INSERT INTO audit_inbox(cluster_id,kind,batch_key,payload,policy_selected) VALUES($1,$2,$3,$4,true) ON CONFLICT DO NOTHING`, cluster, kind, key, payload); err != nil {
 		return err
 	}
 	return tx.Commit(ctx)
@@ -150,7 +151,7 @@ func (s *Store) processAuditCluster(ctx context.Context, cluster string, process
 	batch := AuditBatch{Cluster: cluster}
 	var payload []byte
 	var ready bool
-	err = tx.QueryRow(ctx, `SELECT id,kind,payload,created_at,attempts,next_attempt_at<=clock_timestamp() FROM audit_inbox WHERE cluster_id=$1 AND processed_at IS NULL ORDER BY cluster_id,id LIMIT 1 FOR UPDATE`, cluster).Scan(&batch.ID, &batch.Kind, &payload, &batch.CreatedAt, &batch.Attempts, &ready)
+	err = tx.QueryRow(ctx, `SELECT id,kind,payload,created_at,attempts,policy_selected,next_attempt_at<=clock_timestamp() FROM audit_inbox WHERE cluster_id=$1 AND processed_at IS NULL ORDER BY cluster_id,id LIMIT 1 FOR UPDATE`, cluster).Scan(&batch.ID, &batch.Kind, &payload, &batch.CreatedAt, &batch.Attempts, &batch.Selected, &ready)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return false, nil
 	}

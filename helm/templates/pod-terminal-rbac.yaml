@@ -13,7 +13,7 @@ rules:
     verbs: ["impersonate"]
     resourceNames:
     {{- range $user, $_ := $grants }}
-      {{- if or (eq $user "") (contains "*" $user) }}{{ fail "terminal grants require explicit usernames" }}{{ end }}
+      {{- if not (regexMatch "^(hub|edge):[a-f0-9]{64}$" $user) }}{{ fail "terminal grants require an issuer-qualified terminal subject" }}{{ end }}
       - {{ printf "%s%s" $prefix $user | quote }}
     {{- end }}
 ---

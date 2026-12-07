@@ -10,12 +10,19 @@ The default chart grants no terminal access. In the root chart, grant a named Kv
 ui:
   terminal:
     grants:
-      alice: [team-staging]
+      "hub:<subject>": [team-staging]
+```
+
+Resolve the subject in the account database of the intended issuer. Use the prefix `hub:` for the paired hub or `edge:` for local access. Password changes, including administrator resets, require an operator to reissue the grant. Kubernetes logs the issuer-qualified subject. To obtain it without exporting password verifiers, run this query for the intended account.
+
+```sql
+SELECT username, encode(sha256(convert_to(id || ':' || left(password_hash,29), 'UTF8')), 'hex') AS subject
+FROM admin_users WHERE username = 'alice' AND length(password_hash) = 60;
 ```
 
 Open Kvisior over HTTPS. The pod picker obtains live container IDs from Kubernetes. Each exec checks the selected pod UID, container name, ID and running state again. After attaching, the bootstrap waits for a second identity check before it starts an interactive shell or accepts user input. Kubernetes addresses exec requests by pod name and provides no atomic UID precondition. The fixed probes and bootstrap can reach a replacement during a concurrent restart, and checks depend on the container status reported by Kubernetes.
 
-The chart allows the Kvisior service account to impersonate only the listed synthetic users. A namespaced Role grants each selected user `get` on pods and `create` on `pods/exec`. Kubernetes audit records include the impersonated identity `wolfee-terminal:<installation namespace>:<release>:<username>`. Keep these identities free of other role bindings. Kvisior logs the target and session lifecycle. Input and output are not recorded.
+The chart allows the Kvisior service account to impersonate only the listed synthetic users. A namespaced Role grants each selected user `get` on pods and `create` on `pods/exec`. Kubernetes audit records include the impersonated identity `wolfee-terminal:<installation namespace>:<release>:<issuer>:<subject>`. Keep these identities free of other role bindings. Kvisior logs the target and session lifecycle. Input and output are not recorded.
 
 Each edge replica allows two concurrent sessions per user and twelve in total. The idle timeout is three minutes without terminal input, including while a command is printing output, the hard limit fifteen minutes, and the output limit is 8 MiB per session. A lost connection requires a fresh session. Browser sessions are checked every fifteen seconds.
 
