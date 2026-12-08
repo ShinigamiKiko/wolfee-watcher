@@ -80,7 +80,11 @@ def source_sql():
         BEGIN
           IF coalesce(NEW.data->>'namespace','') <> '' AND coalesce(NEW.data->>'pod','') <> '' THEN
             INSERT INTO edge_export.pending(kind,identity,data)
-            VALUES ('binary_exec_events',jsonb_build_array(NEW.event_id),jsonb_build_object('event_id',NEW.event_id,'ts',NEW.ts,'data',NEW.data))
+            -- AFTER INSERT may run after nested group updates from later rows
+            -- of a multi-row INSERT. Export the row's final visible count.
+            SELECT 'binary_exec_events',jsonb_build_array(r.event_id),
+                   jsonb_build_object('event_id',r.event_id,'ts',r.ts,'data',r.data)
+            FROM public.runtime_events r WHERE r.event_id=NEW.event_id
             ON CONFLICT(kind,identity) DO UPDATE SET data=excluded.data, revision=excluded.revision;
           END IF;
           RETURN NULL;
