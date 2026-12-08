@@ -13,6 +13,7 @@ use (
 	./sentry-audit
 	./tracee-bridge
 	./pkg/alerts
+	./pkg/alerts/runtimewire
 	./pkg/auditrules
 	./pkg/authz
 	./pkg/certgen

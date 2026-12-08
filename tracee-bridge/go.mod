@@ -7,6 +7,7 @@ require (
 	github.com/twmb/franz-go v1.18.0
 	github.com/twmb/franz-go/pkg/kadm v1.14.0
 	github.com/wolfee-watcher/pkg/alerts v0.0.0
+	github.com/wolfee-watcher/pkg/alerts/runtimewire v0.0.0
 	github.com/wolfee-watcher/pkg/env v0.0.0
 	github.com/wolfee-watcher/pkg/httputil v0.0.0
 	github.com/wolfee-watcher/pkg/logging v0.0.0
@@ -73,3 +74,5 @@ replace (
 	github.com/wolfee-watcher/pkg/mtls => ../pkg/mtls
 	github.com/wolfee-watcher/pkg/policy => ../pkg/policy
 )
+
+replace github.com/wolfee-watcher/pkg/alerts/runtimewire => ../pkg/alerts/runtimewire

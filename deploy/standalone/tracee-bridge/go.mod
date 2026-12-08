@@ -7,6 +7,7 @@ require (
 	github.com/twmb/franz-go v1.18.0
 	github.com/twmb/franz-go/pkg/kadm v1.14.0
 	github.com/wolfee-watcher/pkg/alerts v0.0.0
+	github.com/wolfee-watcher/pkg/alerts/runtimewire v0.0.0
 	k8s.io/api v0.29.3
 	k8s.io/apimachinery v0.29.3
 	k8s.io/client-go v0.29.3
@@ -78,3 +79,5 @@ require github.com/wolfee-watcher/pkg/logging v0.0.0
 require github.com/google/go-cmp v0.6.0 // indirect
 
 replace github.com/wolfee-watcher/pkg/logging => ../pkg/logging
+
+replace github.com/wolfee-watcher/pkg/alerts/runtimewire => ../pkg/alerts/runtimewire

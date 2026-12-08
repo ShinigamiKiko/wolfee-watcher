@@ -9,6 +9,7 @@ use (
 	./honey-operator
 	./kvisior
 	./pkg/alerts
+	./pkg/alerts/runtimewire
 	./pkg/authz
 	./pkg/certgen
 	./pkg/env

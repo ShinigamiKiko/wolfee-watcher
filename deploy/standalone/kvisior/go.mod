@@ -6,6 +6,7 @@ require (
 	github.com/jackc/pgx/v5 v5.5.4
 	github.com/twmb/franz-go v1.18.0
 	github.com/wolfee-watcher/pkg/alerts v0.0.0
+	github.com/wolfee-watcher/pkg/alerts/runtimewire v0.0.0
 	google.golang.org/grpc v1.81.1
 	google.golang.org/protobuf v1.36.11
 )
@@ -40,3 +41,5 @@ replace github.com/wolfee-watcher/pkg/authz => ../pkg/authz
 require github.com/wolfee-watcher/pkg/logging v0.0.0
 
 replace github.com/wolfee-watcher/pkg/logging => ../pkg/logging
+
+replace github.com/wolfee-watcher/pkg/alerts/runtimewire => ../pkg/alerts/runtimewire

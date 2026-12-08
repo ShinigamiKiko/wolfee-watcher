@@ -6,6 +6,7 @@ require (
 	github.com/jackc/pgx/v5 v5.5.4
 	github.com/twmb/franz-go v1.18.0
 	github.com/wolfee-watcher/pkg/alerts v0.0.0
+	github.com/wolfee-watcher/pkg/alerts/runtimewire v0.0.0
 	github.com/wolfee-watcher/pkg/authz v0.0.0
 	k8s.io/api v0.29.2
 	k8s.io/apimachinery v0.29.2
@@ -78,3 +79,5 @@ replace github.com/wolfee-watcher/pkg/env => ../pkg/env
 require github.com/wolfee-watcher/pkg/logging v0.0.0
 
 replace github.com/wolfee-watcher/pkg/logging => ../pkg/logging
+
+replace github.com/wolfee-watcher/pkg/alerts/runtimewire => ../pkg/alerts/runtimewire

@@ -3,5 +3,6 @@ go 1.22
 use (
 	./tracee-bridge
 	./pkg/alerts
+	./pkg/alerts/runtimewire
 	./pkg/mtls
 )
