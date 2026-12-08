@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"github.com/wolfee-watcher/pkg/alerts/runtimepolicy"
+	"github.com/wolfee-watcher/pkg/alerts/runtimewire"
 	"log/slog"
 	"os"
 	"sync"
@@ -264,9 +265,11 @@ func (c *Consumer) Run(ctx context.Context) error {
 		}
 		for it := fetches.RecordIter(); !it.Done(); {
 			r := it.Next()
-			c.processed.Add(1)
-			c.lastRecordAt.Store(time.Now().UnixNano())
-			if err := c.persistRecord(ctx, r); err != nil {
+			if err := runtimewire.Visit(r, func(child *kgo.Record) error {
+				c.processed.Add(1)
+				c.lastRecordAt.Store(time.Now().UnixNano())
+				return c.persistRecord(ctx, child)
+			}); err != nil {
 				c.kafka.AllowRebalance()
 				return err
 			}
@@ -303,7 +306,7 @@ func (c *Consumer) persistRecord(ctx context.Context, r *kgo.Record) error {
 				if ruleID != "" {
 					err = c.emit(ctx, a, r)
 				} else {
-					a.ID = fmt.Sprintf("%s:%d:%d:%s", r.Topic, r.Partition, r.Offset, a.Kind)
+					a.ID = fmt.Sprintf("%s:%d:%s:%s", r.Topic, r.Partition, runtimewire.OffsetID(r), a.Kind)
 					var data []byte
 					data, err = json.Marshal(a)
 					if err == nil {

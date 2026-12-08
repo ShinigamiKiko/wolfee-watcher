@@ -261,3 +261,12 @@ kubectl delete ns wolfee-watcher                              # also deletes the
 Do **not** pass `--create-namespace`: step 2 already creates the namespace, and
 `--set namespace.create=false` tells the chart not to own it.
 
+### Packed Tracee records in Kafka
+
+Upgrade Tracee Bridge, Kvisior (including replay and watch readers), Anomaly
+Detector and any external consumers of `tracee-events` before enabling
+`traceeBridge.packKafkaRepeats=true`. Each bounded frame is self-contained.
+Readers use `runtimewire.Visit` and commit the parent offset after every
+member succeeds. An operator can disable packing immediately. Keep compatible
+readers until the last packed offset has expired or has been processed by
+every consumer that still needs it. Topic retention continues to govern replay.

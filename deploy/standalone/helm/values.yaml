@@ -54,7 +54,7 @@ centralMigrate:
     repository: localhost/wolfee-watcher/central-migrate
     tag: forensic-page-20261130-2
     pullPolicy: Never
-  schemaVersion: "0019-policy-activation"
+  schemaVersion: "0020-forensic-runtime-groups"
   adminBootstrapPassword: ""
   resources:
     requests:
@@ -99,6 +99,8 @@ sensor:
       memory: 512Mi
 
 traceeBridge:
+  # Enable after all tracee-events readers support packed repeats.
+  packKafkaRepeats: false
   enabled: true
   replicaCount: 1
   image:

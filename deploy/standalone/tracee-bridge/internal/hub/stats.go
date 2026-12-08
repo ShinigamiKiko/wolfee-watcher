@@ -25,8 +25,8 @@ func (h *Hub) logFunnelLoop() {
 				continue
 			}
 			lastRecv = recv
-			log.Printf("[hub] funnel: received=%d passed=%d dropped=%d deduped=%d sseClients=%d",
-				recv, h.cntPassed.Load(), h.cntDropped.Load(), h.cntDedup.Load(), h.ClientCount())
+			log.Printf("[hub] funnel: received=%d passed=%d dropped=%d deduped=%d sseClients=%d kafka_records_saved=%d",
+				recv, h.cntPassed.Load(), h.cntDropped.Load(), h.cntDedup.Load(), h.ClientCount(), h.packedSavings.Load())
 		}
 	}
 }
@@ -72,18 +72,18 @@ type KafkaPartitionInfo struct {
 }
 
 type KafkaStats struct {
-	BrokerCount     int                  `json:"broker_count"`
-	ControllerID    int32                `json:"controller_id"`
-	PartitionCount  int                  `json:"partition_count"`
-	UnderReplicated int                  `json:"under_replicated"`
-	Topic           string               `json:"topic"`
-	TotalMessages   int64                `json:"total_messages"`
-	TotalLag        int64                `json:"total_lag"`
-	QuarantineTopic string               `json:"quarantine_topic"`
-	QuarantineRecords *int64             `json:"quarantine_records"`
-	QuarantineError string               `json:"quarantine_error,omitempty"`
-	Partitions      []KafkaPartitionInfo `json:"partitions"`
-	Error           string               `json:"error,omitempty"`
+	BrokerCount       int                  `json:"broker_count"`
+	ControllerID      int32                `json:"controller_id"`
+	PartitionCount    int                  `json:"partition_count"`
+	UnderReplicated   int                  `json:"under_replicated"`
+	Topic             string               `json:"topic"`
+	TotalMessages     int64                `json:"total_messages"`
+	TotalLag          int64                `json:"total_lag"`
+	QuarantineTopic   string               `json:"quarantine_topic"`
+	QuarantineRecords *int64               `json:"quarantine_records"`
+	QuarantineError   string               `json:"quarantine_error,omitempty"`
+	Partitions        []KafkaPartitionInfo `json:"partitions"`
+	Error             string               `json:"error,omitempty"`
 }
 
 type PGStats struct {
@@ -162,7 +162,11 @@ func (h *Hub) KafkaAdminStats(ctx context.Context) KafkaAdminResult {
 		res.Kafka.QuarantineError = "quarantine topic unavailable"
 	} else {
 		var count int64
-		end.Each(func(offset kadm.ListedOffset) { if first, ok := start.Lookup(offset.Topic, offset.Partition); ok && first.Err == nil && offset.Err == nil && offset.Offset >= first.Offset { count += offset.Offset - first.Offset } })
+		end.Each(func(offset kadm.ListedOffset) {
+			if first, ok := start.Lookup(offset.Topic, offset.Partition); ok && first.Err == nil && offset.Err == nil && offset.Offset >= first.Offset {
+				count += offset.Offset - first.Offset
+			}
+		})
 		res.Kafka.QuarantineRecords = &count
 	}
 	return res

@@ -32,11 +32,11 @@ func TestForensicGroupedReplayAndHistory(t *testing.T) {
 	c := st.Cluster(cl)
 	ts := time.Now().UTC().Truncate(5 * time.Minute)
 	write := func(id string, at time.Time, pid int, argv string) {
-		raw, err := json.Marshal(map[string]any{"id": pid, "event_id": id, "ts": at, "pod": "p", "namespace": "test", "podUID": "uid", "containerId": "cid", "cmdline": "echo", "args": map[string]any{"argv": []string{argv}}, "process": "sh", "syscall": "execve", "pid": pid})
+		raw, err := json.Marshal(map[string]any{"id": pid, "event_id": id, "ts": at, "pod": "p", "namespace": "test", "podUID": "uid", "containerId": "cid", "cmdline": "echo " + argv, "args": map[string]any{"argv": []string{argv}}, "process": "sh", "syscall": "execve", "pid": pid})
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err = c.InsertBinaryExecEvent(ctx, raw); err != nil {
+		if _, err = c.PersistSelectedRuntimeEvent(ctx, raw); err != nil {
 			t.Fatal(err)
 		}
 	}

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/wolfee-watcher/pkg/alerts/runtimewire"
 	"log/slog"
 	"time"
 
@@ -41,7 +42,7 @@ func (h *Hub) runAlerts(brokers []string, topic string) {
 			return h.alerter.Evaluate(event)
 		}
 		notice, _ := json.Marshal(map[string]any{"reason": "invalid_alert_input", "topic": record.Topic, "partition": record.Partition, "offset": record.Offset, "bytes": len(record.Value)})
-		q := &kgo.Record{Topic: topic + "-quarantine", Key: []byte(fmt.Sprintf("alerts:%s:%d:%d", record.Topic, record.Partition, record.Offset)), Value: notice}
+		q := &kgo.Record{Topic: topic + "-quarantine", Key: []byte(fmt.Sprintf("alerts:%s:%d:%s", record.Topic, record.Partition, runtimewire.OffsetID(record))), Value: notice}
 		return client.ProduceSync(ctx, q).FirstErr()
 	})
 }
@@ -87,9 +88,11 @@ func consumeAlerts(ctx context.Context, cl *kgo.Client, handle func(context.Cont
 		fetched.EachPartition(func(p kgo.FetchTopicPartition) {
 			var last *kgo.Record
 			for _, r := range p.Records {
-				wctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-				err := handle(wctx, r)
-				cancel()
+				err := runtimewire.Visit(r, func(child *kgo.Record) error {
+					wctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+					defer cancel()
+					return handle(wctx, child)
+				})
 				if err != nil {
 					slog.Error("alert_write_retry", "topic", r.Topic, "partition", r.Partition, "offset", r.Offset, "error", err)
 					failed = append(failed, r)

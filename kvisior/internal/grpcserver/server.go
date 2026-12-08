@@ -106,13 +106,18 @@ func (s *PushServer) PushEvents(stream pb.PushService_PushEventsServer) error {
 				sc, _ := ev["syscall"].(string)
 				matches := matcher.Match(ev)
 				if rules.IsBinaryExec(sc) || len(matches) > 0 {
+					var stored json.RawMessage
 					cl := clusterctx.ForGRPC(stream.Context())
 					if err := s.syncWrite(stream.Context(), "selected runtime event", func(ctx context.Context) error {
-						return s.store.Cluster(cl).InsertBinaryExecEvent(ctx, raw)
+						var err error
+						stored, err = s.store.Cluster(cl).PersistSelectedRuntimeEvent(ctx, raw)
+						return err
 					}); err != nil {
 						return err
 					}
-					s.hub.Publish(hub.Event{Cluster: cl, Type: "tracee_event", Data: raw})
+					if len(stored) > 0 {
+						s.hub.Publish(hub.Event{Cluster: cl, Type: "tracee_event", Data: stored})
+					}
 				}
 				for _, v := range matches {
 					ns, _ := ev["namespace"].(string)

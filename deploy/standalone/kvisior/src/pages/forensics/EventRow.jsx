@@ -26,6 +26,7 @@ export function EventRow({ ev, getSev }) {
         <div className="fns-cell"><span className="fns-stag">{ev.syscall}</span></div>
         <div className="fns-cell fns-cell--cmd">
           {ev.execpath && <span className="fns-bin">{ev.execpath.split('/').pop()}</span>}
+          {ev.repeatCount > 1 && <span title="Events in this group"> ×{ev.repeatCount}</span>}
           {ev.cmdline  && <span className="fns-arg"> {ev.cmdline}</span>}
           {!ev.cmdline && argStr && <span className="fns-arg">{argStr}</span>}
         </div>

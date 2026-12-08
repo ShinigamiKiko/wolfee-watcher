@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/twmb/franz-go/pkg/kgo"
+	"github.com/wolfee-watcher/pkg/alerts/runtimewire"
 	"github.com/wolfee-watcher/tracee-bridge/internal/hub"
 	"github.com/wolfee-watcher/tracee-bridge/internal/k8s"
 	"github.com/wolfee-watcher/tracee-bridge/internal/mapper"
@@ -105,7 +106,7 @@ func TestForensicKafkaDeliverySource(t *testing.T) {
 		if errs := fetches.Errors(); len(errs) != 0 {
 			t.Fatal(errs)
 		}
-		fetches.EachRecord(func(rec *kgo.Record) {
+		runtimewire.Each(fetches, func(rec *kgo.Record) {
 			var ev mapper.UIEvent
 			if err := json.Unmarshal(rec.Value, &ev); err != nil {
 				t.Fatal(err)

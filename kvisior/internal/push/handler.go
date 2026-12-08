@@ -144,12 +144,17 @@ func (h *Handler) HandleEvents(w http.ResponseWriter, r *http.Request) {
 			sc, _ := ev["syscall"].(string)
 			matches := matcher.Match(ev)
 			if rules.IsBinaryExec(sc) || len(matches) > 0 {
+				var stored json.RawMessage
 				if !h.syncWrite(w, r, "selected runtime event", func(ctx context.Context) error {
-					return h.cluster(r).InsertBinaryExecEvent(ctx, raw)
+					var err error
+					stored, err = h.cluster(r).PersistSelectedRuntimeEvent(ctx, raw)
+					return err
 				}) {
 					return
 				}
-				h.hub.Publish(hub.Event{Cluster: clusterctx.ForPush(r), Type: "tracee_event", Data: raw})
+				if len(stored) > 0 {
+					h.hub.Publish(hub.Event{Cluster: clusterctx.ForPush(r), Type: "tracee_event", Data: stored})
+				}
 			}
 			for _, v := range matches {
 				ns, _ := ev["namespace"].(string)

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"github.com/wolfee-watcher/pkg/alerts/runtimewire"
 	"log/slog"
 	"os"
 	"strconv"
@@ -93,7 +94,7 @@ func RunLive(ctx context.Context, brokers []string, topic string, h *hub.Hub, ri
 					"error", fe.Err)
 			}
 		}
-		fetches.EachRecord(func(r *kgo.Record) {
+		runtimewire.Each(fetches, func(r *kgo.Record) {
 			raw := r.Value
 			var ev map[string]interface{}
 			if json.Unmarshal(raw, &ev) != nil {
@@ -172,8 +173,8 @@ func (c *Consumer) Run(ctx context.Context) {
 			}
 		}
 
-		records := fetches.Records()
-		if len(records) > 0 && c.watch != nil {
+		parents := fetches.Records()
+		if len(parents) > 0 && c.watch != nil {
 			for ctx.Err() == nil {
 				loadCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 				err := c.watch.Load(loadCtx)
@@ -190,15 +191,19 @@ func (c *Consumer) Run(ctx context.Context) {
 				}
 			}
 		}
-		for len(records) > 0 && ctx.Err() == nil {
+		for len(parents) > 0 && ctx.Err() == nil {
 			end := 1
-			size := len(records[0].Value)
-			for end < len(records) && size+len(records[end].Value) <= 2<<20 {
-				size += len(records[end].Value)
+			size := runtimewire.ExpandedSize(parents[0].Value)
+			for end < len(parents) && size+runtimewire.ExpandedSize(parents[end].Value) <= 2<<20 {
+				size += runtimewire.ExpandedSize(parents[end].Value)
 				end++
 			}
-			batch := make([]json.RawMessage, 0, end)
-			for _, r := range records[:end] {
+			records := make([]*kgo.Record, 0, end)
+			for _, parent := range parents[:end] {
+				_ = runtimewire.Visit(parent, func(child *kgo.Record) error { records = append(records, child); return nil })
+			}
+			batch := make([]json.RawMessage, 0, len(records))
+			for _, r := range records {
 				event, err := decodeRuntimeEvent(r.Value)
 				if err != nil {
 					for ctx.Err() == nil {
@@ -244,7 +249,7 @@ func (c *Consumer) Run(ctx context.Context) {
 				case <-time.After(time.Second):
 				}
 			}
-			records = records[end:]
+			parents = parents[end:]
 		}
 		if ctx.Err() != nil {
 			c.client.AllowRebalance()
@@ -275,7 +280,7 @@ func decodeRuntimeEvent(raw []byte) (map[string]interface{}, error) {
 }
 
 func (c *Consumer) quarantine(ctx context.Context, source *kgo.Record, cause error) error {
-	record := &kgo.Record{Topic: c.quarantineTopic, Key: []byte(fmt.Sprintf("%s:%d:%d", source.Topic, source.Partition, source.Offset)), Value: source.Value,
+	record := &kgo.Record{Topic: c.quarantineTopic, Key: []byte(fmt.Sprintf("%s:%d:%s", source.Topic, source.Partition, runtimewire.OffsetID(source))), Value: source.Value,
 		Headers: []kgo.RecordHeader{{Key: "source_topic", Value: []byte(source.Topic)}, {Key: "source_partition", Value: []byte(strconv.FormatInt(int64(source.Partition), 10))}, {Key: "source_offset", Value: []byte(strconv.FormatInt(source.Offset, 10))}, {Key: "reason", Value: []byte(cause.Error())}}}
 	if err := c.client.ProduceSync(ctx, record).FirstErr(); err != nil {
 		return err

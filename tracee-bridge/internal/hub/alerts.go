@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/wolfee-watcher/pkg/alerts/runtimewire"
 	"log/slog"
 	"time"
 
@@ -29,7 +30,7 @@ func (h *Hub) runAlerts(ctx context.Context, cl *kgo.Client) {
 		err := json.Unmarshal(r.Value, &doc)
 		source := doc.EventID
 		if source == "" {
-			source = fmt.Sprintf("%s/%d/%d", r.Topic, r.Partition, r.Offset)
+			source = fmt.Sprintf("%s/%d/%s", r.Topic, r.Partition, runtimewire.OffsetID(r))
 		}
 		if err == nil && doc.Syscall != "" {
 			return h.alerter.Evaluate(ctx, &doc.UIEvent, source)
@@ -81,9 +82,11 @@ func consumeAlerts(ctx context.Context, cl *kgo.Client, handle func(context.Cont
 		fetched.EachPartition(func(p kgo.FetchTopicPartition) {
 			var last *kgo.Record
 			for _, r := range p.Records {
-				wctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-				err := handle(wctx, r)
-				cancel()
+				err := runtimewire.Visit(r, func(child *kgo.Record) error {
+					wctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+					defer cancel()
+					return handle(wctx, child)
+				})
 				if err != nil {
 					slog.Error("alert_write_retry", "topic", r.Topic, "partition", r.Partition, "offset", r.Offset, "error", err)
 					failed = append(failed, r)

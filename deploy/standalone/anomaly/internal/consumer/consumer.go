@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"github.com/wolfee-watcher/pkg/alerts/runtimepolicy"
+	"github.com/wolfee-watcher/pkg/alerts/runtimewire"
 	"log"
 	"log/slog"
 	"sync"
@@ -242,7 +243,7 @@ func (c *Consumer) Run(ctx context.Context) error {
 			case <-time.After(time.Second):
 			}
 		}
-		fetches.EachRecord(func(r *kgo.Record) {
+		runtimewire.Each(fetches, func(r *kgo.Record) {
 			c.processed.Add(1)
 			c.lastRecordAt.Store(time.Now().UnixNano())
 			for i, a := range c.evaluateRaw(ctx, r.Value) {

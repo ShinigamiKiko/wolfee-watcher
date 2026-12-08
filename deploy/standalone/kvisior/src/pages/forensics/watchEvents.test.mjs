@@ -26,3 +26,13 @@ test('loads selected live syscall events for the requested pod', async () => {
     { id: 'two', syscall: 'execve' },
   ]);
 });
+
+test('a live watch overlaps one stored openat group without inflating the count', async () => {
+  const { mergeWatchGroups } = await import('./watchGroups.mjs');
+  const a = { id: 'a', ts: '2026-12-08T09:41:32+03:00', syscall: 'openat', cmdline: 'token', process: 'reports-control', containerId: 'cid' };
+  const b = { ...a, id: 'b', pid: 123 };
+  const saved = { ...a, forensicGroup: 'fg4:test', repeatCount: 2 };
+  assert.deepEqual(mergeWatchGroups([saved], [b, a, b]), [saved]);
+  assert.deepEqual(mergeWatchGroups([], [a, b, b]), [{ ...a, repeatCount: 2 }]);
+  assert.equal(mergeWatchGroups([saved], [{ ...a, id: 'c', containerId: 'other' }]).length, 2);
+});

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"github.com/wolfee-watcher/pkg/alerts/runtimewire"
 	"log/slog"
 	"os"
 	"sync"
@@ -194,7 +195,7 @@ func RunLive(ctx context.Context, brokers []string, topic string, h *hub.Hub, pw
 					"error", fe.Err)
 			}
 		}
-		fetches.EachRecord(func(r *kgo.Record) {
+		runtimewire.Each(fetches, func(r *kgo.Record) {
 			raw := r.Value
 			var ev map[string]any
 			if json.Unmarshal(raw, &ev) != nil {
@@ -308,7 +309,7 @@ func (c *Consumer) Run(ctx context.Context) {
 		}
 
 		var processErr error
-		fetches.EachRecord(func(r *kgo.Record) {
+		runtimewire.Each(fetches, func(r *kgo.Record) {
 			if processErr != nil {
 				return
 			}
@@ -344,16 +345,19 @@ func (c *Consumer) processRecord(ctx context.Context, raw []byte) error {
 
 	matches := c.matcher.Match(ev)
 	selected := shouldPersistRuntimeEvent(sc, len(matches) > 0)
+	stored := json.RawMessage(raw)
 	if selected && c.store != nil {
 		if err := c.retryWrite(ctx, "binary_event_write_failed", []any{"namespace", ns, "pod", pod}, func(wCtx context.Context) error {
-			return c.store.Cluster(clusterctx.Local()).InsertBinaryExecEvent(wCtx, json.RawMessage(raw))
+			var err error
+			stored, err = c.store.Cluster(clusterctx.Local()).PersistSelectedRuntimeEvent(wCtx, raw)
+			return err
 		}); err != nil {
 			return err
 		}
 	}
 
-	if selected {
-		c.pub.Publish(hub.Event{Cluster: clusterctx.Local(), Type: "tracee_event", Data: json.RawMessage(raw)})
+	if selected && len(stored) > 0 {
+		c.pub.Publish(hub.Event{Cluster: clusterctx.Local(), Type: "tracee_event", Data: stored})
 	}
 	if c.debugLogs && len(matches) > 0 {
 		slog.Info("rule_matches_found",

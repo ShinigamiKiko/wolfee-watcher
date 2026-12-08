@@ -4,8 +4,9 @@ go 1.25.0
 
 require (
 	github.com/jackc/pgx/v5 v5.5.4
-	github.com/twmb/franz-go v1.17.0
+	github.com/twmb/franz-go v1.18.0
 	github.com/wolfee-watcher/pkg/alerts v0.0.0
+	github.com/wolfee-watcher/pkg/alerts/runtimewire v0.0.0
 	github.com/wolfee-watcher/pkg/authz v0.0.0
 	github.com/wolfee-watcher/pkg/env v0.0.0
 	github.com/wolfee-watcher/pkg/httputil v0.0.0
@@ -41,7 +42,7 @@ require (
 	github.com/munnerz/goautoneg v0.0.0-20191010083416-a7dc8b61c822 // indirect
 	github.com/pierrec/lz4/v4 v4.1.21 // indirect
 	github.com/pkg/errors v0.9.1 // indirect
-	github.com/twmb/franz-go/pkg/kmsg v1.8.0 // indirect
+	github.com/twmb/franz-go/pkg/kmsg v1.9.0 // indirect
 	golang.org/x/crypto v0.23.0 // indirect
 	golang.org/x/net v0.21.0 // indirect
 	golang.org/x/oauth2 v0.10.0 // indirect
@@ -75,3 +76,5 @@ replace (
 require github.com/wolfee-watcher/pkg/policy v0.0.0
 
 replace github.com/wolfee-watcher/pkg/policy => ../pkg/policy
+
+replace github.com/wolfee-watcher/pkg/alerts/runtimewire => ../pkg/alerts/runtimewire

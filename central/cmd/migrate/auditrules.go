@@ -355,6 +355,6 @@ func upgradePolicyRetention(ctx context.Context, pool *pgxpool.Pool) error {
 	if err := addBuiltinRules(ctx, pool); err != nil {
 		return err
 	}
-	_, err := pool.Exec(ctx, `INSERT INTO schema_migrations(version) VALUES($1) ON CONFLICT DO NOTHING`, schema.Version)
+	_, err := pool.Exec(ctx, `INSERT INTO schema_migrations(version) VALUES($1) ON CONFLICT DO NOTHING`, "0028-audit-admission")
 	return err
 }

@@ -14,7 +14,7 @@ var journalReferencesEnable string
 //go:embed forensic_history_index.sql
 var forensicHistoryIndex string
 
-const Version = "0019-policy-activation"
+const Version = "0020-forensic-runtime-groups"
 
 var DDL = []string{
 	`CREATE TABLE IF NOT EXISTS ui_event_journal (

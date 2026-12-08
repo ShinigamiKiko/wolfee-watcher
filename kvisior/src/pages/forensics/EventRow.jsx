@@ -37,7 +37,7 @@ export function EventRow({ ev, podIP, getSev }) {
               title={
                 ev.forensicGroup?.startsWith('fg1:')
                   ? 'Executions in this 3-minute group'
-                  : 'Executions in this 5-minute group'
+                  : 'Events in this 5-minute group'
               }
             >
               {' '}

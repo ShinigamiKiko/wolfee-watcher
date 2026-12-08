@@ -66,6 +66,7 @@ var Grants = map[string][]TableGrant{
 		{"posture_findings", "SELECT, INSERT, UPDATE, DELETE"},
 		{"forensic_events", "SELECT, INSERT, DELETE"},
 		{"binary_exec_events", "SELECT, INSERT, UPDATE, DELETE"},
+		{"forensic_runtime_cutover", "SELECT"},
 		{"binary_exec_receipts", "SELECT, INSERT"},
 		{"forensic_watches", "SELECT, INSERT, UPDATE, DELETE"},
 		{"honeypot_hidden_events", "SELECT, INSERT, DELETE"},

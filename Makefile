@@ -1,7 +1,7 @@
 MODULES := \
 	anomaly audit-runner central cert-server forensic-watcher honey-operator \
 	kvisior scanner-agent sensor sentry-audit tracee-bridge \
-	pkg/alerts pkg/auditrules pkg/authz pkg/certgen pkg/env pkg/httputil pkg/logging \
+	pkg/alerts pkg/alerts/runtimewire pkg/auditrules pkg/authz pkg/certgen pkg/env pkg/httputil pkg/logging \
 	pkg/mtls pkg/policy
 
 UI_DIR := kvisior

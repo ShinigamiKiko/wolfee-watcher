@@ -10,6 +10,7 @@ import (
 	"github.com/wolfee-watcher/pkg/alerts/runtimepolicy"
 	"log/slog"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -38,11 +39,12 @@ const (
 var HoneypotEventsTTL = env.HoneypotRetention()
 
 type Store struct {
-	pool         *pgxpool.Pool
-	router       *Router
-	tables       sync.Map
-	userCache    sync.Map
-	clusterNames alertspkg.ClusterNameCache
+	pool                *pgxpool.Pool
+	router              *Router
+	tables              sync.Map
+	userCache           sync.Map
+	clusterNames        alertspkg.ClusterNameCache
+	runtimeGroupCutover atomic.Pointer[time.Time]
 }
 
 type execer interface {

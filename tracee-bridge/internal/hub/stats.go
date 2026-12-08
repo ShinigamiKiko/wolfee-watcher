@@ -25,7 +25,7 @@ func (h *Hub) logFunnelLoop() {
 				continue
 			}
 			lastRecv = recv
-			slog.Info("funnel_stats", "component", "tracee-bridge/hub", "received", recv, "passed", h.cntPassed.Load(), "dropped", h.cntDropped.Load(), "deduped", h.cntDedup.Load())
+			slog.Info("funnel_stats", "component", "tracee-bridge/hub", "received", recv, "passed", h.cntPassed.Load(), "dropped", h.cntDropped.Load(), "deduped", h.cntDedup.Load(), "kafka_records_saved", h.packedSavings.Load())
 		}
 	}
 }
