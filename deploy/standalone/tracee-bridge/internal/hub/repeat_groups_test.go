@@ -79,6 +79,42 @@ func TestRepeatGroupContract(t *testing.T) {
 		}
 	}
 }
+func TestInterleavedCallsKeepOrder(t *testing.T) {
+	events, raw := sampleCalls(t, 40)
+	for i, e := range events {
+		if i%2 == 1 {
+			e.Syscall = "openat"
+			e.Cmdline = "/tmp/cache"
+		}
+		data, err := json.Marshal(e)
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw[i].Value = data
+	}
+	var groups repeatGroups
+	records, _ := groups.pack(events, raw)
+	if len(records) != 3 {
+		t.Fatalf("alternating repeats used %d Kafka records", len(records))
+	}
+	i := 0
+	for _, r := range records {
+		err := runtimewire.Visit(r, func(child *kgo.Record) error {
+			if !bytes.Equal(child.Value, raw[i].Value) {
+				t.Fatalf("out of order at %d", i)
+			}
+			i++
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if i != len(raw) {
+		t.Fatal(i)
+	}
+}
+
 func TestPackedTopicReplay(t *testing.T) {
 	broker, base := os.Getenv("PACK_TEST_BROKER"), os.Getenv("PACK_TEST_TOPIC_PREFIX")
 	if broker == "" || base == "" {

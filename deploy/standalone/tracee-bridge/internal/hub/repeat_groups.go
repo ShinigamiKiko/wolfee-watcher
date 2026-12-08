@@ -61,8 +61,9 @@ func (g *repeatGroups) pack(events []*mapper.UIEvent, records []*kgo.Record) ([]
 	}
 	g.mu.Unlock()
 
-	// Take only repeats that are already available, preserving per-partition
-	// order and the original pod routing. New groups never wait for a timer.
+	// Within each existing pod-key run, keep the first new call separate. A
+	// repeated call may have other syscalls between it and its next occurrence.
+	// Keep those intervening calls in the same frame and in original order.
 	out := make([]*kgo.Record, 0, len(records))
 	for i := 0; i < len(records); {
 		if !repeat[i] {
@@ -72,7 +73,13 @@ func (g *repeatGroups) pack(events []*mapper.UIEvent, records []*kgo.Record) ([]
 		}
 		end := i + 1
 		size := len(records[i].Value) + 5
-		for end < len(records) && repeat[end] && keys[end] == keys[i] && end-i < runtimewire.MaxCalls && string(records[end].Key) == string(records[i].Key) && size+len(records[end].Value)+5 <= runtimewire.MaxBytes {
+		window := events[i].Ts.UTC().Truncate(5 * time.Minute)
+		for end < len(records) && end-i < runtimewire.MaxCalls {
+			if string(records[end].Key) != string(records[i].Key) ||
+				!events[end].Ts.UTC().Truncate(5*time.Minute).Equal(window) ||
+				size+len(records[end].Value)+5 > runtimewire.MaxBytes {
+				break
+			}
 			size += len(records[end].Value) + 5
 			end++
 		}
