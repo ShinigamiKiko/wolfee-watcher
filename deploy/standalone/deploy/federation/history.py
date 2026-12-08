@@ -80,7 +80,7 @@ def source_sql():
         BEGIN
           IF coalesce(NEW.data->>'namespace','') <> '' AND coalesce(NEW.data->>'pod','') <> '' THEN
             INSERT INTO edge_export.pending(kind,identity,data)
-            VALUES ('binary_exec_events',jsonb_build_array(NEW.event_id),to_jsonb(NEW))
+            VALUES ('binary_exec_events',jsonb_build_array(NEW.event_id),jsonb_build_object('event_id',NEW.event_id,'ts',NEW.ts,'data',NEW.data))
             ON CONFLICT(kind,identity) DO UPDATE SET data=excluded.data, revision=excluded.revision;
           END IF;
           RETURN NULL;
@@ -110,9 +110,9 @@ def source_sql():
           INSERT INTO edge_export.seeded VALUES ('binary_exec_events') ON CONFLICT DO NOTHING RETURNING kind
         )
         INSERT INTO edge_export.pending(kind,identity,data)
-        SELECT 'binary_exec_events',jsonb_build_array(t.event_id),to_jsonb(t) FROM public.runtime_events t
+        SELECT 'binary_exec_events',jsonb_build_array(t.event_id),jsonb_build_object('event_id',t.event_id,'ts',t.ts,'data',t.data) FROM public.runtime_events t
         WHERE t.ts > now() - interval '24 hours'
-          AND t.data->>'syscall' IN ('execve','execveat')
+          AND (t.data->>'syscall' IN ('execve','execveat') OR t.event_id LIKE 'fg4:%')
           AND coalesce(t.data->>'namespace','') <> '' AND coalesce(t.data->>'pod','') <> ''
           AND EXISTS (SELECT 1 FROM first_seed)
         ON CONFLICT(kind,identity) DO NOTHING;
@@ -184,15 +184,15 @@ def destination_sql():
       WHEN 'binary_exec_events' THEN
         INSERT INTO public.binary_exec_events
           (cluster_id,event_id,event_hash,ts,ns,pod,pod_uid,pod_ip,container,node,"binary",process,cmdline,data)
-        SELECT 'k8s-test',doc->'data'->>'id',CASE WHEN doc->>'event_id' ~ '^fg[123]:[0-9a-f]{64}$'
+        SELECT 'k8s-test',doc->'data'->>'id',CASE WHEN doc->>'event_id' ~ '^fg[1234]:[0-9a-f]{64}$'
           AND doc->>'event_id'=doc#>>'{data,forensicGroup}' THEN doc->>'event_id'
           ELSE encode(sha256(convert_to((doc->'data')::text,'UTF8')),'hex') END,
           (doc->>'ts')::timestamptz,doc->'data'->>'namespace',doc->'data'->>'pod',
           coalesce(doc->'data'->>'podUID',doc->'data'->>'pod_uid',''),coalesce(doc->'data'->>'podIP',''),
           coalesce(doc->'data'->>'container',doc->'data'->>'containerId',''),coalesce(doc->'data'->>'node',''),
           coalesce(doc->'data'->>'execpath',''),coalesce(doc->'data'->>'process',''),coalesce(doc->'data'->>'cmdline',''),doc->'data'
-        ON CONFLICT(cluster_id,event_hash) DO UPDATE SET data=excluded.data
-          WHERE excluded.event_hash ~ '^fg[123]:[0-9a-f]{64}$'
+        ON CONFLICT(cluster_id,event_hash) DO UPDATE SET data=excluded.data, id=greatest(binary_exec_events.id,excluded.id)
+          WHERE excluded.event_hash ~ '^fg[1234]:[0-9a-f]{64}$'
             AND (excluded.data->>'repeatCount')::bigint > (binary_exec_events.data->>'repeatCount')::bigint;
       ELSE RAISE EXCEPTION 'Unsupported result table' USING ERRCODE='22023'; END CASE;
       INSERT INTO edge_import.receipts VALUES(k,identity_key,rev,dst_id)

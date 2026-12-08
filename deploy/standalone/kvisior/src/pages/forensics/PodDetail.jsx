@@ -1,3 +1,4 @@
+import { mergeWatchGroups } from './watchGroups.mjs';
 import { useState, useMemo, useRef, useEffect } from 'react';
 import { podName, podNS, podContainers } from '../../utils/format';
 import { TimelineBars }   from './TimelineBars';
@@ -10,7 +11,7 @@ import { TRACEPOINTS, TRACEPOINT_GROUPS, TRACEPOINT_NAMES } from '../tracepoints
 
 import { createRequestGate } from './requestGate.mjs';
 import { anomalyToForensic } from './anomalyFormat.mjs';
-import { loadWatchedEvents } from './watchEvents.mjs';
+import { loadWatchedEvents, mergeRuntimeEvents } from './watchEvents.mjs';
 
 import { PAGE_SIZES, Pager } from './Pager';
 
@@ -276,22 +277,18 @@ export function PodDetail({ pod, ns, getSev, onBack }) {
       if (now - new Date(e.ts).getTime() > windowMs) return false;
       return true;
     });
-    const seen = new Set(binary.map(e => e.id).filter(Boolean));
     const watch = history.filter(e => {
       if (e.pod !== pName || e.namespace !== pNS) return false;
-      if (e.id && seen.has(e.id)) return false;
       if (now - new Date(e.ts).getTime() > windowMs) return false;
       return true;
     });
-    watch.forEach(e => { if (e.id) seen.add(e.id); });
     const live = watchEvents.filter(e => {
       if (e.pod && e.pod !== pName) return false;
       if (e.namespace && e.namespace !== pNS) return false;
-      if (e.id && seen.has(e.id)) return false;
       if (now - new Date(e.ts).getTime() > windowMs) return false;
       return true;
     });
-    return [...binary, ...watch, ...live];
+    return mergeRuntimeEvents(mergeWatchGroups([...binary, ...watch], live));
   }, [anomalies, pName, pNS, windowH, history, watchEvents]);
 
   const containers = useMemo(() => {

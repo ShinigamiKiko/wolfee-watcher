@@ -1,6 +1,6 @@
 package schema
 
-const Version = "0028-audit-admission"
+const Version = "0029-forensic-runtime-groups"
 
 var DDL = []string{
 	`CREATE TABLE IF NOT EXISTS schema_migrations (

@@ -1,3 +1,4 @@
+import { mergeWatchGroups } from './watchGroups.mjs';
 import { apiFetch } from '../../data/cluster';
 import { useBridge } from '../../context/BridgeContext';
 import { useState, useMemo, useEffect } from 'react';
@@ -273,15 +274,12 @@ export function PodDetail({ pod, allEvents = [], activeWatches = [], getSev, onE
       if (!e.podUID && e.containerId && pContainerID && e.containerId !== pContainerID) return false;
       return isWithinWindow(e.ts, now, windowMs);
     });
-    const seen = new Set(binary.map(e => e._rid ?? e.id).filter(Boolean));
     const watch = watchEvents.filter(e => {
-      const eventID = e._rid ?? e.id;
-      if (eventID && seen.has(eventID)) return false;
       if (e.podUID && pUID && e.podUID !== pUID) return false;
       if (!e.podUID && e.containerId && pContainerID && e.containerId !== pContainerID) return false;
       return isWithinWindow(e.ts, now, windowMs);
     });
-    return dedupRuntimeEvents([...binary, ...watch]);
+    return dedupRuntimeEvents(mergeWatchGroups(binary, watch));
   }, [allEvents, pulled.events, liveEvents, pName, pNS, pUID, pContainerID, windowH, watchEvents]);
 
   const containers = useMemo(() => {

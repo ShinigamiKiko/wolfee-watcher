@@ -6,8 +6,13 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"strconv"
+	"strings"
 	"time"
+
+	"github.com/jackc/pgx/v5"
 )
 
 type BinaryExecQuery struct {
@@ -25,10 +30,17 @@ func (c *Scoped) QuerySelectedRuntimeEvents(ctx context.Context, limit int) ([]j
 	return c.listJSONBlobs(ctx, `SELECT data FROM binary_exec_events WHERE cluster_id=$1 AND ts > NOW() - INTERVAL '24 hours' ORDER BY ts DESC, id DESC LIMIT $2`, c.id, limit)
 }
 
-func (c *Scoped) InsertBinaryExecEvent(ctx context.Context, raw json.RawMessage) error {
+// The standalone SQL producer uses the same UTF-8 fields separated by NUL.
+func runtimeGroupKey(ts time.Time, syscall, cmd, process, containerID string) string {
+	window := strconv.FormatInt(ts.UTC().Truncate(5*time.Minute).Unix()/300, 10)
+	key := strings.Join([]string{window, syscall, cmd, process, containerID}, "\x00")
+	return fmt.Sprintf("fg4:%x", sha256.Sum256([]byte(key)))
+}
+
+func (c *Scoped) PersistSelectedRuntimeEvent(ctx context.Context, raw json.RawMessage) (json.RawMessage, error) {
 	var ev map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &ev); err != nil {
-		return fmt.Errorf("binary event JSON: %w", err)
+		return nil, fmt.Errorf("binary event JSON: %w", err)
 	}
 	get := func(names ...string) string {
 		for _, name := range names {
@@ -53,16 +65,20 @@ func (c *Scoped) InsertBinaryExecEvent(ctx context.Context, raw json.RawMessage)
 		if json.Unmarshal(data, &seconds) == nil && seconds > 0 {
 			return time.Unix(int64(seconds), 0)
 		}
-		return time.Now()
+		return time.Time{}
 	}
 
 	ns := get("namespace", "ns")
 	pod := get("pod")
-	ts := time.Now()
+	var ts time.Time
 	if data, ok := ev["ts"]; ok {
 		ts = parseTime(data)
 	} else if data, ok := ev["timestamp"]; ok {
 		ts = parseTime(data)
+	}
+	hasEventTime := !ts.IsZero()
+	if !hasEventTime {
+		ts = time.Now()
 	}
 	hash := sha256.Sum256(raw)
 	eventID := get("event_id", "eventId", "id")
@@ -70,17 +86,60 @@ func (c *Scoped) InsertBinaryExecEvent(ctx context.Context, raw json.RawMessage)
 		hash = sha256.Sum256([]byte("tracee/event/v1:" + stable))
 	}
 	eventHash := hex.EncodeToString(hash[:])
-	args := []any{c.id, eventID, eventHash, ts, ns, pod, get("pod_uid", "podUID", "uid"), get("pod_ip", "podIP"), get("containerId", "container"), get("node"), get("execpath", "binary"), get("process"), get("cmdline"), raw}
+	args := []any{c.id, eventID, eventHash, ts, ns, pod, get("pod_uid", "podUID", "uid"), get("pod_ip", "podIP"), get("containerId", "container_id", "container"), get("node"), get("execpath", "binary"), get("process"), get("cmdline"), raw}
+	// RETURNING exposes the committed group to SSE. An unchanged delivery has no update to publish.
+	write := func(query string, values ...any) (json.RawMessage, error) {
+		var stored json.RawMessage
+		err := c.s.pool.QueryRow(ctx, query+" RETURNING data", values...).Scan(&stored)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, nil
+		}
+		return stored, err
+	}
 	var repeats int64
 	if group := get("forensicGroup"); group != "" && json.Unmarshal(ev["repeatCount"], &repeats) == nil && repeats > 0 {
 		args[2] = fmt.Sprintf("federated:%x", sha256.Sum256([]byte(group)))
-		_, err := c.s.pool.Exec(ctx, `INSERT INTO binary_exec_events
+		if group == runtimeGroupKey(ts, get("syscall"), get("cmdline", "execpath"), get("process"), get("containerId", "container_id")) {
+			args[2] = group
+		}
+		return write(`INSERT INTO binary_exec_events
  (cluster_id,event_id,event_hash,ts,ns,pod,pod_uid,pod_ip,container,node,"binary",process,cmdline,data)
  VALUES ($1,NULLIF($2,''),$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)
  ON CONFLICT(cluster_id,event_hash) DO UPDATE SET id=GREATEST(binary_exec_events.id,EXCLUDED.id),data=EXCLUDED.data,ts=EXCLUDED.ts
  WHERE (binary_exec_events.data->>'repeatCount')::bigint < (EXCLUDED.data->>'repeatCount')::bigint`, args...)
-		return err
 	}
+	sc, containerID := get("syscall"), get("containerId", "container_id")
+	if sc != "" && containerID != "" && hasEventTime {
+		starts := c.s.runtimeGroupCutover.Load()
+		if starts == nil {
+			var at time.Time
+			if err := c.s.pool.QueryRow(ctx, "SELECT starts_at FROM public.forensic_runtime_cutover WHERE singleton").Scan(&at); err != nil {
+				return nil, err
+			}
+			c.s.runtimeGroupCutover.Store(&at)
+			starts = &at
+		}
+		if !ts.Before(*starts) {
+			args[2] = runtimeGroupKey(ts, sc, get("cmdline", "execpath"), get("process"), containerID)
+			receipt := eventHash
+			if eventID != "" {
+				receipt = fmt.Sprintf("%x", sha256.Sum256([]byte("tracee/event/v1:"+eventID)))
+			}
+			args = append(args, receipt)
+			return write(`INSERT INTO binary_exec_events
+ (cluster_id,event_id,event_hash,ts,ns,pod,pod_uid,pod_ip,container,node,"binary",process,cmdline,data,seen_receipts)
+ VALUES ($1,NULLIF($2,''),$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,
+         $14::jsonb||jsonb_build_object('forensicGroup',$3::text,'repeatCount',1),jsonb_build_object($15::text,true,'count',1))
+ ON CONFLICT(cluster_id,event_hash) DO UPDATE SET id=GREATEST(binary_exec_events.id,EXCLUDED.id),
+ ts=GREATEST(binary_exec_events.ts,EXCLUDED.ts),
+ seen_receipts=coalesce(binary_exec_events.seen_receipts,'{}'::jsonb)||jsonb_build_object(
+   $15::text,true,'count',coalesce((binary_exec_events.seen_receipts->>'count')::bigint,0)+1),
+ data=jsonb_set(binary_exec_events.data,'{repeatCount}',to_jsonb(greatest(
+   (binary_exec_events.data->>'repeatCount')::bigint,coalesce((binary_exec_events.seen_receipts->>'count')::bigint,0)+1)))
+ WHERE NOT (coalesce(binary_exec_events.seen_receipts,'{}'::jsonb) ? $15::text)`, args...)
+		}
+	}
+	// Replay of windows preceding the migration must still find its original row.
 	if sc := get("syscall"); (sc == "execve" || sc == "execveat") && get("containerId", "container_id") != "" && (ev["ts"] != nil || ev["timestamp"] != nil) {
 		var argv struct {
 			Argv []string `json:"argv"`
@@ -90,7 +149,7 @@ func (c *Scoped) InsertBinaryExecEvent(ctx context.Context, raw json.RawMessage)
 		group := fmt.Sprintf("exec5:%x", sha256.Sum256(key))
 		args[2] = group
 		args = append(args, eventHash)
-		_, err := c.s.pool.Exec(ctx, `WITH accepted AS (
+		return write(`WITH accepted AS (
  INSERT INTO binary_exec_receipts(cluster_id,event_hash,group_hash) VALUES ($1,$15,$3)
  ON CONFLICT DO NOTHING RETURNING 1)
  INSERT INTO binary_exec_events (cluster_id,event_id,event_hash,ts,ns,pod,pod_uid,pod_ip,container,node,"binary",process,cmdline,data)
@@ -98,13 +157,11 @@ func (c *Scoped) InsertBinaryExecEvent(ctx context.Context, raw json.RawMessage)
  ON CONFLICT(cluster_id,event_hash) DO UPDATE SET id=GREATEST(binary_exec_events.id,EXCLUDED.id),ts=GREATEST(binary_exec_events.ts,EXCLUDED.ts),
  data=jsonb_set(binary_exec_events.data,'{repeatCount}',to_jsonb((binary_exec_events.data->>'repeatCount')::bigint+1))
  `, args...)
-		return err
 	}
-	_, err := c.s.pool.Exec(ctx, `INSERT INTO binary_exec_events
+	return write(`INSERT INTO binary_exec_events
  (cluster_id,event_id,event_hash,ts,ns,pod,pod_uid,pod_ip,container,node,"binary",process,cmdline,data)
  VALUES ($1,NULLIF($2,''),$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)
  ON CONFLICT(cluster_id,event_hash) DO NOTHING`, args...)
-	return err
 }
 
 func (c *Scoped) QueryBinaryExecEvents(ctx context.Context, q BinaryExecQuery) ([]json.RawMessage, error) {
