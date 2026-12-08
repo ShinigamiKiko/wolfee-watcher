@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"github.com/wolfee-watcher/pkg/alerts/runtimewire"
 	"log/slog"
 	"os"
 	"sync"
@@ -194,7 +195,7 @@ func RunLive(ctx context.Context, brokers []string, topic string, h *hub.Hub, pw
 					"error", fe.Err)
 			}
 		}
-		fetches.EachRecord(func(r *kgo.Record) {
+		runtimewire.Each(fetches, func(r *kgo.Record) {
 			raw := r.Value
 			var ev map[string]any
 			if json.Unmarshal(raw, &ev) != nil {
@@ -308,7 +309,7 @@ func (c *Consumer) Run(ctx context.Context) {
 		}
 
 		var processErr error
-		fetches.EachRecord(func(r *kgo.Record) {
+		runtimewire.Each(fetches, func(r *kgo.Record) {
 			if processErr != nil {
 				return
 			}

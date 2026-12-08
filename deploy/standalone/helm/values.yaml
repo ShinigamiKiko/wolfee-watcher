@@ -99,6 +99,8 @@ sensor:
       memory: 512Mi
 
 traceeBridge:
+  # Enable after all tracee-events readers support packed repeats.
+  packKafkaRepeats: false
   enabled: true
   replicaCount: 1
   image:

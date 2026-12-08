@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/wolfee-watcher/pkg/alerts/runtimewire"
 	"log/slog"
 	"strconv"
 	"time"
@@ -17,7 +18,7 @@ import (
 
 func (c *Consumer) emit(ctx context.Context, event *AnomalyEvent, r *kgo.Record) error {
 	// Each evaluator emits at most one event of a given kind per source record.
-	prefix := fmt.Sprintf("%d:%d:", r.Partition, r.Offset)
+	prefix := fmt.Sprintf("%d:%s:", r.Partition, runtimewire.OffsetID(r))
 	extID := r.Topic + ":" + prefix + string(event.Kind)
 	cluster := mtls.ClusterID()
 	var alert alertspkg.AlertLog

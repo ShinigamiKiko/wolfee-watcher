@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"github.com/wolfee-watcher/pkg/alerts/runtimewire"
 	"log/slog"
 	"time"
 
@@ -83,7 +84,7 @@ func WarmWatchRing(ctx context.Context, brokers []string, topic string, mgr *pod
 
 		empty := true
 		done := false
-		fetches.EachRecord(func(rec *kgo.Record) {
+		runtimewire.Each(fetches, func(rec *kgo.Record) {
 			empty = false
 			var ev map[string]any
 			if json.Unmarshal(rec.Value, &ev) != nil {

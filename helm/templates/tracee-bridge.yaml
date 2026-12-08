@@ -74,6 +74,8 @@ spec:
               value: {{ .Values.kafka.brokers | quote }}
             - name: KAFKA_TOPIC
               value: {{ .Values.kafka.topic | quote }}
+            - name: TRACEE_KAFKA_PACK_REPEATS
+              value: {{ .Values.traceeBridge.packKafkaRepeats | quote }}
             - name: KAFKA_TOPIC_PARTITIONS
               value: {{ .Values.kafka.partitions | quote }}
             - name: KAFKA_TOPIC_REPLICATION

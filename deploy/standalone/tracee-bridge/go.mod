@@ -75,4 +75,6 @@ replace github.com/wolfee-watcher/pkg/env => ../pkg/env
 
 require github.com/wolfee-watcher/pkg/logging v0.0.0
 
+require github.com/google/go-cmp v0.6.0 // indirect
+
 replace github.com/wolfee-watcher/pkg/logging => ../pkg/logging

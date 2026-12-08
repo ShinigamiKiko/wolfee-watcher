@@ -27,6 +27,9 @@ const (
 )
 
 type Hub struct {
+	packRepeats     bool
+	groups          repeatGroups
+	packedSavings   atomic.Int64
 	mu              sync.RWMutex
 	memHistory      [][]byte
 	historyStart    int
@@ -88,6 +91,7 @@ func newProducer(brokers []string, topic string, deliveryTimeout time.Duration, 
 		kgo.SeedBrokers(brokers...),
 		kgo.DefaultProduceTopic(topic),
 		kgo.ProducerBatchMaxBytes(10_000_000),
+		kgo.ProducerBatchCompression(kgo.ZstdCompression()),
 		kgo.RecordDeliveryTimeout(deliveryTimeout),
 		kgo.MaxBufferedRecords(maxBuffered),
 		kgo.RequiredAcks(kgo.AllISRAcks()),
@@ -99,10 +103,11 @@ func New(ctx context.Context, brokers []string, topic string, pgDSN string) *Hub
 		ctx = context.Background()
 	}
 	h := &Hub{
-		debugLogs:  env.Bool("TRACEE_BRIDGE_DEBUG_LOGS", false),
-		ctx:        ctx,
-		kafkaTopic: topic,
-		startedAt:  time.Now(),
+		packRepeats: env.Bool("TRACEE_KAFKA_PACK_REPEATS", false),
+		debugLogs:   env.Bool("TRACEE_BRIDGE_DEBUG_LOGS", false),
+		ctx:         ctx,
+		kafkaTopic:  topic,
+		startedAt:   time.Now(),
 	}
 	deliveryTimeout := kafkaDeliveryTimeout()
 	maxBuffered := env.Int("HUB_KAFKA_MAX_BUFFERED_RECORDS", defaultKafkaMaxBuffered)
@@ -116,6 +121,7 @@ func New(ctx context.Context, brokers []string, topic string, pgDSN string) *Hub
 		"component", "tracee-bridge/hub",
 		"brokers", brokers,
 		"topic", topic,
+		"repeat_packing", h.packRepeats,
 		"required_acks", "all_isr",
 		"delivery_timeout", deliveryTimeout.String(),
 		"max_buffered_records", maxBuffered)

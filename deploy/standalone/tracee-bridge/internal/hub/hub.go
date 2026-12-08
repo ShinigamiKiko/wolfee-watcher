@@ -26,6 +26,9 @@ const (
 )
 
 type Hub struct {
+	packRepeats    bool
+	groups         repeatGroups
+	packedSavings  atomic.Int64
 	mu             sync.RWMutex
 	clients        map[*client]struct{}
 	memHistory     [][]byte
@@ -76,6 +79,7 @@ func New(ctx context.Context, brokers []string, topic string, pgDSN string) *Hub
 		ctx = context.Background()
 	}
 	h := &Hub{
+		packRepeats:    envBool("TRACEE_KAFKA_PACK_REPEATS", false),
 		clients:        make(map[*client]struct{}),
 		maxClientDrops: int32(envInt("SSE_CLIENT_MAX_DROPS", int(defaultMaxDrops))),
 		debugLogs:      envBool("TRACEE_BRIDGE_DEBUG_LOGS", false),
@@ -87,6 +91,7 @@ func New(ctx context.Context, brokers []string, topic string, pgDSN string) *Hub
 		kgo.SeedBrokers(brokers...),
 		kgo.DefaultProduceTopic(topic),
 		kgo.ProducerBatchMaxBytes(10_000_000),
+		kgo.ProducerBatchCompression(kgo.ZstdCompression()),
 		kgo.RecordDeliveryTimeout(5*time.Second),
 		kgo.RequiredAcks(kgo.AllISRAcks()),
 	)
@@ -98,6 +103,7 @@ func New(ctx context.Context, brokers []string, topic string, pgDSN string) *Hub
 		"component", "tracee-bridge/hub",
 		"brokers", brokers,
 		"topic", topic,
+		"repeat_packing", h.packRepeats,
 		"required_acks", "all_isr")
 
 	partitions := int32(envInt("KAFKA_TOPIC_PARTITIONS", 6))

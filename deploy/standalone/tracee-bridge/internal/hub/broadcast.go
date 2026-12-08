@@ -17,23 +17,9 @@ func (h *Hub) Broadcast(ev *mapper.UIEvent) {
 }
 
 // Publish returns only after Kafka acknowledges the record. Callers retain their
-// durable input until this succeeds. Content-based suppression belongs in UI.
+// durable input until this succeeds.
 func (h *Hub) Publish(ctx context.Context, ev *mapper.UIEvent) error {
-	h.cntReceived.Add(1)
-	data, err := json.Marshal(ev)
-	if err != nil {
-		slog.Warn("event_marshal_failed",
-			"component", "tracee-bridge/hub",
-			"error", err,
-			"namespace", ev.Namespace,
-			"pod", ev.Pod)
-		return err
-	}
-	err = h.writeRecords(ctx, &kgo.Record{Value: data, Key: []byte(ev.Namespace + "/" + ev.Pod)})
-	if err == nil {
-		h.cntPassed.Add(1)
-	}
-	return err
+	return h.PublishBatch(ctx, []*mapper.UIEvent{ev})
 }
 
 func (h *Hub) PublishBatch(ctx context.Context, events []*mapper.UIEvent) error {
@@ -45,11 +31,19 @@ func (h *Hub) PublishBatch(ctx context.Context, events []*mapper.UIEvent) error 
 		}
 		records = append(records, &kgo.Record{Value: data, Key: []byte(ev.Namespace + "/" + ev.Pod)})
 	}
-	h.cntReceived.Add(int64(len(records)))
+	h.cntReceived.Add(int64(len(events)))
+	var keys map[[32]byte]bool
+	if h.packRepeats {
+		records, keys = h.groups.pack(events, records)
+	}
 	if err := h.writeRecords(ctx, records...); err != nil {
 		return err
 	}
-	h.cntPassed.Add(int64(len(records)))
+	if keys != nil {
+		h.groups.remember(keys)
+		h.packedSavings.Add(int64(len(events) - len(records)))
+	}
+	h.cntPassed.Add(int64(len(events)))
 	return nil
 }
 

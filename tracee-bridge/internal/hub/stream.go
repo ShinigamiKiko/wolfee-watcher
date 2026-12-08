@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"github.com/wolfee-watcher/pkg/alerts/runtimewire"
 	"log/slog"
 	"slices"
 	"strconv"
@@ -25,7 +26,7 @@ func (h *Hub) historyLoop() {
 				}
 			}
 		}
-		fetches.EachRecord(func(r *kgo.Record) {
+		runtimewire.Each(fetches, func(r *kgo.Record) {
 			data := r.Value
 			replayed := !r.Timestamp.IsZero() && r.Timestamp.Before(h.startedAt)
 			if replayed {
