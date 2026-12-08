@@ -1,5 +1,14 @@
 # Changelog
 
+## 3.1.0 - 2026-12-08
+
+Wolfee-Watcher 3.1.0 reduces repeated runtime history in PostgreSQL and packs repeated Tracee calls in Kafka while retaining the details needed by detectors and replay.
+
+- Forensics groups selected syscalls into five-minute windows using syscall, command, process and container ID. Each group occupies one PostgreSQL history row and carries a repeat count through edge, hub and live updates.
+- Tracee Bridge sends the first call immediately and packs subsequent calls into bounded, self-contained Kafka records. Timestamps, arguments, process IDs and event identities remain available for every call.
+- Kvisior, Alerts, Anomaly and Forensics replay read both legacy events and packed records. Processing completes for every member before the parent Kafka offset is committed.
+- Federation exports the final repeat count after batched inserts. This fixes a case where PostgreSQL stored twelve calls while the main interface showed one.
+
 ## 1.0.0 - 2026-10-17
 
 First public release of Wolfee-Watcher: runtime security, Kubernetes audit, supply chain and
