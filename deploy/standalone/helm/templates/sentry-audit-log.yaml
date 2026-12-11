@@ -32,8 +32,8 @@ spec:
               value: /var/lib/sentry-audit-log
             - name: AUDIT_LOG_START_AT_END
               value: {{ .Values.sentryAudit.auditLog.startAtEnd | quote }}
-            - name: DELIVERY_SPOOL_DIR
-              value: /var/lib/sentry-audit-log
+            - name: AUDIT_POLICY_RELAY
+              value: {{ ((.Values.ui.agentEdge | default dict).enabled | default false) | quote }}
             - name: KVISIOR_CA_FILE
               value: /etc/kvisior-ca/ca.crt
             - name: KVISIOR_PUSH_URL

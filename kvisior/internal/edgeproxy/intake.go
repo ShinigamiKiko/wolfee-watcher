@@ -92,6 +92,10 @@ func ServeIntake(ctx context.Context, addr string) error {
 			w.Write(s.data)
 			return
 		}
+		if r.URL.Path == agentwire.AuditPolicyInputPath && r.TLS == nil {
+			http.Error(w, "TLS required", http.StatusUpgradeRequired)
+			return
+		}
 		if agentwire.ValidControl(r.Method, r.URL.Path) {
 			control.ServeHTTP(w, r)
 			return

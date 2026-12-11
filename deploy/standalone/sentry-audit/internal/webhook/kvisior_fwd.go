@@ -34,10 +34,29 @@ func NewKvisiorForwarder(pushURL, secret string, transport http.RoundTripper) *K
 	return newKvisiorForwarder(pushURL, secret, transport, fwdMaxBatch)
 }
 
-// Audit-log input is already batched; avoid combining thousands of DB writes
-// into one HTTP request whose processing could exceed the timeout.
-func NewAuditLogForwarder(pushURL, secret string, transport http.RoundTripper) *KvisiorForwarder {
-	return newKvisiorForwarder(pushURL, secret, transport, 1)
+// The reader advances its source-file cursor only after the receiving service
+// acknowledges the batch. The original file is its retry buffer.
+type AuditLogForwarder struct {
+	ctx    context.Context
+	sender KvisiorForwarder
+}
+
+func NewAuditLogForwarder(ctx context.Context, pushURL, secret string, transport http.RoundTripper, federated bool) *AuditLogForwarder {
+	if pushURL == "" {
+		return nil
+	}
+	path := "/internal/push/audit"
+	if federated {
+		path = "/internal/push/audit-policy-input"
+	}
+	return &AuditLogForwarder{ctx: ctx, sender: KvisiorForwarder{pushURL: pushURL + path, secret: secret, client: &http.Client{Transport: transport, Timeout: fwdTimeout}}}
+}
+
+func (f *AuditLogForwarder) Forward(events []json.RawMessage) error {
+	if !f.sender.deliverBatch(f.ctx, [][]json.RawMessage{events}) {
+		return fmt.Errorf("audit policy batch was not acknowledged")
+	}
+	return nil
 }
 
 func newKvisiorForwarder(pushURL, secret string, transport http.RoundTripper, maxBatch int) *KvisiorForwarder {

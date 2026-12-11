@@ -24,7 +24,13 @@ func ValidWrite(method, path string) bool {
 	}
 	return false
 }
+
+const AuditPolicyInputPath = "/internal/push/audit-policy-input"
+
 func ValidControl(method, path string) bool {
+	if method == http.MethodPost && path == AuditPolicyInputPath {
+		return true
+	}
 	return (method == "GET" && ValidRead(path)) || (path == "/internal/push/forensic-watch" && (method == "POST" || method == "DELETE"))
 }
 func ValidRead(path string) bool {
