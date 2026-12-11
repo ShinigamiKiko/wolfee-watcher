@@ -102,6 +102,9 @@ func (e *Engine) IngestAcceptedEvents(ctx context.Context, cluster string, raws 
 }
 
 func (e *Engine) ingestEvents(ctx context.Context, cluster string, raws []json.RawMessage, accepted bool) error {
+	if e.findingsOnly {
+		return e.evaluateRaw(ctx, cluster, "events", raws, accepted)
+	}
 	if err := e.ensureRules(ctx); err != nil {
 		return err
 	}
@@ -293,6 +296,9 @@ func (e *Engine) IngestAcceptedLog(ctx context.Context, cluster string, records 
 }
 
 func (e *Engine) ingestLog(ctx context.Context, cluster string, records []LogRecord, accepted bool) error {
+	if e.findingsOnly {
+		return e.evaluateFindings(ctx, cluster, records, false, accepted)
+	}
 	if err := e.ensureRules(ctx); err != nil {
 		return err
 	}

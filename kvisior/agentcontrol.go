@@ -3,6 +3,7 @@ package main
 import (
 	"crypto/subtle"
 	"github.com/wolfee-watcher/kvisior/internal/agentwire"
+	"github.com/wolfee-watcher/kvisior/internal/auditengine"
 	"github.com/wolfee-watcher/kvisior/internal/clusterctx"
 	"github.com/wolfee-watcher/kvisior/internal/push"
 	"github.com/wolfee-watcher/kvisior/internal/store"
@@ -10,11 +11,11 @@ import (
 	"strings"
 )
 
-func agentHandlers(p *push.Handler, st *store.Store) *http.ServeMux {
+func agentHandlers(p *push.Handler, st *store.Store, engine *auditengine.Engine) *http.ServeMux {
 	m := http.NewServeMux()
 	m.HandleFunc("POST /internal/push/forensic-watch", p.HandleForensicWatch)
 	m.HandleFunc("DELETE /internal/push/forensic-watch", p.HandleForensicWatch)
-	receiver := newAuditReceiver(st)
+	receiver := newAuditReceiver(st, engine)
 	m.HandleFunc("POST "+agentwire.AuditLogPath, receiver.Log)
 	m.HandleFunc("GET /internal/pull/audit-delivery", receiver.Status)
 	m.HandleFunc("GET /internal/pull/audit-log-config", auditLogConfigPull(st))
@@ -46,7 +47,7 @@ func registerAgentControl(mux *http.ServeMux, fed *federation, routes http.Handl
 		key := keys[id]
 		allowed := agentwire.ValidControl(r.Method, path)
 		switch r.Method + " " + path {
-		case "GET /internal/pull/audit-delivery", "GET /internal/pull/audit-log-config", "POST /internal/push/audit-log-status", "POST /internal/push/audit-log-nodes":
+		case "POST " + agentwire.AuditLogPath, "GET /internal/pull/audit-delivery", "GET /internal/pull/audit-log-config", "POST /internal/push/audit-log-status", "POST /internal/push/audit-log-nodes":
 			key = auditKeys[id]
 			allowed = true
 		}

@@ -24,6 +24,7 @@ import (
 	"github.com/wolfee-watcher/kvisior/internal/podwatch"
 	"github.com/wolfee-watcher/kvisior/internal/push"
 	"github.com/wolfee-watcher/kvisior/internal/rules"
+	"github.com/wolfee-watcher/kvisior/internal/sourcejournal"
 	"github.com/wolfee-watcher/kvisior/internal/uibus"
 	"github.com/wolfee-watcher/kvisior/internal/watchring"
 	"github.com/wolfee-watcher/pkg/logging"
@@ -52,6 +53,12 @@ func main() {
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	if os.Getenv("KVISIOR_MODE") == "audit-journal-reader" {
+		if err := sourcejournal.Serve(ctx, os.Getenv("NODE_NAME")); err != nil {
+			fatal("audit_journal_failed", "error", err)
+		}
+		return
+	}
 	if clusterctx.Mode() == "edge-proxy" {
 		if err := edgeproxy.Run(ctx, addr, os.Getenv("KVISIOR_UPSTREAM_ADDR")); err != nil {
 			fatal("edge_proxy_failed", "error", err)
@@ -105,7 +112,7 @@ func main() {
 	readerKeys := map[string]string{}
 	detectors := map[string]http.Handler{}
 
-	auditEng := auditengine.New(st, uiBus)
+	auditEng := auditengine.NewFindingsOnly(st, uiBus)
 	if st != nil {
 		go auditEng.Run(ctx)
 		if !clusterctx.Hub() {
@@ -171,14 +178,14 @@ func main() {
 	pods := podindex.New(podIndexKeep)
 	pushH.SetPodIndex(ctx, pods)
 	go runPodIndex(ctx, evHub, pods)
-	if err := registerInternalRoutes(mux, pushH, st, baseTransport); err != nil {
+	if err := registerInternalRoutes(mux, pushH, st, auditEng, baseTransport); err != nil {
 		fatal("internal_routes_failed", "error", err)
 	}
 
 	edgeWatches := map[string]*podwatch.Manager{}
 	agentKeys := map[string]string{}
 	auditKeys := map[string]string{}
-	agentRoutes := agentHandlers(pushH, st)
+	agentRoutes := agentHandlers(pushH, st, auditEng)
 	if path := os.Getenv("KVISIOR_KAFKA_EDGES_FILE"); path != "" {
 		if !clusterctx.Hub() || len(brokers) > 0 {
 			fatal("edge_kafka_config_invalid", "reason", "requires hub mode without local brokers")

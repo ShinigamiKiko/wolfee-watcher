@@ -87,7 +87,7 @@ func (f fixture) counts(t *testing.T) (int, int, int) {
 }
 func TestDelivery_AckBeforeRules(t *testing.T) {
 	f := database(t)
-	receiver := NewReceiver(f.st, 1)
+	receiver := queuedReceiver(f.st, 1)
 	body := `{"events":[` + string(rawEvent("one")) + `]}`
 	for i := 0; i < 2; i++ {
 		w := httptest.NewRecorder()
@@ -203,7 +203,7 @@ func TestUnavailableDatabaseNeverAcknowledges(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer pool.Close()
-	receiver := NewReceiver(store.FromPool(pool), 100)
+	receiver := queuedReceiver(store.FromPool(pool), 100)
 	w := httptest.NewRecorder()
 	receiver.Events(w, httptest.NewRequest("POST", "/internal/push/audit", strings.NewReader(`{"events":[{"id":"one"}]}`)))
 	if w.Code != 503 {
@@ -219,7 +219,7 @@ func TestUnavailableDatabaseNeverAcknowledges(t *testing.T) {
 }
 
 func TestReceiver_ReservesCapacity(t *testing.T) {
-	h := NewReceiver(store.FromPool(nil), 10)
+	h := queuedReceiver(store.FromPool(nil), 10)
 	h.BudgetBytes = 1000
 	send := func(length int64) int {
 		req := httptest.NewRequest(http.MethodPost, "/internal/push/audit", strings.NewReader("not json"))
@@ -306,7 +306,7 @@ func TestInbox_OrderAndCleanup(t *testing.T) {
 
 func TestNULInARecordIsStoredNotRejected(t *testing.T) {
 	f := database(t)
-	receiver := NewReceiver(f.st, 10)
+	receiver := queuedReceiver(f.st, 10)
 	raw, _ := json.Marshal(auditrules.Event{ID: "nul-exec", Timestamp: time.Now().UTC(), Kind: auditrules.KindExec,
 		Resource: "pods", Namespace: "delivery-tests", Name: "p", User: "mallory", Commands: []string{"sh", "-c", "id", "x\x00y"}})
 	w := httptest.NewRecorder()
@@ -328,7 +328,7 @@ func TestNULInARecordIsStoredNotRejected(t *testing.T) {
 
 func TestPolicyHitsWithNULDoNotStopDelivery(t *testing.T) {
 	f := database(t)
-	receiver := NewReceiver(f.st, 10)
+	receiver := queuedReceiver(f.st, 10)
 	ctx := context.Background()
 	for i, id := range []string{"first", "second"} {
 		event := auditrules.Event{ID: id, AuditID: id, Timestamp: time.Now().UTC(), Kind: auditrules.KindCreate, Resource: "pods", Name: "pod", User: "reader"}
@@ -370,7 +370,7 @@ func TestPolicyHitsWithNULDoNotStopDelivery(t *testing.T) {
 }
 func TestTimedOutBatchRecordsTheAttempt(t *testing.T) {
 	f := database(t)
-	receiver := NewReceiver(f.st, 10)
+	receiver := queuedReceiver(f.st, 10)
 	w := httptest.NewRecorder()
 	receiver.Events(w, f.request(`{"events":[`+string(rawEvent("slow"))+`]}`))
 	if w.Code != 202 {
@@ -397,7 +397,7 @@ func TestTimedOutBatchRecordsTheAttempt(t *testing.T) {
 
 func TestUnselectedEventNeverEntersInbox(t *testing.T) {
 	f := database(t)
-	receiver := NewReceiver(f.st, 1)
+	receiver := queuedReceiver(f.st, 1)
 	raw := strings.Replace(string(rawEvent("skip")), `"resource":"pods"`, `"resource":"unselected"`, 1)
 	w := httptest.NewRecorder()
 	receiver.Events(w, f.request(`{"events":[`+raw+`]}`))
@@ -414,7 +414,7 @@ func TestAcceptedBatchSurvivesPolicyRemoval(t *testing.T) {
 	f := database(t)
 	ctx := context.Background()
 	w := httptest.NewRecorder()
-	NewReceiver(f.st, 5).Events(w, f.request(`{"events":[`+string(rawEvent("accepted-before-removal"))+`]}`))
+	queuedReceiver(f.st, 5).Events(w, f.request(`{"events":[`+string(rawEvent("accepted-before-removal"))+`]}`))
 	if w.Code != 202 {
 		t.Fatalf("status %d: %s", w.Code, w.Body.String())
 	}
@@ -428,4 +428,11 @@ func TestAcceptedBatchSurvivesPolicyRemoval(t *testing.T) {
 	if n, _, _ := f.counts(t); n != 1 {
 		t.Fatalf("accepted events persisted: %d", n)
 	}
+}
+
+// Exercise draining historical inbox batches with the original queue contract.
+func queuedReceiver(st *store.Store, limit int) *Receiver {
+	return NewReceiver(st, func(ctx context.Context, cluster, kind string, records []json.RawMessage) error {
+		return st.EnqueueAudit(ctx, cluster, kind, records, limit)
+	})
 }

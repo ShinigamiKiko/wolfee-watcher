@@ -39,19 +39,6 @@ func auditDeliveryWorkers() int {
 	return n
 }
 
-func auditInboxLimit() int {
-	value := os.Getenv("KVISIOR_AUDIT_INBOX_MAX_PENDING")
-	if value == "" {
-		return 10000
-	}
-	n, err := strconv.Atoi(value)
-	if err != nil || n < 1 {
-		slog.Error("config_invalid", "component", "kvisior/main", "reason", "KVISIOR_AUDIT_INBOX_MAX_PENDING must be positive")
-		os.Exit(1)
-	}
-	return n
-}
-
 func positiveEnv(key string, fallback int) int {
 	value := os.Getenv(key)
 	if value == "" {
@@ -65,8 +52,8 @@ func positiveEnv(key string, fallback int) int {
 	return n
 }
 
-func newAuditReceiver(st *store.Store) *auditdelivery.Receiver {
-	receiver := auditdelivery.NewReceiver(st, auditInboxLimit())
+func newAuditReceiver(st *store.Store, engine *auditengine.Engine) *auditdelivery.Receiver {
+	receiver := auditdelivery.NewReceiver(st, engine.EvaluateSelected)
 	receiver.PerCluster = positiveEnv("KVISIOR_AUDIT_CLUSTER_CONCURRENCY", receiver.PerCluster)
 	receiver.BudgetBytes = max(int64(positiveEnv("KVISIOR_AUDIT_RECEIVE_BUDGET_BYTES", int(receiver.BudgetBytes))), auditdelivery.MaxAuditBody)
 	return receiver
@@ -159,7 +146,7 @@ func runAuditDelivery(ctx context.Context, mode string) error {
 		brokers = strings.Split(value, ",")
 	}
 	bus := uibus.New(ctx, hub.New(5000), brokers)
-	engine := auditengine.New(st, bus)
+	engine := auditengine.NewFindingsOnly(st, bus)
 	child, cancel := context.WithCancel(ctx)
 	defer cancel()
 	var wg sync.WaitGroup
@@ -167,7 +154,7 @@ func runAuditDelivery(ctx context.Context, mode string) error {
 	go func() { defer wg.Done(); engine.Run(child) }()
 	go func() { defer wg.Done(); auditdelivery.Run(child, st, engine, workers) }()
 	defer func() { cancel(); wg.Wait() }()
-	receiver := newAuditReceiver(st)
+	receiver := newAuditReceiver(st, engine)
 	mux := http.NewServeMux()
 	wrap := pushSecretMiddleware(os.Getenv("INTERNAL_PUSH_SECRET"))
 	if mode == "ingest" {

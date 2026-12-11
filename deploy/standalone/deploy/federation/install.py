@@ -6,7 +6,7 @@ import subprocess
 
 NS = "wolfee-watcher"
 APP = "kvisior-edge"
-IMAGE = "localhost/wolfee-watcher/kvisior-hub:engine-9873104"
+IMAGE = os.environ.get("WOLFEE_FEDERATION_IMAGE", "localhost/wolfee-watcher/kvisior-hub:journal-v1")
 LABEL = {"app.kubernetes.io/name": APP}
 
 
@@ -56,9 +56,33 @@ def main():
                                 "limits": {"cpu": "1", "memory": "384Mi"}},
                      securityContext={"allowPrivilegeEscalation": False, "readOnlyRootFilesystem": True,
                                       "capabilities": {"drop": ["ALL"]}})
-    pod = dict(serviceAccountName="kvisior", containers=[container],
-               securityContext={"runAsNonRoot": True, "runAsUser": 65534},
-               volumes=[{"name": "tls", "secret": {"secretName": "kvisior-federation-tls"}},
+    # This profile reads the journal of the selected control-plane node, including rotations.
+    # Only the socket is shared. The network-facing edge cannot open host log files.
+    node = os.environ.get("AUDIT_JOURNAL_NODE")
+    if not node:
+        nodes = json.loads(kubectl("get", "nodes", "-l", "node-role.kubernetes.io/control-plane", "-o", "json"))["items"]
+        if len(nodes) != 1:
+            raise SystemExit("Set AUDIT_JOURNAL_NODE to the control-plane hostname for this edge")
+        node = nodes[0]["metadata"]["labels"]["kubernetes.io/hostname"]
+    socket = {"name": "journal-socket", "mountPath": "/run/kvisior-journal"}
+    container["volumeMounts"].append(socket)
+    reader = dict(name="audit-journal", image=IMAGE, imagePullPolicy="Never",
+                  env=[{"name": "KVISIOR_MODE", "value": "audit-journal-reader"},
+                       {"name": "NODE_NAME", "valueFrom": {"fieldRef": {"fieldPath": "spec.nodeName"}}}],
+                  volumeMounts=[socket, {"name": "journal-files", "mountPath": "/source-audit", "readOnly": True},
+                                {"name": "journal-no-token", "mountPath": "/var/run/secrets/kubernetes.io/serviceaccount", "readOnly": True}],
+                  securityContext={"runAsNonRoot": False, "runAsUser": 0, "runAsGroup": 65534,
+                                   "readOnlyRootFilesystem": True, "allowPrivilegeEscalation": False,
+                                   "capabilities": {"drop": ["ALL"]}},
+                  resources={"requests": {"cpu": "10m", "memory": "16Mi"}, "limits": {"cpu": "1", "memory": "128Mi"}})
+    pod = dict(serviceAccountName="kvisior", containers=[container, reader],
+               nodeSelector={"kubernetes.io/hostname": node},
+               tolerations=[{"key": "node-role.kubernetes.io/control-plane", "operator": "Exists", "effect": "NoSchedule"}],
+               securityContext={"runAsNonRoot": True, "runAsUser": 65534, "runAsGroup": 65534},
+               volumes=[{"name": "journal-socket", "emptyDir": {"medium": "Memory", "sizeLimit": "1Mi"}},
+                        {"name": "journal-no-token", "emptyDir": {"medium": "Memory", "sizeLimit": "1Mi"}},
+                        {"name": "journal-files", "hostPath": {"path": "/var/log/kubernetes", "type": "Directory"}},
+                        {"name": "tls", "secret": {"secretName": "kvisior-federation-tls"}},
                         {"name": "ca", "configMap": {"name": APP + "-ca"}}])
     deploy = obj("Deployment", APP, spec=dict(replicas=1, selector={"matchLabels": LABEL},
                  template={"metadata": {"labels": LABEL}, "spec": pod}))

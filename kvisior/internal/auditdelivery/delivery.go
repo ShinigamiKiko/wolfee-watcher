@@ -21,8 +21,8 @@ import (
 const MaxAuditBody = 4 << 20
 
 type Receiver struct {
+	evaluate    func(context.Context, string, string, []json.RawMessage) error
 	Store       *store.Store
-	MaxPending  int
 	PerCluster  int
 	BudgetBytes int64
 	writes      chan struct{}
@@ -31,8 +31,8 @@ type Receiver struct {
 	reserved    int64
 }
 
-func NewReceiver(st *store.Store, maxPending int) *Receiver {
-	return &Receiver{Store: st, MaxPending: maxPending, PerCluster: 4, BudgetBytes: 24 << 20, writes: make(chan struct{}, 16), active: map[string]int{}}
+func NewReceiver(st *store.Store, evaluate func(context.Context, string, string, []json.RawMessage) error) *Receiver {
+	return &Receiver{Store: st, evaluate: evaluate, PerCluster: 4, BudgetBytes: 24 << 20, writes: make(chan struct{}, 16), active: map[string]int{}}
 }
 
 func (h *Receiver) acquire(cluster string, size int64) bool {
@@ -222,7 +222,7 @@ func (h *Receiver) receive(w http.ResponseWriter, r *http.Request, kind string) 
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}
-	err = h.Store.EnqueueAudit(ctx, cluster, kind, selected, h.MaxPending)
+	err = h.evaluate(ctx, cluster, kind, selected)
 	switch {
 	case err == nil:
 		w.WriteHeader(http.StatusAccepted)

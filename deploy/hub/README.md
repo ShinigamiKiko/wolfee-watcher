@@ -20,6 +20,12 @@ uses the cluster's existing TLS and service credentials.
 
 The hub Compose service defaults to 2 warm PostgreSQL connections and a maximum of 20. Override `HUB_DB_MIN_CONNS` and `HUB_DB_MAX_CONNS` to fit the database connection budget. For a custom deployment, use `pool_min_conns` and `pool_max_conns` in the hub DSN. The FS Diff handler limits acquisition and query execution together to three seconds.
 
+## On-demand Kubernetes audit journal
+
+The Kubernetes audit log tab reads the selected control-plane node through the authenticated federation edge. The default window is 24 hours. Select 7 days or All available to include older files. The file selector jumps to an archive. Pagination uses file identity and byte offsets so active-file rotation does not move the next page. If a file expires, refresh the journal.
+
+The k8s-test federation installer mounts the kube-apiserver log directory read-only in a dedicated reader container. Only its Unix socket is shared with the edge. For clusters with several control-plane nodes, set `AUDIT_JOURNAL_NODE` to the hostname whose journal this edge serves. Source file retention and gaps determine available history. Journal pages are served with `Cache-Control: no-store` and do not write to PostgreSQL. Every available source event is visible regardless of configured detection rules or silences. The hub evaluates incoming policy data in memory and stores only findings, alerts and their deduplication keys. Existing audit event history is left intact.
+
 ## Legacy direct database deployment
 
 The following setup provisions SQL access for older installations. The k8s-test
@@ -73,7 +79,7 @@ Environment overrides: `HUB_SSH_USER`, `HUB_DIR`, `CHART`, `RELEASE`,
 `HELM_TIMEOUT`, and `EXTRA_VALUES` for a values file with image registries or
 other site settings.
 
-The manual way — create two secrets in the release namespace first:
+The manual way вЂ” create two secrets in the release namespace first:
 
 ```bash
 kubectl create secret generic wolfee-watcher-ca --from-file=ca.crt --from-file=ca.key   # agents' CA, EC P-256

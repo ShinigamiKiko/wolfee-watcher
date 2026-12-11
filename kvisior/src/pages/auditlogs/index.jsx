@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { usePerms } from '../../context/PermissionsContext';
 import { fetchRules, fetchSilences, fetchSources } from './api';
+import { SourceJournal } from './SourceJournal';
 import { Monitoring } from './Monitoring';
 import { Investigation } from './Investigation';
 import { Rules } from './Rules';
@@ -8,7 +9,8 @@ import { Silent, silenceObject } from './Silent';
 import { RESOURCES } from './shared';
 
 const TABS = [
-  ['monitoring', 'Monitoring'],
+  ['source', 'Kubernetes audit log'],
+  ['monitoring', 'Policy events'],
   ['investigation', 'Investigation'],
   ['rules', 'Rules'],
   ['silent', 'Silent'],
@@ -16,7 +18,7 @@ const TABS = [
 
 export function AuditLogs() {
   const { isAdmin } = usePerms();
-  const [tab, setTab] = useState('monitoring');
+  const [tab, setTab] = useState('source');
   const [rules, setRules] = useState([]);
   const [stats, setStats] = useState({});
   const [builtinMissing, setBuiltinMissing] = useState(0);
@@ -106,32 +108,24 @@ export function AuditLogs() {
 
   return (
     <div className="page active aul-page">
-      <div className="page-header aul-header">
-        <div className="aul-sources">
-          <span className="aul-source">
-            <span className={`aul-dot${admissionSeen ? '' : ' off'}`} />
-            <span>
-              <b>Admission webhook</b>{' '}
-              {sources == null ? 'checking' : admissionSeen ? 'receiving' : 'no events in the last hour'}
+      {tab !== 'source' && (
+        <div className="page-header aul-header">
+          <div className="aul-sources">
+            <span className="aul-source">
+              <span className={`aul-dot${admissionSeen ? '' : ' off'}`} />
+              <span>
+                <b>Admission webhook</b>{' '}
+                {sources == null ? 'checking' : admissionSeen ? 'receiving' : 'no events in the last hour'}
+              </span>
             </span>
-          </span>
-          <span className="aul-source">
-            <span className={`aul-dot${apiLogConnected ? '' : ' off'}`} />
-            <span>
-              <b>kube-apiserver log</b> {sources == null ? 'checking' : apiLogConnected ? 'receiving' : 'not connected'}
+            <span className="aul-source">
+              <span className={`aul-dot${apiLogConnected ? '' : ' off'}`} />
+              <span>
+                <b>kube-apiserver log</b>{' '}
+                {sources == null ? 'checking' : apiLogConnected ? 'receiving' : 'no stored events in the last hour'}
+              </span>
             </span>
-          </span>
-        </div>
-      </div>
-
-      {sources != null && !apiLogConnected && (
-        <div className="aul-notice">
-          <p>
-            No kube-apiserver audit log records arrived in the last hour, so source IP and client are empty and read
-            actions (<code>get</code>, <code>list</code>) are not visible. Changes still arrive through the admission
-            webhook. To connect the log, start kube-apiserver with <code>--audit-log-path</code> and{' '}
-            <code>--audit-policy-file</code> and set <code>sentryAudit.auditLog.enabled</code> in the chart.
-          </p>
+          </div>
         </div>
       )}
 
@@ -156,6 +150,15 @@ export function AuditLogs() {
         ))}
       </div>
 
+      {tab === 'source' && (
+        <SourceJournal
+          ruleNames={ruleNames}
+          canEdit={isAdmin}
+          onInvestigate={investigate}
+          onCreateRule={createFromEvent}
+          onSilence={silenceFromEvent}
+        />
+      )}
       {tab === 'monitoring' && (
         <Monitoring
           ruleNames={ruleNames}

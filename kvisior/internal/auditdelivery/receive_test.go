@@ -17,7 +17,7 @@ import (
 )
 
 func TestBrokenTransferIsRetriedNotRejected(t *testing.T) {
-	h := NewReceiver(store.FromPool(nil), 10)
+	h := queuedReceiver(store.FromPool(nil), 10)
 	cases := []struct {
 		name string
 		body io.Reader

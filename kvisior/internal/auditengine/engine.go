@@ -37,16 +37,17 @@ type LogRecord struct {
 }
 
 type Engine struct {
-	matcher *auditrules.Matcher
-	store   *store.Store
-	hub     hub.Publisher
-	mu      sync.Mutex
-	stamp   string
-	loaded  bool
-	loadMu  sync.Mutex
-	proxyMu sync.Mutex
-	proxies map[string]trustedProxies
-	started time.Time
+	findingsOnly bool
+	matcher      *auditrules.Matcher
+	store        *store.Store
+	hub          hub.Publisher
+	mu           sync.Mutex
+	stamp        string
+	loaded       bool
+	loadMu       sync.Mutex
+	proxyMu      sync.Mutex
+	proxies      map[string]trustedProxies
+	started      time.Time
 }
 
 type trustedProxies struct {
@@ -163,6 +164,9 @@ func (e *Engine) Run(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-sweep.C:
+			if e.findingsOnly {
+				continue
+			}
 			if n, err := e.MaterializePending(ctx, PendingGrace); err != nil {
 				slog.Warn("audit_pending_materialize_failed", "component", "kvisior/audit", "error", err)
 			} else if n > 0 {

@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"github.com/wolfee-watcher/kvisior/internal/auditengine"
 	"log/slog"
 	"net/http"
 	"os"
@@ -11,7 +12,7 @@ import (
 	"github.com/wolfee-watcher/kvisior/internal/store"
 )
 
-func registerInternalRoutes(mux *http.ServeMux, pushH *push.Handler, st *store.Store, transport http.RoundTripper) error {
+func registerInternalRoutes(mux *http.ServeMux, pushH *push.Handler, st *store.Store, engine *auditengine.Engine, transport http.RoundTripper) error {
 	secret := os.Getenv("INTERNAL_PUSH_SECRET")
 	wrap := pushSecretMiddleware(secret)
 	reader := auditReaderSecret()
@@ -24,7 +25,7 @@ func registerInternalRoutes(mux *http.ServeMux, pushH *push.Handler, st *store.S
 		cache: make(map[[32]byte]time.Time),
 	}
 
-	auditReceiver := newAuditReceiver(st)
+	auditReceiver := newAuditReceiver(st, engine)
 	auditEvents, auditLog := auditReceiver.Events, auditReceiver.Log
 	if target := os.Getenv("KVISIOR_AUDIT_INGEST_URL"); target != "" {
 		relay, err := auditRelay(target, secret, transport)
