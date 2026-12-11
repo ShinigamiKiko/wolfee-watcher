@@ -1,5 +1,21 @@
 # Changelog
 
+## 3.3.0 - 2026-12-11
+
+### Kubernetes audit journal
+
+- Open Kubernetes Audit Log to read the selected control-plane node's kube-apiserver files through the authenticated cluster edge. The default view covers 24 hours. Choose 7 days or All available to browse older rotations, including gzip archives. Available history follows the node's file retention.
+- Browse 50, 100 or 150 events per page, jump to a page number or select an archive. Page positions stay stable as new events arrive. The reader makes complete pages available while it counts older files. The UI preloads the next page and reuses recently visited pages for back navigation.
+
+### Policy events and investigations
+
+- Browsing the source journal is independent of detection rules and silences. Raw journal entries stay on the control-plane node. The hub stores policy-selected event metadata in PostgreSQL for Policy events and Investigation, alongside the rules and silences.
+- The standalone audit reader checkpoints its source offset after the policy batch is acknowledged. A failed delivery can be retried from the previous checkpoint.
+
+### Upgrading from 3.2.0
+
+Update the external hub and the federation edge, including its audit-journal reader. The reader needs read-only access to the kube-apiserver audit directory. On clusters with multiple control-plane nodes, set `AUDIT_JOURNAL_NODE` to the hostname whose journal the edge should serve. The root Helm chart is now 1.2.0.
+
 ## 3.2.0 - 2026-12-11
 
 ### External hub and cluster edges
