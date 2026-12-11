@@ -1,5 +1,24 @@
 # Changelog
 
+## 3.2.0 - 2026-12-11
+
+### External hub and cluster edges
+
+- One external Kvisior serves the UI, evaluates anomalies and owns the PostgreSQL connection for queue-managed clusters. Accounts, policies and retained cluster history share one database.
+- Each cluster keeps its Kafka queue. The hub pulls records through per-broker mTLS edges, verifies signed agent results against the source cluster, reads Kubernetes metadata through the metadata edge and sends live operations through the federation proxy.
+- In the k8s-test profile, `kvisior-ui` is a single-replica agent intake for audit and scan results. The cluster runs without a local UI or PostgreSQL.
+
+### Anomalies and Forensics
+
+- New workload baselines learn for 24 hours by default. Repeated unexpected binary and listening events are grouped in hourly windows with occurrence counts.
+- FS Diff loads when its tab opens. Watched pods refresh every 30 seconds while the tab is open. Refreshes keep the last page visible, and switching pods or tabs cancels the request. The hub gives the database read three seconds and the browser gives the request ten seconds. A timeout can be retried.
+- The queue-managed profile retains binary execution history. Its agent intake acknowledges legacy filesystem diff and container log batches without archiving them. FS Diff can still read retained history.
+- Forensic pod views fetch paginated history and activity summaries. Concurrent page reads share requests within the active session and cluster.
+
+### Upgrading from 3.1.0
+
+Migrate accounts and any required per-cluster history into the database named by `POSTGRES_DSN` before switching. The hub rejects a legacy `POSTGRES_CONTROL_DSN` or populated cluster database routing file. Configure `KVISIOR_KAFKA_EDGES_FILE` with the broker mappings, certificates and per-cluster keys, and verify consumption before retiring the old writers. The root Helm chart is now 1.1.0.
+
 ## 3.1.0 - 2026-12-08
 
 Wolfee-Watcher 3.1.0 reduces repeated runtime history in PostgreSQL and packs repeated Tracee calls in Kafka while retaining the details needed by detectors and replay.

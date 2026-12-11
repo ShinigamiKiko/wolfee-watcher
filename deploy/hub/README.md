@@ -4,7 +4,7 @@ In the k8s-test deployment, the external Kvisior serves the UI, consumes the
 cluster queues over the mTLS Kafka edge, and writes to the external PostgreSQL
 instance. The cluster exposes an authenticated federation proxy for live requests.
 Its agent intake accepts audit and scan results into Kafka. Cluster workloads
-carry a cluster identity and have no PostgreSQL connection settings.
+carry a cluster identity and have no PostgreSQL connection settings. In this profile Forensics retains binary execution history. Legacy filesystem diff and container log batches are acknowledged at intake and discarded. An empty FS Diff is expected for a pod with no retained history.
 
 ```text
 k8s-test runtime    -> Tracee bridge -> Kafka
@@ -17,6 +17,8 @@ The k8s-test agent settings live in
 [the cluster values file](../standalone/deploy/federation/k8s-test-intake.values.yaml).
 The [federation proxy installer](../standalone/deploy/federation/install.py)
 uses the cluster's existing TLS and service credentials.
+
+The hub Compose service defaults to 2 warm PostgreSQL connections and a maximum of 20. Override `HUB_DB_MIN_CONNS` and `HUB_DB_MAX_CONNS` to fit the database connection budget. For a custom deployment, use `pool_min_conns` and `pool_max_conns` in the hub DSN. The FS Diff handler limits acquisition and query execution together to three seconds.
 
 ## Legacy direct database deployment
 

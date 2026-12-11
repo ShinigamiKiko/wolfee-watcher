@@ -5,7 +5,7 @@
     <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache_2.0-blue.svg" alt="License: Apache 2.0"></a>
     <img src="https://img.shields.io/badge/Go-1.25-00ADD8?logo=go&amp;logoColor=white" alt="Go 1.25">
     <img src="https://img.shields.io/badge/Kubernetes-runtime_security-326CE5?logo=kubernetes&amp;logoColor=white" alt="Kubernetes runtime security">
-    <img src="https://img.shields.io/badge/Helm_chart-1.0.0-0F1689?logo=helm&amp;logoColor=white" alt="Helm chart 1.0.0">
+    <img src="https://img.shields.io/badge/Helm_chart-1.1.0-0F1689?logo=helm&amp;logoColor=white" alt="Helm chart 1.1.0">
   </p>
 
   <h3>Runtime security for Kubernetes, from one console</h3>
@@ -33,14 +33,36 @@
 - 🍯 **Honeypots**: decoy services inside the cluster that record connections and login attempts.
 - 🧪 **Forensics**: per-pod syscall watch, file change history, container logs and TAR export.
 - 🌐 **Network**: network policy graph, policy viewer and network anomaly events.
-- 🏢 **Multi-cluster**: one hub UI for every cluster, data shared in one PostgreSQL or kept in a dedicated database per cluster.
+- 🏢 **Multi-cluster**: one external Kvisior UI and one PostgreSQL database for all queue-managed clusters.
 - 🔔 **Alerting**: Discord, Mattermost and Jira integrations with a durable delivery queue and retries; Harbor as an image source.
 - 🔐 **Secure by default**: mTLS everywhere with certificates rotated by `cert-server`, least-privilege database roles, network policies and admin / read-only accounts.
 
-![Wolfee-Watcher architecture](docs/architecture.svg)
+### External hub architecture
 
-The diagram shows a cluster connected as an edge to an external kvisior hub and the shared
-PostgreSQL. Without a hub, `kvisior-ui` is the only UI and PostgreSQL can run in the cluster.
+```mermaid
+flowchart TB
+    browser["User browser"]
+    subgraph external["Outside Kubernetes"]
+        hub["Kvisior hub · UI, API and consumers"]
+        db[("PostgreSQL · shared across clusters")]
+    end
+    subgraph cluster["Each queue-managed Kubernetes cluster"]
+        tracee["Tracee"] --> bridge["Tracee bridge"] --> kafka[("Kafka")]
+        agents["Audit and scan agents"] --> intake["Agent intake · kvisior-ui"]
+        intake -->|signed results| kafka
+        queue["kvisior-queue-edge · per broker"] --> kafka
+        metadata["kvisior-metadata-edge"] --> api["Kubernetes API"]
+        edge["kvisior-edge"] --> live["Live cluster services"]
+    end
+    browser -->|HTTPS| hub
+    hub -->|pull records over mTLS| queue
+    hub -->|read metadata| metadata
+    hub -->|live requests| edge
+    intake -->|agent control requests| hub
+    hub -->|read and write| db
+```
+
+Arrows show who initiates each request. When the hub polls Kafka, the records travel back through the queue edge to the hub. The hub associates each record with its source cluster and persists the applicable history in PostgreSQL. The browser opens the external hub. The pod named `kvisior-ui` in this profile serves the agent intake API.
 
 ## Table of Contents
 
@@ -59,9 +81,7 @@ PostgreSQL. Without a hub, `kvisior-ui` is the only UI and PostgreSQL can run in
 
 ## Get Started
 
-Wolfee-Watcher runs in two shapes. A **standalone cluster** has its own UI and database inside the
-cluster. A **hub** serves one UI for many clusters: each cluster runs the chart as an *edge* that
-collects and writes its data, and the hub shows everything.
+Standalone installations run their own UI and database. In the external hub deployment, each cluster runs its collectors, Kafka queue and edge services. One hub serves the UI and owns database access for all connected clusters.
 
 ### Standalone Cluster
 
@@ -105,27 +125,9 @@ Open the UI at the `ui.ingress.host` you set.
 
 ### Hub with Many Clusters
 
-The hub is kvisior and PostgreSQL in containers on a plain host. Clusters connect to it as edges.
+Give each cluster a stable ID. Configure its agent intake, queue edges and federation proxy, then register its broker mappings and TLS identity with the hub. The hub connects to PostgreSQL using `POSTGRES_DSN`.
 
-```bash
-# On the hub host
-cd deploy/hub
-cp hub.env.example hub.env                      # fill every secret: openssl rand -hex 24
-./pki.sh /srv/wolfee <hub-ip> <edge-ip> ...     # private CA, PostgreSQL and hub certificates
-./pg-firewall.sh <edge-ip> <hub-ip> <pod-cidr>  # allow-list PostgreSQL
-podman-compose --env-file hub.env up -d         # or docker compose
-
-# From any machine with kubectl, helm and SSH to the hub
-deploy/edge/install.sh                          # one edge per kubeconfig, asks as it goes
-```
-
-- The hub UI listens on `https://<hub-ip>:8443`; edges serve no UI of their own.
-- Every edge writes its data straight into its database; the hub reads it and reaches the edge
-  over federation (`:30443`) only for live views.
-- A cluster can keep its data in a dedicated PostgreSQL on another host:
-  `deploy/hub/add-cluster-db.sh` prepares the database, its certificate and the hub route.
-
-See [`deploy/hub/README.md`](deploy/hub/README.md) for the full walkthrough.
+The [cluster values](deploy/standalone/deploy/federation/k8s-test-intake.values.yaml) show the single-replica intake used on k8s-test. The [hub guide](deploy/hub/README.md) describes the deployment and identifies the provisioning scripts for legacy installations.
 
 ## Detection
 
@@ -164,72 +166,19 @@ once accepted, so a webhook outage does not lose alerts.
 
 ## Multi-Cluster
 
-Every row carries a `cluster_id` taken from the agent's mTLS certificate, and the hub UI has a
-cluster switcher. Two storage layouts can be mixed:
-
-1. **Shared database** — every edge writes into the hub's PostgreSQL. Simple, suits a few clusters.
-2. **Dedicated database per cluster** — a cluster writes into its own PostgreSQL on any host. The hub
-   opens a connection pool per cluster from `clusters/databases.conf` (reloaded every 15 s) and copies
-   policies, audit rules and retention settings into it.
-
-Accounts, sessions, policies and the cluster list always live in the hub database.
-
-> **Note:** clusters move to a dedicated database one at a time; data already written to the shared
-> database stays there.
-
-See [`docs/multicluster.md`](docs/multicluster.md) and [`deploy/hub/README.md`](deploy/hub/README.md).
+The hub tracks the source cluster when it consumes Kafka records. Selecting a cluster in the UI scopes history reads to that cluster in the shared database. Live requests go from the hub to the selected cluster's federation endpoint.
 
 ## Configuration
 
-The Helm chart is the single source of truth. The values most edge installs set:
+| Setting | Where it is used | Purpose |
+| --- | --- | --- |
+| `POSTGRES_DSN` | External hub | Connects the hub to the database that holds accounts, policies and cluster history. |
+| `KVISIOR_KAFKA_EDGES_FILE` | External hub | Names the JSON file containing each cluster's ID, Kafka topic, consumer group, broker-to-edge mappings and TLS files. |
+| `ui.agentEdge.cluster` | Cluster intake | Identifies the cluster when signing queued agent records. Use the same ID in the hub configuration. |
+| `ui.agentEdge.hubURL` | Cluster intake | Routes agent control requests to the external hub over HTTPS. |
+| `postgres.enabled: false`, `centralMigrate.enabled: false` | Cluster intake profile | Keeps PostgreSQL and its migration job outside the cluster. |
 
-```yaml
-global:
-  clusterId: prod-eu-1                    # stable, unique, DNS-label; stamped into every row and certificate
-  internalPushSecret: ${PUSH_SECRET}      # required; an empty value fails the install
-  federationToken: ${FED_TOKEN}           # shared with the hub (hub.env FEDERATION_TOKEN)
-
-postgres:
-  enabled: false                          # true runs PostgreSQL inside the cluster (standalone)
-  external:
-    enabled: true
-    host: 10.20.0.5                       # hub database or the cluster's dedicated database
-    port: 5432
-    sslMode: verify-ca
-    caBundle: |                           # hub CA (/srv/wolfee/pki/ca.crt)
-      -----BEGIN CERTIFICATE-----
-  serviceCredentials:                     # one least-privilege role per service
-    ui: { user: ww_ui, password: ${PG_UI_PASSWORD} }
-    traceeBridge: { user: ww_tracee_bridge, password: ${PG_TRACEE_BRIDGE_PASSWORD} }
-    anomaly: { user: ww_anomaly, password: ${PG_ANOMALY_PASSWORD} }
-
-ui:
-  ingress:
-    enabled: false                        # standalone only; edges are viewed from the hub
-  advertiseURL: https://10.20.0.10:30443  # where the hub reaches this cluster
-  federation:
-    nodePort: 30443
-    allowedSources: [10.20.0.1/32]        # the hub address
-
-kafka:
-  replicaCount: 3                         # 1 on a single node, with replicationFactor and minIsr 1
-  replicationFactor: 3
-  minIsr: 2
-
-networkPolicy:
-  nodeCIDRs: [10.0.0.0/8]                 # where Tracee and the API server reach the cluster from
-```
-
-**Explanation:**
-
-1. `global.clusterId` names the cluster everywhere: rows, client certificates and the UI switcher.
-2. `global.internalPushSecret` authenticates `/internal/push/*`; the chart refuses to render without it.
-3. `postgres.external` points the edge at its database; with `sslMode: verify-ca` the `caBundle` is mounted into every pod.
-4. `serviceCredentials` give each writer its own role; the passwords come from `hub.env` or from `add-cluster-db.sh`.
-5. `ui.ingress` is off unless set, so a cluster connected to a hub exposes no UI.
-6. `networkPolicy.nodeCIDRs` is required outside Cilium; on Cilium the chart allows node entities and also restricts egress.
-
-The full reference with every value is in [`DEPLOY.md`](DEPLOY.md) and [`helm/values.yaml`](helm/values.yaml).
+See the [hub guide](deploy/hub/README.md) and [multi-cluster reference](docs/multicluster.md) for deployment details.
 
 ## FSTEC Database
 
@@ -242,15 +191,9 @@ latest database file from the official FSTEC website and make it available to `s
 - **mTLS is mandatory.** There is no plaintext fallback; pods refuse to start without CA material.
 - **Install with Helm only, without `--wait`.** The `central-migrate` hook and the pods'
   `wait-for-schema` init containers deadlock under `--wait`.
-- **The schema belongs to `central-migrate`.** It applies the DDL, seeds `admin` and creates one role
-  per service; only `kvisior` and `anomaly-detector` hold broad database access, and `tracee-bridge`
-  writes directly only when Central is down.
-- **Network policies are on by default.** Every component accepts traffic only from its callers. On
-  Cilium egress is limited to DNS, the namespace, the API server and PostgreSQL; `kvisior-ui` and
-  `anomaly-detector` may reach integrations on `networkPolicy.cilium.integrations.ports` and
-  `global.integrations.allowedCIDRs`. Add anything else with `networkPolicy.cilium.extraEgress.<component>`.
-- **Size Kafka and PostgreSQL** for the event rate: three Kafka brokers with `minIsr: 2` survive a
-  broker restart, and busy clusters belong in a dedicated database.
+- **Database access.** In the external hub profile, run schema migrations against the hub database. Cluster agents and edge proxies require no SQL credentials.
+- **Network access.** Allow the hub to reach each configured queue edge, metadata endpoint and federation endpoint. The intake needs HTTPS access to the hub for agent control requests.
+- **Queue capacity.** Size Kafka retention for the event rate and the longest expected hub outage. Size PostgreSQL for retained history across all clusters.
 
 > **Warning:** on a hub set `ADMIN_BOOTSTRAP_PASSWORD` in `hub.env` before the first `up`, or read the
 > generated one-time password from the first migration log.

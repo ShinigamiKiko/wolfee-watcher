@@ -1,9 +1,6 @@
 # Multi-cluster and database scaling
 
-One `kvisior` and one PostgreSQL serve any number of managed clusters. Every
-event row carries a `cluster_id`, the UI has a cluster switcher, and the id is
-taken from the pushing agent's mTLS certificate rather than from the request
-body.
+In the queue-managed deployment, the external Kvisior hub reads runtime and agent records through each cluster's queue edge. Only the hub connects to the shared application database. The [architecture diagram](../README.md#external-hub-architecture) shows the request direction for each service.
 
 ## Cluster identity
 
@@ -13,7 +10,7 @@ stamped into every client certificate issued by that cluster's `cert-server`, as
 an `OU=cluster:<id>` entry. The chart rejects anything that is not a valid
 lowercase DNS-style label.
 
-kvisior resolves the cluster of an incoming push in this order:
+For installations using the legacy HTTP push endpoint, Kvisior resolves the source in this order:
 
 1. `OU=cluster:<id>` in the client certificate — authoritative, and the only
    option that a compromised agent cannot forge.
@@ -30,70 +27,11 @@ once every five minutes per cluster.
 Reads are scoped by the `X-Cluster-ID` header, which the UI sets from the
 switcher; the SSE stream at `/v1/stream?cluster=<id>` is filtered server-side.
 
-## Topology: one kvisior per cluster, one database
-
-Every cluster runs its own kvisior next to its agents. All of them write to the
-same PostgreSQL, each stamping its own `global.clusterId`. Any of them can serve
-the UI; the one users open is the hub.
-
-Data that lives in the database — violations, alerts, audit events, forensic
-history, container logs, binary exec events, image scans and workloads,
-honeypot events, anomalies, scanner state — is read by the hub directly, scoped
-by the cluster selected in the UI.
-
-Live views cannot come from the database: node and pod lists, forensic
-tarballs, the network graph, starting a scan or an audit run, honeypot
-management, pod syscall watches and the SSE event stream. For those the hub
-forwards the request to the selected cluster's kvisior:
-
-- on start, each kvisior writes its own address into `clusters.endpoint`
-  (`ui.advertiseURL`, defaulting to its in-cluster service URL);
-- when the UI selects a cluster other than the hub's own, the hub proxies the
-  live paths to that endpoint with `X-Federation-Token` and the acting user and
-  role, and drops the user's cookie;
-- the receiving kvisior accepts the request only with the same
-  `global.federationToken`, and applies the forwarded role to mutations as
-  usual;
-- a cluster without an endpoint answers 502 with the reason, and the UI shows a
-  banner that only stored history is available for it. It never shows the
-  hub's own live data under another cluster's name.
-
-For clusters in different networks, set `ui.advertiseURL` to an address the hub
-can reach (an ingress with TLS) and list the hub's namespace — or allow its
-source — in `networkPolicy.federationNamespaces` / `networkPolicy.extraIngress`.
-
-A second cluster needs:
-
-```yaml
-global:
-  namespace: <its namespace>
-  clusterId: <its id>
-  federationToken: <same as the hub>
-  certServerAddr: https://cert-server.<its namespace>.svc.cluster.local:8090
-postgres:
-  enabled: false
-  external: { enabled: true, host: <hub postgres>, port: 5432, sslMode: require }
-centralMigrate:
-  enabled: false
-kafka:
-  enabled: false
-  brokers: ''
-```
-
-plus whichever agents that cluster should run. Service names, certificate SANs
-and the default cert-server address follow `POD_NAMESPACE`, so the release can
-live in any namespace. Spokes can share the hub's CA or use an intermediate.
-
 ## External hub
 
-The hub can run outside Kubernetes: `KVISIOR_MODE=hub` gives a kvisior with no
-local cluster — no collector, Kafka consumers, pod watches or push endpoints —
-that serves the UI from the database and forwards every live request to the
-selected cluster's edge. It refuses to start without the database. Edges then
-expose federation on a TLS NodePort (`ui.federation`) restricted by network
-policy to the hub's address, and verify the database certificate
-(`postgres.external.sslMode: verify-ca` with `caBundle`). See
-[`deploy/hub/README.md`](../deploy/hub/README.md).
+Set `KVISIOR_MODE=hub`, `POSTGRES_DSN` and `KVISIOR_KAFKA_EDGES_FILE` on the external Kvisior. Each queue entry identifies its cluster and maps advertised Kafka broker addresses to externally reachable mTLS queue edges. Configure the matching signing key for the agent topic. The hub reads that cluster's metadata through its metadata edge and routes live UI operations to its federation endpoint.
+
+For an upgrade from split storage, migrate the required accounts and cluster history into the target database first. Kvisior rejects a configured `POSTGRES_CONTROL_DSN` or a nonempty legacy cluster database routing file. See the [hub deployment guide](../deploy/hub/README.md).
 
 ## Database
 
@@ -139,30 +77,9 @@ management need a session.
 Retention holds `pg_try_advisory_xact_lock` inside a transaction rather than a
 session-level lock, which is what makes it correct behind a transaction pooler.
 
-### Running PostgreSQL elsewhere
+### Database placement
 
-The in-chart StatefulSet is a single replica with no backups. It is fine for a
-single cluster and a development stand; for a hub serving several clusters it is
-both the bottleneck and the single point of failure. Point the chart at a managed
-or operator-run PostgreSQL instead:
-
-```yaml
-postgres:
-  enabled: false
-  external:
-    enabled: true
-    host: pg.internal.example.com
-    port: 5432
-    sslMode: require
-```
-
-Use an operator (CloudNativePG, Zalando) for a synchronous replica, automatic
-failover and PITR. Without it, losing the volume loses the history of every
-cluster at once.
-
-`ui.controlPlaneDSN` optionally moves accounts, sessions and tokens onto a
-separate database, so that pressure on the telemetry tables cannot take
-authentication down with it.
+Run PostgreSQL outside Kubernetes for queue-managed clusters. Configure the connection at the hub. Kafka retains queued records locally until the hub can resume consumption, subject to the broker retention settings.
 
 ### Retention
 
