@@ -77,7 +77,7 @@ services:
       KVISIOR_FEDERATION_TOKEN: ${FEDERATION_TOKEN:?set FEDERATION_TOKEN in hub.env}
       KVISIOR_FEDERATION_CA_FILE: /etc/wolfee/ca.crt
       KVISIOR_AUDIT_RETENTION_HOURS: ${AUDIT_RETENTION_HOURS:-336}
-      POSTGRES_DSN: postgres://ww_ui:${PG_UI_PASSWORD}@127.0.0.1:5432/wolfee-watcher?sslmode=disable
+      POSTGRES_DSN: postgres://ww_ui:${PG_UI_PASSWORD}@127.0.0.1:5432/wolfee-watcher?sslmode=disable&pool_max_conns=${HUB_DB_MAX_CONNS:-20}&pool_min_conns=${HUB_DB_MIN_CONNS:-2}
       # Read legacy routes only to detect databases that still need migration.
       KVISIOR_CLUSTER_DATABASES: /etc/wolfee/clusters/databases.conf
     volumes:

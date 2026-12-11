@@ -1,3 +1,4 @@
+import { useFsDiff } from './useFsDiff';
 import { usePodStats, filterPodStats } from './usePodStats';
 import { mergeWatchGroups } from './watchGroups.mjs';
 import { useState, useMemo, useRef, useEffect } from 'react';
@@ -52,8 +53,6 @@ export function PodDetail({ pod, ns, getSev, onBack }) {
   const [logsLoading,     setLogsLoading]     = useState(false);
   const [logsError,       setLogsError]       = useState(null);
   const [watching,        setWatching]        = useState(false);
-  const [diff,            setDiff]            = useState([]);
-  const [diffLoading,     setDiffLoading]     = useState(false);
   const [contentTab,      setContentTab]      = useState('syscalls');
   const [watchedSyscalls, setWatchedSyscalls] = useState([]);
   const [watchEvents, setWatchEvents] = useState([]);
@@ -74,30 +73,26 @@ export function PodDetail({ pod, ns, getSev, onBack }) {
   const historyGate = useMemo(() => createRequestGate(), []);
   const anomalyGate = useMemo(() => createRequestGate(), []);
 
-  const diffRequest = useRef(null);
-  const [nextDiff, setNextDiff] = useState("");
-  const expandedDiff = useRef(false);
   const pName = podName(pod);
   const pNS   = podNS(pod);
+  const { diff, nextDiff, diffLoading, diffError, fetchDiff } = useFsDiff({
+    active: contentTab === 'fsdiff',
+    watching,
+    ns: pNS,
+    pod: pName,
+    cluster: '',
+    request: fetch,
+  });
+
 
   useEffect(() => {
     const controller = new AbortController();
     setWatching(false);
     fetch(`/v1/forensics/watch?ns=${encodeURIComponent(pNS)}&pod=${encodeURIComponent(pName)}`,{signal:controller.signal})
-      .then(async r=>{if(r.ok && (await r.json()).active && !controller.signal.aborted){setWatching(true);void fetchDiff();}})
+      .then(async r=>{if(r.ok && (await r.json()).active && !controller.signal.aborted){setWatching(true);}})
       .catch(()=>{});
     return ()=>controller.abort();
   },[pNS,pName]);
-  useEffect(() => {
-    expandedDiff.current = false;
-    setDiff([]); setNextDiff(""); setDiffLoading(false);
-    return () => diffRequest.current?.abort();
-  }, [pNS,pName]);
-  useEffect(() => {
-    if (!watching) return;
-    const t = setInterval(() => { if (!expandedDiff.current) void fetchDiff(); }, 30_000);
-    return () => clearInterval(t);
-  }, [watching, pNS, pName]);
 
   useEffect(() => {
     const handler = (e) => {
@@ -245,31 +240,10 @@ export function PodDetail({ pod, ns, getSev, onBack }) {
     saveWatch(isOn ? watchedSyscalls.filter(n => n !== name) : [...watchedSyscalls, name]);
   };
 
-  const fetchDiff = async (after = '') => {
-    diffRequest.current?.abort();
-    const request = new AbortController();
-    diffRequest.current = request;
-    expandedDiff.current = !!after;
-    setDiffLoading(true);
-    try {
-      const q = new URLSearchParams({ limit: '500' });
-      if (after) q.set('after', after);
-      const url = `/sensor/api/forensic/diff/${encodeURIComponent(pNS)}/${encodeURIComponent(pName)}?${q}`;
-      const response = await fetch(url, { credentials: 'same-origin', signal: request.signal });
-      if (!response.ok) return;
-      const page = await response.json();
-      if (!request.signal.aborted) {
-        setDiff(prev => after ? prev.concat(page.entries || []) : (page.entries || []));
-        setNextDiff(page.nextAfter || '');
-      }
-    } catch { /* Preserve the previous page when navigation is interrupted. */ }
-    finally { if (!request.signal.aborted) setDiffLoading(false); }
-  };
-
   const doWatch = async () => {
     try {
       const res = await fetch(`/sensor/api/forensic/watch/${pNS}/${pName}`, { method: 'POST', credentials: 'same-origin' });
-      if (res.ok) { setWatching(true); setContentTab('fsdiff'); fetchDiff(); }
+      if (res.ok) { setWatching(true); setContentTab('fsdiff'); }
     } catch {}
   };
   const doUnwatch = async () => {
@@ -486,7 +460,7 @@ export function PodDetail({ pod, ns, getSev, onBack }) {
           <button className={`fns-ctab${contentTab==='syscalls'?' active':''}`}
             onClick={() => setContentTab('syscalls')}>Binary Calls</button>
           <button className={`fns-ctab${contentTab==='fsdiff'?' active':''}`}
-            onClick={() => { setContentTab('fsdiff'); if (watching) fetchDiff(); }}>
+            onClick={() => setContentTab('fsdiff')}>
             FS Diff {watching && <span className="fns-ctab-dot"/>}
             {diff.length > 0 && <span className="fns-ctab-cnt">{diff.length}</span>}
           </button>
@@ -506,10 +480,14 @@ export function PodDetail({ pod, ns, getSev, onBack }) {
 
         {contentTab === 'fsdiff' && (
           <div className="fns-fsdiff">
-            {!watching && diff.length === 0 && (
+            {diffError && <div className="fns-empty" role="status">
+              {diffError === 'timeout' ? 'Истекло время ожидания FS Diff.' : 'Не удалось загрузить FS Diff.'}{' '}
+              <button className="fns-btn" onClick={() => fetchDiff()} disabled={diffLoading}>Повторить</button>
+            </div>}
+            {!diffError && !watching && diff.length === 0 && (
               <div className="fns-empty">Нажми Watch чтобы начать отслеживать изменения файловой системы</div>
             )}
-            {watching && diff.length === 0 && (
+            {!diffError && watching && diff.length === 0 && (
               <div className="fns-empty">
                 {diffLoading ? '⏳ Загрузка…' : 'Изменений пока нет — проверяется каждые 2 мин'}
               </div>

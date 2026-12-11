@@ -1,10 +1,13 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/wolfee-watcher/kvisior/internal/clusterctx"
 	"github.com/wolfee-watcher/kvisior/internal/store"
@@ -44,6 +47,8 @@ func forensicDiffHandler(st *store.Store) http.HandlerFunc {
 			http.Error(w, `{"error":"use /sensor/api/forensic/diff/{ns}/{pod}"}`, http.StatusBadRequest)
 			return
 		}
+		ctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
+		defer cancel()
 		ns, pod := parts[0], parts[1]
 		var entries []store.ForensicEntry
 		var err error
@@ -62,11 +67,15 @@ func forensicDiffHandler(st *store.Store) http.HandlerFunc {
 				http.Error(w, "invalid pagination", 400)
 				return
 			}
-			entries, next, err = st.Cluster(clusterctx.ForRead(r)).ForensicPage(r.Context(), ns, pod, after, limit)
+			entries, next, err = st.Cluster(clusterctx.ForRead(r)).ForensicPage(ctx, ns, pod, after, limit)
 		} else {
-			entries, err = st.Cluster(clusterctx.ForRead(r)).QueryForensicEvents(r.Context(), ns, pod)
+			entries, err = st.Cluster(clusterctx.ForRead(r)).QueryForensicEvents(ctx, ns, pod)
 		}
 		if err != nil {
+			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+				http.Error(w, "FS Diff query timed out", http.StatusGatewayTimeout)
+				return
+			}
 			http.Error(w, `{"error":"query failed"}`, http.StatusInternalServerError)
 			return
 		}

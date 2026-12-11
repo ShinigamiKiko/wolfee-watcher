@@ -17,10 +17,18 @@ function Loading() {
   );
 }
 
-export function FsDiffPanel({ diff, loading, watching, gone, onRefresh }) {
+export function FsDiffPanel({ diff, loading, error, watching, gone, onRefresh }) {
   return (
     <div className="fns-fsdiff">
-      {!watching && diff.length === 0 && (
+      {error && (
+        <div className="fns-empty" role="status">
+          {error === 'timeout' ? 'FS Diff timed out.' : 'Could not load FS Diff.'}{' '}
+          <button className="fns-btn" disabled={loading} onClick={onRefresh}>
+            Retry
+          </button>
+        </div>
+      )}
+      {!error && !watching && diff.length === 0 && (
         <div className="fns-empty">
           {loading ? (
             <Loading />
@@ -31,7 +39,7 @@ export function FsDiffPanel({ diff, loading, watching, gone, onRefresh }) {
           )}
         </div>
       )}
-      {watching && diff.length === 0 && (
+      {!error && watching && diff.length === 0 && (
         <div className="fns-empty">{loading ? <Loading /> : 'No changes yet - checked every 2 minutes'}</div>
       )}
       {diff.length > 0 && (
