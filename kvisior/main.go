@@ -112,7 +112,7 @@ func main() {
 	readerKeys := map[string]string{}
 	detectors := map[string]http.Handler{}
 
-	auditEng := auditengine.NewFindingsOnly(st, uiBus)
+	auditEng := auditengine.NewPolicyEngine(st, uiBus)
 	if st != nil {
 		go auditEng.Run(ctx)
 		if !clusterctx.Hub() {

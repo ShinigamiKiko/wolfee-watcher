@@ -275,6 +275,18 @@
     gap: 8px;
   }
 }
+.aul-winfoot > .pager {
+  flex: 1 1 auto;
+}
+.aul-page-jump,
+.aul-page-jump label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.aul-page-jump input {
+  width: 7em;
+}
 .aul-groups {
   min-width: 860px;
 }

@@ -146,7 +146,7 @@ func runAuditDelivery(ctx context.Context, mode string) error {
 		brokers = strings.Split(value, ",")
 	}
 	bus := uibus.New(ctx, hub.New(5000), brokers)
-	engine := auditengine.NewFindingsOnly(st, bus)
+	engine := auditengine.NewPolicyEngine(st, bus)
 	child, cancel := context.WithCancel(ctx)
 	defer cancel()
 	var wg sync.WaitGroup

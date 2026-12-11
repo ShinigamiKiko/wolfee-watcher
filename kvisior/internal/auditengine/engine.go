@@ -37,17 +37,17 @@ type LogRecord struct {
 }
 
 type Engine struct {
-	findingsOnly bool
-	matcher      *auditrules.Matcher
-	store        *store.Store
-	hub          hub.Publisher
-	mu           sync.Mutex
-	stamp        string
-	loaded       bool
-	loadMu       sync.Mutex
-	proxyMu      sync.Mutex
-	proxies      map[string]trustedProxies
-	started      time.Time
+	policyHistoryOnly bool
+	matcher           *auditrules.Matcher
+	store             *store.Store
+	hub               hub.Publisher
+	mu                sync.Mutex
+	stamp             string
+	loaded            bool
+	loadMu            sync.Mutex
+	proxyMu           sync.Mutex
+	proxies           map[string]trustedProxies
+	started           time.Time
 }
 
 type trustedProxies struct {
@@ -164,7 +164,7 @@ func (e *Engine) Run(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-sweep.C:
-			if e.findingsOnly {
+			if e.policyHistoryOnly {
 				continue
 			}
 			if n, err := e.MaterializePending(ctx, PendingGrace); err != nil {

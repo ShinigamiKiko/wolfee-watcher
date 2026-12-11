@@ -36,6 +36,20 @@ func (e *Engine) prepare(cluster string, ev *auditrules.Event, raw json.RawMessa
 }
 
 func (e *Engine) persist(ctx context.Context, scoped *store.Scoped, cluster, origin, key string, p prepared, pub hub.Publisher) error {
+	if err := writePolicyEvent(ctx, scoped, cluster, origin, p, pub); err != nil {
+		return err
+	}
+	alerts, err := e.act(ctx, scoped, cluster, key, p.ev, p.raw, p.hits, pub)
+	if err != nil {
+		return err
+	}
+	if err = scoped.InsertAlerts(ctx, alerts); err != nil {
+		return fmt.Errorf("audit alerts: %w", err)
+	}
+	return nil
+}
+
+func writePolicyEvent(ctx context.Context, scoped *store.Scoped, cluster, origin string, p prepared, pub hub.Publisher) error {
 	it := store.AuditEventInsert{Raw: p.raw, Event: p.ev, Origin: origin}
 	if p.marked {
 		it.RuleID, it.Sev = p.top.ID, strings.ToUpper(p.top.Severity)
@@ -46,13 +60,6 @@ func (e *Engine) persist(ctx context.Context, scoped *store.Scoped, cluster, ori
 	}
 	if !items[0].Silenced {
 		pub.Publish(hub.Event{Cluster: cluster, Type: "audit_event", Data: withRule(p.raw, p.top, p.marked)})
-	}
-	alerts, err := e.act(ctx, scoped, cluster, key, p.ev, p.raw, p.hits, pub)
-	if err != nil {
-		return err
-	}
-	if err = scoped.InsertAlerts(ctx, alerts); err != nil {
-		return fmt.Errorf("audit alerts: %w", err)
 	}
 	return nil
 }
@@ -102,7 +109,7 @@ func (e *Engine) IngestAcceptedEvents(ctx context.Context, cluster string, raws 
 }
 
 func (e *Engine) ingestEvents(ctx context.Context, cluster string, raws []json.RawMessage, accepted bool) error {
-	if e.findingsOnly {
+	if e.policyHistoryOnly {
 		return e.evaluateRaw(ctx, cluster, "events", raws, accepted)
 	}
 	if err := e.ensureRules(ctx); err != nil {
@@ -296,7 +303,7 @@ func (e *Engine) IngestAcceptedLog(ctx context.Context, cluster string, records 
 }
 
 func (e *Engine) ingestLog(ctx context.Context, cluster string, records []LogRecord, accepted bool) error {
-	if e.findingsOnly {
+	if e.policyHistoryOnly {
 		return e.evaluateFindings(ctx, cluster, records, false, accepted)
 	}
 	if err := e.ensureRules(ctx); err != nil {

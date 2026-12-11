@@ -12,11 +12,11 @@ import (
 	"github.com/wolfee-watcher/pkg/auditrules"
 )
 
-// NewFindingsOnly evaluates policy input in memory. Journal browsing reads the
+// NewPolicyEngine records only policy-selected metadata. Journal browsing reads the
 // kube-apiserver files independently and never goes through the policy engine.
-func NewFindingsOnly(st *store.Store, pub hub.Publisher) *Engine {
+func NewPolicyEngine(st *store.Store, pub hub.Publisher) *Engine {
 	e := New(st, pub)
-	e.findingsOnly = true
+	e.policyHistoryOnly = true
 	return e
 }
 
@@ -71,7 +71,8 @@ func (e *Engine) evaluateFindings(ctx context.Context, cluster string, records [
 		sanitize(&ev)
 		selected := !rec.BlockHitsOnly && (accepted || selection.Includes(&ev))
 		key := "admission:" + ev.ID
-		if admission {
+		fromLog := !admission || ev.Source == "audit-log"
+		if !fromLog {
 			ev.Allowed = nil
 			ev.StatusCode = 0
 		} else {
@@ -101,9 +102,6 @@ func (e *Engine) evaluateFindings(ctx context.Context, cluster string, records [
 		}
 		ev.ClientIP = auditrules.ClientIP(ev.SourceIPs, trusted)
 		hits := e.matcher.Match(cluster, &ev, false)
-		if len(hits) == 0 {
-			continue
-		}
 		// Findings retain a reference to their source, not a copy of the input.
 		evidence, err := json.Marshal(map[string]string{"eventId": ev.ID, "auditId": ev.AuditID})
 		if err != nil {
@@ -111,7 +109,32 @@ func (e *Engine) evaluateFindings(ctx context.Context, cluster string, records [
 		}
 		ev.Commands = nil
 		var events eventBuffer
-		err = scope.WithAuditEvent(ctx, key, func(tx *store.Scoped, _ *store.AuditState) error {
+		err = scope.WithAuditEvent(ctx, key, func(tx *store.Scoped, state *store.AuditState) error {
+			if !state.Admitted {
+				origin := store.AuditOriginAdmission
+				if fromLog {
+					origin = store.AuditOriginAPILog
+				}
+				// Only the normalized metadata selected by a policy reaches this history.
+				// The full kube-apiserver record remains in the source file.
+				metadata, err := json.Marshal(ev)
+				if err != nil {
+					return err
+				}
+				top, marked := topRule(hits)
+				p := prepared{ev: &ev, raw: metadata, top: top, marked: marked}
+				if err := writePolicyEvent(ctx, tx, cluster, origin, p, &events); err != nil {
+					return err
+				}
+				state.Admitted = true
+				state.Enriched = fromLog
+			} else if fromLog && !state.Enriched && rec.EventUID != "" {
+				ok, err := e.enrich(ctx, tx, cluster, key, store.AuditEnrichment{EventUID: ev.ID, At: ev.Timestamp, AuditID: ev.AuditID, SourceIPs: ev.SourceIPs, ClientIP: ev.ClientIP, UserAgent: ev.UserAgent, Allowed: ev.IsAllowed(), StatusCode: ev.StatusCode}, &events)
+				if err != nil {
+					return err
+				}
+				state.Enriched = ok
+			}
 			alerts, err := e.act(ctx, tx, cluster, key, &ev, evidence, hits, &events)
 			if err != nil {
 				return err

@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import { apiFetch } from '../../data/cluster';
+import { Pager } from '../../components/Pager';
 import { EventTable, EventDetail, normalizeEvent } from './shared';
 
 const periods = [
@@ -9,8 +10,9 @@ const periods = [
 ];
 
 export function SourceJournal({ ruleNames, canEdit, onInvestigate, onCreateRule, onSilence }) {
-  const [query, setQuery] = useState({ range: '24h', cursor: '' });
-  const [pages, setPages] = useState([]);
+  const [query, setQuery] = useState({ range: '24h', page: 1, size: 100, snapshot: '' });
+  const [progress, setProgress] = useState(null);
+  const [target, setTarget] = useState('');
   const [result, setResult] = useState(null);
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(true);
@@ -20,10 +22,12 @@ export function SourceJournal({ ruleNames, canEdit, onInvestigate, onCreateRule,
     setLoading(true);
     setError('');
     setSelected(null);
-    setResult(null);
-    const params = new URLSearchParams({ range: query.range });
-    if (query.cursor) params.set('cursor', query.cursor);
+    setProgress(null);
+    setTarget('');
+    const params = new URLSearchParams({ range: query.range, page: query.page, size: query.size });
+    if (query.snapshot) params.set('snapshot', query.snapshot);
     let timer;
+    params.set('preview', '1');
     const load = async () => {
       const response = await apiFetch('/sentry/api/source-journal?' + params, {
         signal: controller.signal,
@@ -36,7 +40,14 @@ export function SourceJournal({ ruleNames, canEdit, onInvestigate, onCreateRule,
             : 'Could not read the cluster audit log (HTTP ' + response.status + ').',
         );
       const data = await response.json();
-      const events = data.events.map((e, i) => {
+      const indexing = response.status === 202;
+      if (indexing && !controller.signal.aborted) {
+        setProgress({ filesReady: data.filesReady, fileCount: data.fileCount });
+        params.delete('preview');
+        timer = setTimeout(poll, 2000);
+        if (!data.events?.length) return false;
+      }
+      const events = (data.events || []).map((e, i) => {
         const obj = e.objectRef;
         const ev = normalizeEvent({
           id: e.auditID,
@@ -56,21 +67,26 @@ export function SourceJournal({ ruleNames, canEdit, onInvestigate, onCreateRule,
       });
       if (!controller.signal.aborted) {
         setResult({ ...data, events });
+        if (!indexing) setProgress(null);
         setSelected(
           prev => events.find(e => e.uid === prev?.uid && e.raw.stage === prev?.raw.stage) || events[0] || null,
         );
         setError('');
       }
+      return !indexing;
     };
     const poll = async () => {
       try {
-        await load();
+        const ready = await load();
+        if (!controller.signal.aborted && ready) {
+          setLoading(false);
+          if (!query.snapshot && query.page === 1) timer = setTimeout(poll, 30000);
+        }
       } catch (e) {
-        if (!controller.signal.aborted) setError(e.message);
-      } finally {
         if (!controller.signal.aborted) {
           setLoading(false);
-          if (!query.cursor) timer = setTimeout(poll, 30000);
+          setProgress(null);
+          setError(e.message);
         }
       }
     };
@@ -80,9 +96,15 @@ export function SourceJournal({ ruleNames, canEdit, onInvestigate, onCreateRule,
       controller.abort();
     };
   }, [query]);
-  const start = range => {
-    setPages([]);
-    setQuery({ range, cursor: '' });
+  const start = (range, refresh = false) => {
+    setResult(null);
+    setQuery({ range, page: 1, size: query.size, snapshot: refresh ? '' : result?.snapshot || '' });
+  };
+  const pageCount = Math.max(1, Math.ceil((result?.total || 0) / query.size));
+  const go = (page, size = query.size) => {
+    if (!result?.snapshot || !Number.isInteger(page) || page < 1 || page > Math.max(1, Math.ceil(result.total / size)))
+      return;
+    setQuery({ ...query, page, size, snapshot: result.snapshot });
   };
   return (
     <section>
@@ -100,24 +122,28 @@ export function SourceJournal({ ruleNames, canEdit, onInvestigate, onCreateRule,
             aria-label="Jump to audit file"
             value=""
             onChange={e => {
-              setPages([...pages, query.cursor]);
-              setQuery({ ...query, cursor: e.target.value });
+              go(Math.floor(Number(e.target.value) / query.size) + 1);
             }}
           >
             <option value="" disabled>
               Jump to audit file
             </option>
             {result.archives.map(a => (
-              <option key={a.cursor} value={a.cursor}>
+              <option key={a.name} value={a.before}>
                 {a.name}
               </option>
             ))}
           </select>
         )}
-        <button className="btn btn-outline aul-btn" onClick={() => start(query.range)}>
+        <button className="btn btn-outline aul-btn" onClick={() => start(query.range, true)}>
           Refresh
         </button>
       </div>
+      {progress && (
+        <p role="status">
+          Reading audit files � {progress.filesReady} / {progress.fileCount}
+        </p>
+      )}
       {error && result && <p role="status">{error}</p>}
       {result && (
         <p className="aul-stats">
@@ -139,26 +165,46 @@ export function SourceJournal({ ruleNames, canEdit, onInvestigate, onCreateRule,
             />
           </div>
           <div className="aul-winfoot">
-            <button
-              className="aul-link"
-              disabled={loading || !pages.length}
-              onClick={() => {
-                setQuery({ ...query, cursor: pages[pages.length - 1] });
-                setPages(pages.slice(0, -1));
+            <Pager
+              total={result?.total || 0}
+              page={result?.page || 1}
+              pageSize={query.size}
+              onPage={go}
+              onPageSize={size => {
+                if (result) go(Math.floor(((result.page - 1) * query.size) / size) + 1, size);
+                else setQuery({ ...query, page: 1, size });
               }}
-            >
-              Newer events
-            </button>
-            <button
-              className="aul-link"
-              disabled={loading || !result?.next}
-              onClick={() => {
-                setPages([...pages, query.cursor]);
-                setQuery({ ...query, cursor: result.next });
-              }}
-            >
-              Older events
-            </button>
+              busy={loading || !!progress}
+              range={result && result.total == null ? 'Counting retained events�' : undefined}
+              noun="events"
+            />
+            {pageCount > 1 && (
+              <form
+                className="aul-page-jump"
+                onSubmit={e => {
+                  e.preventDefault();
+                  go(Number(target));
+                }}
+              >
+                <label>
+                  Page{' '}
+                  <input
+                    className="aul-input"
+                    aria-label="Go to page"
+                    type="number"
+                    min="1"
+                    max={pageCount}
+                    required
+                    value={target}
+                    placeholder={String(result.page)}
+                    onChange={e => setTarget(e.target.value)}
+                  />
+                </label>
+                <button className="btn btn-outline btn-sm" disabled={loading || !!progress}>
+                  Go
+                </button>
+              </form>
+            )}
           </div>
         </div>
         <EventDetail

@@ -166,6 +166,9 @@ func forwardLine(r *bufio.Reader) ([]byte, int64, error) {
 	var n int64
 	for {
 		part, err := r.ReadSlice('\n')
+		if n == 0 && err != bufio.ErrBufferFull {
+			return part, int64(len(part)), err
+		}
 		n += int64(len(part))
 		if n <= maxLine {
 			line = append(line, part...)
@@ -302,6 +305,7 @@ func compressed(ctx context.Context, h *os.File, end int64, since time.Time, p *
 	return 0, nil
 }
 func Handler(dir, node string) http.Handler {
+	idx := &pageIndex{dir: dir, node: node}
 	slots := make(chan struct{}, 2)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
@@ -341,6 +345,10 @@ func Handler(dir, node string) http.Handler {
 			defer func() { <-slots }()
 		default:
 			http.Error(w, "journal busy", http.StatusTooManyRequests)
+			return
+		}
+		if r.URL.Query().Has("page") {
+			idx.numbered(w, r, period)
 			return
 		}
 		p, err := readPage(r.Context(), dir, node, c, since)
