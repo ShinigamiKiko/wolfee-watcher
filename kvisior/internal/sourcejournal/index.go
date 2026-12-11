@@ -57,6 +57,7 @@ type snapshot struct {
 type pageIndex struct {
 	mu          sync.Mutex
 	history     []*snapshot
+	partial     *snapshot
 	busy        bool
 	ready       time.Time
 	failed      error
@@ -83,7 +84,7 @@ func (idx *pageIndex) numbered(w http.ResponseWriter, r *http.Request, period st
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
-	if snap == nil {
+	if snap == nil || (done < total && (q.Get("adjacent") != "1" || number > snap.windows[period].count/size)) {
 		w.Header().Set("Retry-After", "2")
 		w.WriteHeader(http.StatusAccepted)
 		var current []event
@@ -114,11 +115,18 @@ func (idx *pageIndex) numbered(w http.ResponseWriter, r *http.Request, period st
 		return
 	}
 	v := snap.windows[period]
+	if q.Get("recover") == "1" {
+		number = min(number, max(1, (v.count+size-1)/size))
+	}
 	if number > max(1, (v.count+size-1)/size) {
 		http.Error(w, "page outside snapshot", 400)
 		return
 	}
-	events, err := idx.read(r.Context(), v, (number-1)*size, size)
+	limit := size
+	if q.Get("adjacent") == "1" {
+		limit += size
+	}
+	events, err := idx.read(r.Context(), v, (number-1)*size, limit)
 	if err != nil {
 		status := 503
 		if errors.Is(err, errCursorExpired) {
@@ -127,7 +135,16 @@ func (idx *pageIndex) numbered(w http.ResponseWriter, r *http.Request, period st
 		http.Error(w, "journal file changed or unavailable; refresh", status)
 		return
 	}
-	_ = json.NewEncoder(w).Encode(map[string]any{"snapshot": snap.id, "page": number, "total": v.count, "archives": v.archives, "events": events, "node": idx.node, "oldest": snap.oldest, "skipped": snap.skipped})
+	result := map[string]any{"snapshot": snap.id, "page": number, "total": v.count, "archives": v.archives, "events": events[:min(len(events), size)], "node": idx.node, "oldest": snap.oldest, "skipped": snap.skipped}
+	if done < total {
+		result["counting"] = true
+		result["filesReady"] = done
+		result["fileCount"] = total
+	}
+	if len(events) > size && (done == total || len(events) == size*2) {
+		result["nextEvents"] = events[size:]
+	}
+	_ = json.NewEncoder(w).Encode(result)
 }
 
 func (idx *pageIndex) get(id string) (*snapshot, int, int, error) {
@@ -138,6 +155,9 @@ func (idx *pageIndex) get(id string) (*snapshot, int, int, error) {
 		latest = idx.history[0]
 	}
 	if id != "" {
+		if idx.partial != nil && idx.partial.id == id {
+			return idx.partial, idx.done, idx.total, nil
+		}
 		for _, s := range idx.history {
 			if s.id == id {
 				return s, 0, 0, nil
@@ -160,6 +180,7 @@ func (idx *pageIndex) get(id string) (*snapshot, int, int, error) {
 			idx.mu.Lock()
 			defer idx.mu.Unlock()
 			idx.busy = false
+			idx.partial = nil
 			idx.failed = err
 			if err != nil {
 				idx.retry = time.Now().Add(2 * time.Second)
@@ -169,7 +190,7 @@ func (idx *pageIndex) get(id string) (*snapshot, int, int, error) {
 			idx.history = append([]*snapshot{s}, idx.history[:min(len(idx.history), 7)]...)
 		}()
 	}
-	return nil, idx.done, idx.total, nil
+	return idx.partial, idx.done, idx.total, nil
 }
 
 // Re-resolve the inode if kube-apiserver renamed the active file after the snapshot.
@@ -294,37 +315,41 @@ func (idx *pageIndex) build(old *snapshot) (*snapshot, error) {
 	idx.mu.Lock()
 	idx.total = len(fs)
 	idx.mu.Unlock()
+	// Establish file order before publishing the first navigable page. This
+	// keeps positions stable while older archives are still being counted.
+	starts := make(map[uint64]time.Time, len(fs))
 	for _, f := range fs {
-		it, e := indexFile(idx.dir, f, prev[f.id])
-		if e != nil {
-			return nil, fmt.Errorf("could not index %s: %w", f.name, e)
+		t, err := firstTime(idx.dir, f)
+		if err != nil && !errors.Is(err, errCursorExpired) {
+			return nil, err
 		}
-		s.files = append(s.files, it)
-		s.skipped += it.skipped
-		for _, b := range it.blocks {
-			t := time.Unix(0, b.minTS).UTC()
-			if s.oldest.IsZero() || t.Before(s.oldest) {
-				s.oldest = t
-			}
+		if t.IsZero() {
+			t = f.modified
 		}
-		idx.mu.Lock()
-		idx.done++
-		idx.mu.Unlock()
+		starts[f.id] = t
 	}
-	// Rotation tools can touch an old archive and change its mtime.
-	last := func(f *indexedFile) int64 {
-		if len(f.blocks) == 0 {
-			return 0
-		}
-		return f.blocks[len(f.blocks)-1].maxTS
-	}
-	sort.SliceStable(s.files, func(i, j int) bool { return last(s.files[i]) > last(s.files[j]) })
+	sort.SliceStable(fs, func(i, j int) bool { return starts[fs[i].id].After(starts[fs[j].id]) })
 	for period, duration := range map[string]time.Duration{"24h": 24 * time.Hour, "7d": 7 * 24 * time.Hour, "all": 0} {
 		v := &window{}
 		if duration != 0 {
 			v.since = s.at.Add(-duration).UnixNano()
 		}
-		for _, f := range s.files {
+		s.windows[period] = v
+	}
+	for _, file := range fs {
+		f, err := indexFile(idx.dir, file, prev[file.id])
+		if err != nil {
+			return nil, fmt.Errorf("could not index %s: %w", file.name, err)
+		}
+		s.files = append(s.files, f)
+		s.skipped += f.skipped
+		for _, b := range f.blocks {
+			t := time.Unix(0, b.minTS).UTC()
+			if s.oldest.IsZero() || t.Before(s.oldest) {
+				s.oldest = t
+			}
+		}
+		for _, v := range s.windows {
 			before := v.count
 			for j := len(f.blocks) - 1; j >= 0; j-- {
 				b := f.blocks[j]
@@ -353,7 +378,18 @@ func (idx *pageIndex) build(old *snapshot) (*snapshot, error) {
 				v.archives = append(v.archives, jump{f.name, before})
 			}
 		}
-		s.windows[period] = v
+		// Existing segments and archive entries are immutable. Copy the slice
+		// headers and counts so readers never observe the builder appending to them.
+		view := *s
+		view.windows = make(map[string]*window, len(s.windows))
+		for k, v := range s.windows {
+			copyWindow := *v
+			view.windows[k] = &copyWindow
+		}
+		idx.mu.Lock()
+		idx.done++
+		idx.partial = &view
+		idx.mu.Unlock()
 	}
 	return s, nil
 }

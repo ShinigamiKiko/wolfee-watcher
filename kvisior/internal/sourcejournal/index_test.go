@@ -115,3 +115,59 @@ func TestNumberedJournalPages(t *testing.T) {
 		t.Fatal(status)
 	}
 }
+
+func TestNavigateWhileCountingArchives(t *testing.T) {
+	dir := t.TempDir()
+	var lines strings.Builder
+	ts := time.Now().UTC().Format(time.RFC3339Nano)
+	for i := 0; i < 125; i++ {
+		fmt.Fprintf(&lines, "{\"auditID\":\"%d\",\"stageTimestamp\":%q}\n", i, ts)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "audit.log"), []byte(lines.String()), 0600); err != nil {
+		t.Fatal(err)
+	}
+	idx := pageIndex{dir: dir}
+	snap, err := idx.build(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The newest file is indexed. A second, older file is pending.
+	idx.total = 2
+	type result struct {
+		Page               int
+		Events, NextEvents []event
+		Counting           bool
+	}
+	get := func(page int, options string, want int) result {
+		t.Helper()
+		r := httptest.NewRequest("GET", fmt.Sprintf("/?snapshot=%s&page=%d&size=50%s", snap.id, page, options), nil)
+		w := httptest.NewRecorder()
+		idx.numbered(w, r, "all")
+		if w.Code != want {
+			t.Fatalf("page %d: status %d, want %d", page, w.Code, want)
+		}
+		var body result
+		if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil {
+			t.Fatal(err)
+		}
+		return body
+	}
+	first := get(1, "&adjacent=1", 200)
+	second := get(2, "&adjacent=1", 200)
+	if !first.Counting || !second.Counting || len(first.NextEvents) != 50 || len(second.Events) != 50 || len(second.NextEvents) != 0 {
+		t.Fatal("incorrect page boundaries during indexing")
+	}
+	for i, row := range second.Events {
+		if row.ID != first.NextEvents[i].ID || row.ID != fmt.Sprint(74-i) {
+			t.Fatalf("wrong page 2 row %d", i)
+		}
+	}
+	get(3, "&adjacent=1", 202)
+	get(1, "", 202)
+	idx.done = idx.total
+	second = get(2, "&adjacent=1", 200)
+	third := get(3, "&adjacent=1", 200)
+	if second.Counting || len(second.NextEvents) != 25 || len(third.Events) != 25 || third.Events[24].ID != "0" {
+		t.Fatal("incomplete final page")
+	}
+}
