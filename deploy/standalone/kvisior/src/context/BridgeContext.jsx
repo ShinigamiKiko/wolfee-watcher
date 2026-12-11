@@ -79,6 +79,43 @@ export function BridgeProvider({ children }) {
     const auditTimer = setInterval(flushAudit, 100);
 
 
+    let snapshotRequest;
+    let snapshotTag;
+    let snapshotRetry;
+    let snapshotChanged = false;
+    const loadSnapshot = async () => {
+      if (!alive) return;
+      if (snapshotRequest) {
+        snapshotChanged = true;
+        return;
+      }
+      clearTimeout(snapshotRetry);
+      const request = new AbortController();
+      snapshotRequest = request;
+      try {
+        const response = await fetch('/sensor/api/snapshot', {
+          credentials: 'same-origin', signal: request.signal,
+          headers: snapshotTag ? { 'If-None-Match': snapshotTag } : {},
+        });
+        if (response.status === 304) return;
+        if (!response.ok) throw new Error(String(response.status));
+        const tag = response.headers.get('etag');
+        if (tag && tag === snapshotTag) return;
+        const data = await response.json();
+        if (alive && !request.signal.aborted) {
+          snapshotTag = tag;
+          setSnapshot(data);
+        }
+      } catch {
+        if (alive) snapshotRetry = setTimeout(loadSnapshot, 10000);
+      } finally {
+        snapshotRequest = null;
+        if (alive && snapshotChanged) {
+          snapshotChanged = false;
+          void loadSnapshot();
+        }
+      }
+    };
     const connect = () => {
       if (!alive) return;
       const nextRequest = createStreamRequest(location.pathname, {
@@ -88,6 +125,7 @@ export function BridgeProvider({ children }) {
       es = new EventSource(nextRequest.url);
 
       es.onopen = () => {
+        void loadSnapshot();
         setConnected(true);
         delay = 2_000;
         errorCount = 0;
@@ -183,6 +221,9 @@ export function BridgeProvider({ children }) {
             break;
           }
 
+          case 'sensor_snapshot_ref':
+            void loadSnapshot();
+            break;
           case 'sensor_snapshot':
             setSnapshot(data);
             break;
@@ -223,6 +264,8 @@ export function BridgeProvider({ children }) {
 
     connect();
     return () => {
+      clearTimeout(snapshotRetry);
+      snapshotRequest?.abort();
       alive = false;
       clearTimeout(retryTimer);
       clearInterval(runtimeTimer);

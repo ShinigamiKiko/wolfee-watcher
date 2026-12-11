@@ -42,7 +42,7 @@ func blockPolicySource(nodes []store.AuditLogNode, now time.Time) string {
 	}
 }
 
-func registerBlockPolicies(mux *http.ServeMux, st *store.Store, authed func(http.Handler) http.Handler, fed *federation) {
+func registerBlockPolicies(mux *http.ServeMux, st *store.Store, authed func(http.Handler) http.Handler, fed *federation, clusters map[string]bool) {
 	api := blockpolicy.InCluster()
 	local := func(h http.Handler) http.Handler {
 		return authed(mutationsRequireAdmin(fed.route(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -55,25 +55,26 @@ func registerBlockPolicies(mux *http.ServeMux, st *store.Store, authed func(http
 	}
 	mux.Handle(blockpolicy.Path, local(api))
 	mux.Handle(blockpolicy.Path+"/", local(api))
-	mux.Handle("GET "+blockpolicy.Path+"/audit-source", local(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	stored := func(h http.Handler) http.Handler { return authed(mutationsRequireAdmin(fed.queueRoute(clusters, h))) }
+	mux.Handle("GET "+blockpolicy.Path+"/audit-source", stored(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
 		if st == nil {
 			http.Error(w, "audit status unavailable", http.StatusServiceUnavailable)
 			return
 		}
-		nodes, err := st.Cluster(clusterctx.Local()).ListAuditLogNodes(r.Context())
+		nodes, err := st.Cluster(clusterctx.ForRead(r)).ListAuditLogNodes(r.Context())
 		if err != nil {
 			http.Error(w, "audit status unavailable", http.StatusServiceUnavailable)
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]string{"state": blockPolicySource(nodes, time.Now())})
 	})))
-	mux.Handle("GET "+blockpolicy.Path+"/summary", local(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	mux.Handle("GET "+blockpolicy.Path+"/summary", stored(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if st == nil {
 			http.Error(w, "audit storage unavailable", http.StatusServiceUnavailable)
 			return
 		}
-		summary, err := st.Cluster(clusterctx.Local()).PolicyActivitySummary(r.Context())
+		summary, err := st.Cluster(clusterctx.ForRead(r)).PolicyActivitySummary(r.Context())
 		if err != nil {
 			http.Error(w, "audit storage unavailable", http.StatusServiceUnavailable)
 			return
@@ -81,7 +82,7 @@ func registerBlockPolicies(mux *http.ServeMux, st *store.Store, authed func(http
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(summary)
 	})))
-	mux.Handle(blockpolicy.Path+"/activity", local(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	mux.Handle(blockpolicy.Path+"/activity", stored(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != "GET" {
 			w.WriteHeader(405)
 			return
@@ -108,7 +109,7 @@ func registerBlockPolicies(mux *http.ServeMux, st *store.Store, authed func(http
 				return
 			}
 		}
-		page, err := st.Cluster(clusterctx.Local()).PolicyActivity(r.Context(), q.Get("policy"), q.Get("alerts") == "true", before, limit)
+		page, err := st.Cluster(clusterctx.ForRead(r)).PolicyActivity(r.Context(), q.Get("policy"), q.Get("alerts") == "true", before, limit)
 		if err != nil {
 			http.Error(w, "audit storage unavailable", http.StatusServiceUnavailable)
 			return

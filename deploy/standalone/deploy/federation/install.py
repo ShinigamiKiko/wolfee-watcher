@@ -1,19 +1,13 @@
-"""Restore the k8s-test hub endpoint alongside the standalone event archive."""
-import base64
+"""Restore the SQL-free federation proxy for the existing k8s-test hub."""
 import json
 import os
-from pathlib import Path
 import subprocess
-from urllib.parse import urlsplit
-
-import yaml
 
 
 NS = "wolfee-watcher"
 APP = "kvisior-edge"
-IMAGE = "localhost/wolfee-watcher/kvisior-edge:journal-ref-v1"
+IMAGE = "localhost/wolfee-watcher/kvisior-hub:engine-9873104"
 LABEL = {"app.kubernetes.io/name": APP}
-BACKUP = Path("/root/ww-backup/refactor-fba9c25-20261017/manifest.yaml")
 
 
 def kubectl(*args):
@@ -27,34 +21,23 @@ def obj(kind, name, **fields):
 
 def main():
     os.umask(0o077)
-    saved = {(o["kind"], o["metadata"]["name"]): o
-             for o in yaml.safe_load_all(BACKUP.read_text()) if o}
-    original = saved["Deployment", "kvisior-ui"]["spec"]["template"]["spec"]["containers"][0]
-    private = {e["name"]: e["value"] for e in original["env"] if "value" in e}
-    data_dsn = urlsplit(private["POSTGRES_DSN"])
-    if (private["KVISIOR_CLUSTER_ID"], data_dsn.hostname, data_dsn.port) != ("k8s-test", "62.109.31.6", 5433):
-        raise SystemExit("The saved endpoint is not the registered k8s-test database")
-    current = json.loads(kubectl("get", "deploy", "kvisior-ui", "-o", "json"))
-    live = {e["name"]: e.get("value") for e in current["spec"]["template"]["spec"]["containers"][0]["env"]}
-    hub = json.loads(subprocess.check_output(["podman", "inspect", "wolfee-hub_kvisior_1"]))[0]
-    hub_env = dict(e.split("=", 1) for e in hub["Config"]["Env"] if "=" in e)
-    if hub_env["KVISIOR_MODE"] != "hub" or not hub_env["KVISIOR_FEDERATION_TOKEN"]:
-        raise SystemExit("No active federation identity")
-    secret = obj("Secret", APP, type="Opaque", stringData={
-        "POSTGRES_DSN": private["POSTGRES_DSN"],
-        "POSTGRES_CONTROL_DSN": private["POSTGRES_CONTROL_DSN"],
-        "KVISIOR_FEDERATION_TOKEN": hub_env["KVISIOR_FEDERATION_TOKEN"],
-        "KVISIOR_SOURCE_JOURNAL_DSN": live["POSTGRES_DSN"],
-        "INTERNAL_PUSH_SECRET": live["INTERNAL_PUSH_SECRET"],
-    })
-    ca = json.loads(kubectl("get", "secret", "wolfee-watcher-ca", "-o", "json"))["data"]["ca.crt"]
-    certs = obj("ConfigMap", APP + "-ca", data={
-        "internal.crt": base64.b64decode(ca).decode(),
-        "ca.crt": saved["ConfigMap", "postgres-ca"]["data"]["ca.crt"],
-    })
+    # PKI, per-cluster credentials and the TokenReview service account are provisioned separately.
+    for secret in [APP, "kvisior-federated-audit", "wolfee-watcher-audit-reader", "kvisior-federation-tls"]:
+        kubectl("get", "secret", secret, "-o", "name")
+    kubectl("get", "configmap", APP + "-ca", "-o", "name")
+    existing = json.loads(kubectl("get", "deployment", APP, "--ignore-not-found", "-o", "json") or "{}")
+    containers = existing.get("spec", {}).get("template", {}).get("spec", {}).get("containers", [])
+    retained = [e for c in containers if c["name"] == "edge" for e in c.get("env", [])
+                if e["name"].startswith("KVISIOR_TERMINAL_") or e["name"] == "BLOCK_POLICY_ALERT_NAMES"]
+    refs = {"INTERNAL_PUSH_SECRET": (APP, "INTERNAL_PUSH_SECRET"),
+            "KVISIOR_FEDERATION_TOKEN": (APP, "KVISIOR_FEDERATION_TOKEN"),
+            "KVISIOR_AUDIT_EDGE_KEY": ("kvisior-federated-audit", "key"),
+            "AUDIT_READER_SECRET": ("wolfee-watcher-audit-reader", "token")}
     values = {
-        "KVISIOR_CLUSTER_ID": "k8s-test", "KVISIOR_MODE": "edge",
-        "KVISIOR_ADVERTISE_URL": private["KVISIOR_ADVERTISE_URL"],
+        "KVISIOR_CLUSTER_ID": "k8s-test", "KVISIOR_MODE": "federated-proxy",
+        "KVISIOR_HUB_URL": "https://62.109.31.6:8443", "KVISIOR_HUB_CA": "/etc/wolfee-watcher/pg-ca/ca.crt",
+        "KVISIOR_AGENT_TOPIC": "wolfee-agent-v1", "KAFKA_BROKERS": "kafka-0.kafka-headless.wolfee-watcher.svc.cluster.local:9092",
+        "AUDIT_READER_CLUSTER_ID": "k8s-test",
         "CERT_SERVER_ADDR": "https://cert-server.wolfee-watcher.svc.cluster.local:8092", "MTLS_REQUIRED": "true",
         "MTLS_CA_FILE": "/etc/wolfee-watcher/pg-ca/internal.crt", "POD_NAMESPACE": NS,
         "KVISIOR_ADDR": ":8080", "KVISIOR_TLS_ADDR": ":8443",
@@ -64,8 +47,9 @@ def main():
     volume_mounts = [{"name": k, "mountPath": p, "readOnly": True}
                      for k, p in [("tls", "/tls"), ("ca", "/etc/wolfee-watcher/pg-ca")]]
     container = dict(name="edge", image=IMAGE, imagePullPolicy="Never",
-                     env=[dict(name=k, value=v) for k, v in values.items()],
-                     envFrom=[{"secretRef": {"name": APP}}], volumeMounts=volume_mounts,
+                     env=retained + [dict(name=k, value=v) for k, v in values.items()] +
+                         [dict(name=k, valueFrom={"secretKeyRef": {"name": name, "key": key}})
+                          for k, (name, key) in refs.items()], volumeMounts=volume_mounts,
                      ports=[dict(name="federation", containerPort=8443)],
                      readinessProbe={"httpGet": {"path": "/health", "port": 8080}, "periodSeconds": 5},
                      resources={"requests": {"cpu": "50m", "memory": "64Mi"},
@@ -83,7 +67,7 @@ def main():
     net = obj("NetworkPolicy", APP, spec={"podSelector": {"matchLabels": LABEL}, "policyTypes": ["Ingress"],
               "ingress": [{"from": [{"ipBlock": {"cidr": "62.109.31.6/32"}}],
                            "ports": [{"port": 8443, "protocol": "TCP"}]}]})
-    manifest = json.dumps(dict(apiVersion="v1", kind="List", items=[secret, certs, net, deploy, svc]))
+    manifest = json.dumps(dict(apiVersion="v1", kind="List", items=[net, deploy, svc]))
     for flags in [["--dry-run=server"], []]:
         subprocess.run(["kubectl", "-n", NS, "apply", "--server-side", "--field-manager=wolfee-edge",
                         *flags, "-f", "-"], input=manifest, text=True, check=True)

@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"encoding/json"
+	"strconv"
 )
 
 type ForensicEntry struct {
@@ -48,6 +49,33 @@ func (c *Scoped) InsertForensicEvents(ctx context.Context, ns, pod string, entri
 }
 
 const maxForensicEntries = 5000
+
+func (c *Scoped) ForensicPage(ctx context.Context, ns, pod string, after int64, limit int) ([]ForensicEntry, string, error) {
+	rows, err := c.s.pool.Query(ctx, `SELECT id,path,op,size,mtime,sha256,snapped_at,container_id,baseline,metadata FROM forensic_events WHERE cluster_id=$1 AND ns=$2 AND pod=$3 AND ($4::bigint=0 OR id<$4) AND ts>now()-interval '24 hours' ORDER BY id DESC LIMIT $5`, c.id, ns, pod, after, limit+1)
+	if err != nil {
+		return nil, "", err
+	}
+	defer rows.Close()
+	entries := make([]ForensicEntry, 0)
+	var last int64
+	for rows.Next() {
+		var e ForensicEntry
+		var id int64
+		var sha *string
+		if err := rows.Scan(&id, &e.Path, &e.Op, &e.Size, &e.Mtime, &sha, &e.SnappedAt, &e.ContainerID, &e.Baseline, &e.Metadata); err != nil {
+			return nil, "", err
+		}
+		if sha != nil {
+			e.SHA256 = *sha
+		}
+		if len(entries) == limit {
+			return entries, strconv.FormatInt(last, 10), nil
+		}
+		last = id
+		entries = append(entries, e)
+	}
+	return entries, "", rows.Err()
+}
 
 func (c *Scoped) QueryForensicEvents(ctx context.Context, ns, pod string) ([]ForensicEntry, error) {
 	rows, err := c.s.pool.Query(ctx,

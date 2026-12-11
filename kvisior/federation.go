@@ -159,6 +159,27 @@ func (f *federation) endpoint(ctx context.Context, cluster string) (cachedEndpoi
 	return e, nil
 }
 
+// Only enabled clusters with an active queue configuration use hub-owned routes.
+func (f *federation) queueRoute(configured map[string]bool, next http.Handler) http.Handler {
+	fallback := f.route(next)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		id := clusterctx.ForRead(r)
+		if !clusterctx.Hub() || !configured[id] {
+			fallback.ServeHTTP(w, r)
+			return
+		}
+		ep, err := f.endpoint(r.Context(), id)
+		if err != nil || !ep.enabled {
+			writeFederationError(w, 503, "cluster unavailable", id)
+			return
+		}
+		q := r.URL.Query()
+		q.Set(clusterctx.QueryParam, id)
+		r.URL.RawQuery = q.Encode()
+		next.ServeHTTP(w, r)
+	})
+}
+
 func (f *federation) route(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		cluster := clusterctx.ForRead(r)
@@ -234,8 +255,4 @@ func writeFederationError(w http.ResponseWriter, code int, msg, cluster string) 
 	w.Header().Set("X-Federation-Error", "1")
 	w.WriteHeader(code)
 	_ = json.NewEncoder(w).Encode(map[string]string{"error": msg, "cluster": cluster})
-}
-
-func (f *federation) routeFunc(h func(http.ResponseWriter, *http.Request)) http.Handler {
-	return f.route(http.HandlerFunc(h))
 }

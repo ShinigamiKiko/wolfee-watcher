@@ -11,30 +11,36 @@ import (
 	"time"
 
 	"k8s.io/client-go/kubernetes"
+	"k8s.io/client-go/tools/cache"
 
+	"github.com/wolfee-watcher/pkg/httputil"
 	"github.com/wolfee-watcher/pkg/mtls"
 	"github.com/wolfee-watcher/sensor/internal/collector"
-	"github.com/wolfee-watcher/pkg/httputil"
 	"github.com/wolfee-watcher/sensor/internal/logstore"
 )
 
 type Server struct {
-	addr       string
-	ctx        context.Context
-	client     kubernetes.Interface
-	mu         sync.RWMutex
-	snapGzip   []byte
-	snapETag   string
-	snapStruct *collector.Snapshot
-	podNode    map[string]string
-	podCount   int
-	ls         *logstore.Store
-	httpClient *http.Client
-	reqTotal   atomic.Int64
-	reqErrors  atomic.Int64
-	reqLatency atomic.Int64
-	debugLogs  bool
-	started    time.Time
+	snapshotChanged chan struct{}
+	watcherPods     cache.SharedIndexInformer
+	collecting      atomic.Bool
+	addr            string
+	ctx             context.Context
+	client          kubernetes.Interface
+	mu              sync.RWMutex
+	snapGzip        []byte
+	snapETag        string
+	persistedETag   string
+	snapshotAt      time.Time
+	snapStruct      *collector.Snapshot
+	podNode         map[string]string
+	podCount        int
+	ls              *logstore.Store
+	httpClient      *http.Client
+	reqTotal        atomic.Int64
+	reqErrors       atomic.Int64
+	reqLatency      atomic.Int64
+	debugLogs       bool
+	started         time.Time
 }
 
 func (s *Server) GetSnapshot() *collector.Snapshot {
@@ -48,17 +54,20 @@ func New(ctx context.Context, addr string, client kubernetes.Interface, ls *logs
 		httpClient = http.DefaultClient
 	}
 	return &Server{
-		addr:       addr,
-		ctx:        ctx,
-		client:     client,
-		ls:         ls,
-		httpClient: httpClient,
-		debugLogs:  envBool("SENSOR_DEBUG_LOGS", false),
-		started:    time.Now(),
+		snapshotChanged: make(chan struct{}, 1),
+		addr:            addr,
+		ctx:             ctx,
+		client:          client,
+		ls:              ls,
+		httpClient:      httpClient,
+		debugLogs:       envBool("SENSOR_DEBUG_LOGS", false),
+		started:         time.Now(),
 	}
 }
 
 func (s *Server) Run() error {
+	s.startWatcherIndex()
+
 	go s.runSnapshotSyncLoop()
 
 	mux := http.NewServeMux()
@@ -156,3 +165,6 @@ func (rw *statusRecorder) WriteHeader(code int) {
 	rw.status = code
 	rw.ResponseWriter.WriteHeader(code)
 }
+
+// SetCollecting tracks the lifetime of the elected local collector.
+func (s *Server) SetCollecting(active bool) { s.collecting.Store(active) }

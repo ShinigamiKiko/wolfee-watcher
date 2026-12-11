@@ -128,34 +128,8 @@ func (h *Hub) GetWindowHistory(ctx context.Context, hours int, limit int64, name
 	}
 	cutoff := time.Now().Add(-time.Duration(hours) * time.Hour)
 	if h.pool != nil {
-		rows, err := h.pool.Query(ctx, `SELECT data FROM runtime_events
-			WHERE ts >= $1 AND ($2 = '' OR data->>'namespace' = $2)
-			  AND ($3 = '' OR data->>'pod' = $3)
-			  AND ($4 = '' OR data->>'container' = $4)
-			ORDER BY id DESC LIMIT $5`, cutoff, namespace, pod, container, limit+1)
-		if err != nil {
-			return nil, false, err
-		}
-		defer rows.Close()
-		var out [][]byte
-		for rows.Next() {
-			var data []byte
-			if err := rows.Scan(&data); err != nil {
-				return nil, false, err
-			}
-			out = append(out, data)
-		}
-		if err := rows.Err(); err != nil {
-			return nil, false, err
-		}
-		truncated := int64(len(out)) > limit
-		if truncated {
-			out = out[:limit]
-		}
-		for i, j := 0, len(out)-1; i < j; i, j = i+1, j-1 {
-			out[i], out[j] = out[j], out[i]
-		}
-		return out, truncated, nil
+		page, more, _, err := h.WindowPage(ctx, hours, limit, namespace, pod, container, nil, true)
+		return page, more, err
 	}
 	type eventTs struct {
 		Ts time.Time `json:"ts"`

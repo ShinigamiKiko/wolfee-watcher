@@ -201,7 +201,7 @@ func (h *Hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			if !ok {
 				return
 			}
-			b, _ := json.Marshal(e)
+			b, _ := json.Marshal(streamEvent(e, r.URL.Query().Get("snapshot") == "ref"))
 			fmt.Fprintf(w, "data: %s\n\n", b)
 			fl.Flush()
 		case <-ping.C:
@@ -211,4 +211,12 @@ func (h *Hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+}
+
+func streamEvent(e Event, refs bool) Event {
+	if refs && e.Type == "sensor_snapshot" {
+		e.Type = "sensor_snapshot_ref"
+		e.Data = json.RawMessage(`{}`)
+	}
+	return e
 }

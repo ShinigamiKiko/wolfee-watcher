@@ -1,65 +1,62 @@
-// Responses are held in memory for the current authenticated shell and cluster.
+// Each authenticated shell owns its requests, including their cluster headers.
 let session;
+const ttl = 30_000;
 
 export function startPageReads(urls, options = {}, loadModules = []) {
   const controller = new AbortController();
   const entries = new Map();
-  const expiryTimers = new Set();
-  const state = { entries, cluster: new Headers(options.headers).get('X-Cluster-ID') };
-  session = state;
+  const allowed = new Set(urls);
 
-  async function warm(url) {
-    const request = new AbortController();
-    const abort = () => request.abort();
-    controller.signal.addEventListener('abort', abort, { once: true });
-    const deadline = setTimeout(abort, 10000);
-    const entry = {};
+  function read(url) {
+    const current = entries.get(url);
+    if (current && Date.now() < current.expires) return current.promise;
+    const entry = { expires: Infinity };
     entries.set(url, entry);
-    try {
-      entry.promise = (async () => {
+    entry.promise = (async () => {
+      const request = new AbortController();
+      const abort = () => request.abort();
+      controller.signal.addEventListener('abort', abort, { once: true });
+      const deadline = setTimeout(abort, 10000);
+      try {
         const response = await fetch(url, { credentials: 'same-origin', ...options, signal: request.signal });
-        const cacheControl = response.headers.get('cache-control') || '';
-        if (!response.ok || response.redirected || /(?:^|,)\s*no-store\b/i.test(cacheControl)) {
-          throw new Error(String(response.status));
-        }
-        const body = await response.arrayBuffer();
-        return new Response(response.status === 204 ? null : body, {
-          status: response.status, headers: response.headers,
-        });
-      })();
-      await entry.promise;
-      if (!controller.signal.aborted && entries.get(url) === entry) {
-        entry.expiresAt = Date.now() + 30000;
-        const expiry = setTimeout(() => {
+        const body = response.status === 204 || response.status === 205 || response.status === 304
+          ? null : await response.arrayBuffer();
+        const headers = response.headers;
+        if (!response.ok || response.redirected || /(?:^|,)\s*no-store\b/i.test(headers.get('cache-control') || '')) {
           if (entries.get(url) === entry) entries.delete(url);
-          expiryTimers.delete(expiry);
-        }, 30000);
-        expiryTimers.add(expiry);
+        }
+        entry.expires = Date.now() + ttl;
+        return () => new Response(body, { status: response.status, statusText: response.statusText, headers });
+      } catch (error) {
+        if (entries.get(url) === entry) entries.delete(url);
+        throw error;
+      } finally {
+        clearTimeout(deadline);
+        controller.signal.removeEventListener('abort', abort);
       }
-    } catch {
-      entries.delete(url);
-    } finally {
-      clearTimeout(deadline);
-      controller.signal.removeEventListener('abort', abort);
-    }
+    })();
+    return entry.promise;
   }
 
-  async function worker(jobs) {
-    while (!controller.signal.aborted && jobs.length) {
-      try { await jobs.shift()(); } catch { /* Foreground navigation can retry. */ }
+  const state = { allowed, entries, read, cluster: new Headers(options.headers).get('X-Cluster-ID') };
+  session = state;
+  async function worker(queue) {
+    while (!controller.signal.aborted && queue.length) {
+      try { await queue.shift()(); } catch { /* Retry on navigation. */ }
     }
   }
-  const queue = [...new Set(urls)].map(url => () => warm(url));
-  const timer = setTimeout(() => {
-    void worker(queue);
-    void worker(queue);
+  async function warm() {
+    const queue = [...allowed].map(url => () => read(url));
+    await Promise.all([worker(queue), worker(queue)]);
+    if (!controller.signal.aborted) timer = setTimeout(warm, ttl);
+  }
+  let timer = setTimeout(() => {
+    void warm();
     void worker([...loadModules]);
   }, 100);
   return () => {
     clearTimeout(timer);
     controller.abort();
-    for (const expiry of expiryTimers) clearTimeout(expiry);
-    expiryTimers.clear();
     entries.clear();
     if (session === state) session = undefined;
   };
@@ -67,27 +64,35 @@ export function startPageReads(urls, options = {}, loadModules = []) {
 
 export async function pageFetch(url, options = {}) {
   const method = (options.method || 'GET').toUpperCase();
+  const state = session;
   if (method !== 'GET' && method !== 'HEAD') {
-    const current = session;
-    current?.entries.clear();
+    state?.entries.clear();
     try { return await fetch(url, options); }
-    finally { current?.entries.clear(); }
+    finally { state?.entries.clear(); }
   }
 
   const headers = new Headers(options.headers);
   const sameHeaders = [...headers.keys()].every(name => name === 'x-cluster-id' ||
     (name === 'content-type' && headers.get(name) === 'application/json'));
-  if (method === 'GET' && sameHeaders && session?.cluster === headers.get('X-Cluster-ID') &&
+  if (method === 'GET' && state?.allowed.has(url) && sameHeaders &&
+      state.cluster === headers.get('X-Cluster-ID') &&
       (!options.credentials || options.credentials === 'same-origin') &&
-      !options.signal && options.cache !== 'no-store') {
-    const entry = session.entries.get(url);
-    session.entries.delete(url);
-    if (entry && (!entry.expiresAt || Date.now() < entry.expiresAt)) {
-      try {
-        const result = await entry.promise;
-        if (!options.signal?.aborted) return result;
-      } catch { /* Retry using the caller's own signal. */ }
+      !options.cache) {
+    const signal = options.signal;
+    if (signal?.aborted) throw signal.reason;
+    let abort;
+    const pending = state.read(url);
+    let response;
+    try {
+      response = signal ? await Promise.race([pending, new Promise((_, reject) => {
+        abort = () => reject(signal.reason);
+        signal.addEventListener('abort', abort, { once: true });
+      })]) : await pending;
+    } finally {
+      if (abort) signal.removeEventListener('abort', abort);
     }
+    if (state !== session) throw new DOMException('Session changed', 'AbortError');
+    return response();
   }
   return fetch(url, options);
 }

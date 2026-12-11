@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/wolfee-watcher/kvisior/internal/clusterctx"
 	"github.com/wolfee-watcher/pkg/mtls"
 )
 
@@ -30,7 +31,7 @@ func backends() []backend {
 	}
 }
 
-func registerBackendProxies(mux *http.ServeMux, scheme string, baseTransport http.RoundTripper, authed func(http.Handler) http.Handler, fed *federation) {
+func registerBackendProxies(mux *http.ServeMux, scheme string, baseTransport http.RoundTripper, authed func(http.Handler) http.Handler, fed *federation, detectors map[string]http.Handler) {
 	for _, b := range backends() {
 		target, err := url.Parse(scheme + "://" + b.host)
 		if err != nil {
@@ -89,7 +90,24 @@ func registerBackendProxies(mux *http.ServeMux, scheme string, baseTransport htt
 			},
 		}
 
-		mux.Handle(prefix, authed(mutationsRequireAdmin(fed.route(proxy))))
+		handler := fed.route(proxy)
+		if prefix == "/anomaly/" && len(detectors) > 0 {
+			fallback := handler
+			handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				id := clusterctx.ForRead(r)
+				if detector := detectors[id]; detector != nil {
+					ep, err := fed.endpoint(r.Context(), id)
+					if err != nil || !ep.enabled {
+						writeFederationError(w, http.StatusServiceUnavailable, "cluster unavailable", id)
+						return
+					}
+					http.StripPrefix("/anomaly", detector).ServeHTTP(w, r)
+					return
+				}
+				fallback.ServeHTTP(w, r)
+			})
+		}
+		mux.Handle(prefix, authed(mutationsRequireAdmin(handler)))
 		slog.Debug("proxy_registered", "component", "kvisior/proxy", "prefix", prefix, "scheme", scheme, "host", b.host, "timeout", b.timeout)
 	}
 }

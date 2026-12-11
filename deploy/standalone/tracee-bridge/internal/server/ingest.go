@@ -1,10 +1,13 @@
 package server
 
 import (
+	"compress/gzip"
 	"encoding/json"
 	"errors"
+	"io"
 	"log/slog"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/wolfee-watcher/tracee-bridge/internal/mapper"
@@ -28,7 +31,22 @@ func (s *Server) handleTracee(w http.ResponseWriter, r *http.Request) {
 	nodeName := r.URL.Query().Get("node")
 	defer r.Body.Close()
 
-	events, err := payload.ParseTraceePayloadStream(r.Body, 16<<20)
+	var body io.Reader = r.Body
+	switch strings.ToLower(r.Header.Get("Content-Encoding")) {
+	case "", "identity":
+	case "gzip":
+		zr, err := gzip.NewReader(http.MaxBytesReader(w, r.Body, (16<<20)+65536))
+		if err != nil {
+			http.Error(w, "invalid gzip", 400)
+			return
+		}
+		defer zr.Close()
+		body = zr
+	default:
+		http.Error(w, "unsupported content encoding", 415)
+		return
+	}
+	events, err := payload.ParseTraceePayloadStream(body, 16<<20)
 	if err != nil {
 		slog.Warn("tracee_payload_parse_failed",
 			"component", "tracee-bridge/ingest",

@@ -6,8 +6,6 @@ import (
 	"log/slog"
 	"strings"
 	"time"
-
-	"github.com/wolfee-watcher/pkg/mtls"
 )
 
 func (s *Store) LockBaseline(ns, depName string) {
@@ -100,7 +98,7 @@ baseline_peers         = EXCLUDED.baseline_peers,
 forbidden_peers        = EXCLUDED.forbidden_peers,
 baseline_binaries      = EXCLUDED.baseline_binaries,
 updated_at             = NOW()`,
-		mtls.ClusterID(), key, b.Namespace, b.DeploymentName, b.DeploymentID,
+		s.Cluster, key, b.Namespace, b.DeploymentName, b.DeploymentID,
 		b.ObservationPeriodEnd, b.UserLocked, bpJSON, fpJSON, bbJSON,
 	)
 	return err

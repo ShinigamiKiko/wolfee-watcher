@@ -3,6 +3,7 @@ package checker
 import (
 	"context"
 	"fmt"
+	netinformers "k8s.io/client-go/informers/networking/v1"
 	"log/slog"
 	"net/netip"
 	"slices"
@@ -48,6 +49,7 @@ type policyPod struct {
 }
 
 type Checker struct {
+	watched      netinformers.NetworkPolicyInformer
 	client       kubernetes.Interface
 	mu           sync.RWMutex
 	byNS         map[string]nsPolicies
@@ -308,7 +310,19 @@ func (c *Checker) namespaceLabels(ctx context.Context, name string) (labels.Set,
 	return ns, nil
 }
 
+func (c *Checker) UseInformer(i netinformers.NetworkPolicyInformer) { i.Informer(); c.watched = i }
 func (c *Checker) getPolicies(ctx context.Context, ns string) ([]networkingv1.NetworkPolicy, error) {
+	if i := c.watched; i != nil && i.Informer().HasSynced() {
+		policies, err := i.Lister().NetworkPolicies(ns).List(labels.Everything())
+		if err != nil {
+			return nil, err
+		}
+		out := make([]networkingv1.NetworkPolicy, 0, len(policies))
+		for _, p := range policies {
+			out = append(out, *p)
+		}
+		return out, nil
+	}
 	c.mu.RLock()
 	if e, ok := c.byNS[ns]; ok && time.Since(e.refreshed) < c.ttl {
 		p := e.policies

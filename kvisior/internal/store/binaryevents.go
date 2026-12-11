@@ -430,7 +430,7 @@ func (c *Scoped) QueryBinaryEventSummary(ctx context.Context) ([]BinaryEventSumm
 			pod,
 			COALESCE(NULLIF(pod_uid, ''), '') AS pod_uid,
 			COALESCE(MAX(NULLIF(pod_ip, '')), '') AS pod_ip,
-			COALESCE(NULLIF(data->>'containerId', ''), NULLIF(container, ''), '') AS container_id,
+			summary_container_id AS container_id,
 			COALESCE(syscall, '') AS sc,
 			COALESCE(NULLIF("binary", ''), NULLIF(process, ''), COALESCE(syscall, '')) AS bin,
 			COUNT(*),

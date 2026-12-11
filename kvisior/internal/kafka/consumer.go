@@ -31,12 +31,14 @@ const (
 )
 
 type Consumer struct {
-	refreshMu sync.Mutex
-	client    *kgo.Client
-	pub       hub.Publisher
-	matcher   *rules.Matcher
-	store     *store.Store
-	watch     *podwatch.Manager
+	captureEdgeWatch bool
+	cluster          string
+	refreshMu        sync.Mutex
+	client           *kgo.Client
+	pub              hub.Publisher
+	matcher          *rules.Matcher
+	store            *store.Store
+	watch            *podwatch.Manager
 
 	debugLogs        bool
 	rulesLoaded      atomic.Bool
@@ -51,19 +53,24 @@ type Consumer struct {
 }
 
 func New(brokers []string, topic string, pub hub.Publisher, m *rules.Matcher, st *store.Store, watch *podwatch.Manager) (*Consumer, error) {
+	return newConsumer(clusterctx.Local(), brokers, topic, consumerGroup, pub, m, st, watch)
+}
+
+func newConsumer(cluster string, brokers []string, topic, group string, pub hub.Publisher, m *rules.Matcher, st *store.Store, watch *podwatch.Manager, extra ...kgo.Opt) (*Consumer, error) {
 	if st == nil {
 		return nil, fmt.Errorf("kafka processing requires persistent storage")
 	}
-	cl, err := kgo.NewClient(append(FetchLimits(),
+	opts := append(FetchLimits(),
 		kgo.SeedBrokers(brokers...),
-		kgo.ConsumerGroup(consumerGroup),
+		kgo.ConsumerGroup(group),
 		kgo.ConsumeTopics(topic),
 		kgo.ConsumeResetOffset(kgo.NewOffset().AtStart()),
 		kgo.ProducerBatchMaxBytes(10_000_000),
 		kgo.AllowAutoTopicCreation(),
 		kgo.DisableAutoCommit(),
 		kgo.BlockRebalanceOnPoll(),
-	)...)
+	)
+	cl, err := kgo.NewClient(append(opts, extra...)...)
 	if err != nil {
 		return nil, fmt.Errorf("kafka consumer: %w", err)
 	}
@@ -72,6 +79,7 @@ func New(brokers []string, topic string, pub hub.Publisher, m *rules.Matcher, st
 		dlqTopic = topic + "-quarantine"
 	}
 	return &Consumer{
+		cluster:   cluster,
 		client:    cl,
 		pub:       pub,
 		matcher:   m,
@@ -290,7 +298,7 @@ func (c *Consumer) Run(ctx context.Context) {
 
 		// Every replica reads the shared selections before deciding which records
 		// to keep. Without this, an update routed to another replica is missed.
-		if c.watch != nil && !fetches.Empty() {
+		if c.watch != nil && !c.captureEdgeWatch && !fetches.Empty() {
 			for ctx.Err() == nil {
 				loadCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 				err := c.watch.Load(loadCtx)
@@ -343,13 +351,23 @@ func (c *Consumer) processRecord(ctx context.Context, raw []byte) error {
 	ns := stringField(ev, "namespace")
 	pod := stringField(ev, "pod")
 
+	if c.captureEdgeWatch {
+		kind := eventKindFromMap(ev, sc)
+		if c.watch.ShouldCapture(ns, pod, kind, sc) {
+			uid := stringField(ev, "pod_uid")
+			if uid == "" {
+				uid = stringField(ev, "podUID")
+			}
+			c.watch.Add(ns, pod, uid, kind, sc, json.RawMessage(raw), eventTime(ev))
+		}
+	}
 	matches := c.matcher.Match(ev)
 	selected := shouldPersistRuntimeEvent(sc, len(matches) > 0)
 	stored := json.RawMessage(raw)
 	if selected && c.store != nil {
 		if err := c.retryWrite(ctx, "binary_event_write_failed", []any{"namespace", ns, "pod", pod}, func(wCtx context.Context) error {
 			var err error
-			stored, err = c.store.Cluster(clusterctx.Local()).PersistSelectedRuntimeEvent(wCtx, raw)
+			stored, err = c.store.Cluster(c.cluster).PersistSelectedRuntimeEvent(wCtx, raw)
 			return err
 		}); err != nil {
 			return err
@@ -357,7 +375,7 @@ func (c *Consumer) processRecord(ctx context.Context, raw []byte) error {
 	}
 
 	if selected && len(stored) > 0 {
-		c.pub.Publish(hub.Event{Cluster: clusterctx.Local(), Type: "tracee_event", Data: stored})
+		c.pub.Publish(hub.Event{Cluster: c.cluster, Type: "tracee_event", Data: stored})
 	}
 	if c.debugLogs && len(matches) > 0 {
 		slog.Info("rule_matches_found",
@@ -367,7 +385,7 @@ func (c *Consumer) processRecord(ctx context.Context, raw []byte) error {
 			"pod", ev["pod"])
 	}
 	for _, v := range matches {
-		fp := store.Fingerprint(clusterctx.Local(), v.RuleID, ns, pod, stringField(ev, "node"))
+		fp := store.Fingerprint(c.cluster, v.RuleID, ns, pod, stringField(ev, "node"))
 
 		ruleID, ruleName, sev := v.RuleID, v.Rule, v.Sev
 		rawCopy := append(json.RawMessage(nil), raw...)
@@ -378,7 +396,7 @@ func (c *Consumer) processRecord(ctx context.Context, raw []byte) error {
 		}
 
 		sseData, _ := json.Marshal(sysViolSSE{Violation: v, Fingerprint: fp})
-		c.pub.Publish(hub.Event{Cluster: clusterctx.Local(), Type: "violation", Data: sseData})
+		c.pub.Publish(hub.Event{Cluster: c.cluster, Type: "violation", Data: sseData})
 	}
 	return nil
 }
@@ -394,7 +412,7 @@ func stringField(ev map[string]any, key string) string {
 
 func (c *Consumer) writeViolation(ctx context.Context, ruleID, ruleName, sev, ns, pod, fp string, raw json.RawMessage) error {
 	return c.retryWrite(ctx, "violation_write_failed", []any{"rule", ruleID, "namespace", ns, "pod", pod}, func(wCtx context.Context) error {
-		return c.store.Cluster(clusterctx.Local()).WriteViolationChecked(wCtx, "syscall", ruleID, ruleName, sev, ns, pod, fp, raw)
+		return c.store.Cluster(c.cluster).WriteViolationChecked(wCtx, "syscall", ruleID, ruleName, sev, ns, pod, fp, raw)
 	})
 }
 

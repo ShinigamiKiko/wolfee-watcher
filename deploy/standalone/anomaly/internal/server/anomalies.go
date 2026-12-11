@@ -10,10 +10,18 @@ import (
 func (s *Server) handleAnomalies(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	sinceID, limit := parseAnomalyQuery(r)
-	rows, err := s.pool.Query(r.Context(),
-		`SELECT id, data FROM anomaly_events WHERE id > $1 AND silenced_at IS NULL ORDER BY id LIMIT $2`,
-		sinceID, limit,
-	)
+	query := `SELECT id, data || jsonb_build_object('id',id::text) FROM anomaly_events WHERE id > $1 AND silenced_at IS NULL ORDER BY id LIMIT $2`
+	args := []any{sinceID, limit}
+	if raw := r.URL.Query().Get("latest"); raw != "" {
+		latest, err := strconv.Atoi(raw)
+		if err != nil || latest < 1 || latest > 1000 {
+			writeJSONError(w, http.StatusBadRequest, "latest must be between 1 and 1000")
+			return
+		}
+		query = `SELECT id,data || jsonb_build_object('id',id::text) FROM (SELECT id,data FROM anomaly_events WHERE silenced_at IS NULL ORDER BY id DESC LIMIT $1) recent ORDER BY id`
+		args = []any{latest}
+	}
+	rows, err := s.pool.Query(r.Context(), query, args...)
 	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
 		return
@@ -43,8 +51,8 @@ func parseAnomalyQuery(r *http.Request) (int64, int64) {
 func scanAnomalyEvents(rows interface {
 	Next() bool
 	Scan(dest ...any) error
-}) ([]map[string]any, string) {
-	events := []map[string]any{}
+}) ([]json.RawMessage, string) {
+	events := []json.RawMessage{}
 	var lastID string
 	for rows.Next() {
 		var id int64
@@ -52,14 +60,8 @@ func scanAnomalyEvents(rows interface {
 		if err := rows.Scan(&id, &data); err != nil {
 			continue
 		}
-		var ev map[string]any
-		if err := json.Unmarshal(data, &ev); err != nil {
-			continue
-		}
-		idStr := strconv.FormatInt(id, 10)
-		ev["id"] = idStr
-		events = append(events, ev)
-		lastID = idStr
+		events = append(events, json.RawMessage(data))
+		lastID = strconv.FormatInt(id, 10)
 	}
 	return events, lastID
 }
@@ -113,7 +115,7 @@ func (s *Server) handleAnomaliesSilent(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	_, limit := parseAnomalyQuery(r)
 	rows, err := s.pool.Query(r.Context(),
-		`SELECT id, data FROM anomaly_events WHERE silenced_at IS NOT NULL ORDER BY silenced_at DESC LIMIT $1`,
+		`SELECT id, data || jsonb_build_object('id',id::text) FROM anomaly_events WHERE silenced_at IS NOT NULL ORDER BY silenced_at DESC LIMIT $1`,
 		limit,
 	)
 	if err != nil {

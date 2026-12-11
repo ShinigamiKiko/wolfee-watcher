@@ -1,7 +1,9 @@
+import { usePodStats } from './usePodStats';
+import { sseUrl as clusterUrl } from '../../data/cluster';
 import { mergeWatchGroups } from './watchGroups.mjs';
 import { apiFetch } from '../../data/cluster';
 import { useBridge } from '../../context/BridgeContext';
-import { useState, useMemo, useEffect } from 'react';
+import { useState, useMemo, useEffect, useRef } from 'react';
 import { podName, podNS, podContainers } from '../../utils/format';
 import { usePerms } from '../../context/PermissionsContext';
 import { WatchPicker } from './WatchPicker';
@@ -42,7 +44,6 @@ export function PodDetail({ pod, allEvents = [], activeWatches = [], getSev, onE
   const [activeContainer, setActiveContainer] = useState(null);
   const [watching, setWatching] = useState(false);
   const [watchSource, setWatchSource] = useState(null);
-  const [upperLoading, setUpperLoading] = useState(false);
   const [diff, setDiff] = useState([]);
   const [diffLoading, setDiffLoading] = useState(false);
   const [contentTab, setContentTab] = useState('syscalls');
@@ -56,6 +57,9 @@ export function PodDetail({ pod, allEvents = [], activeWatches = [], getSev, onE
   const [clearError, setClearError] = useState(null);
   const { isAdmin } = usePerms() || {};
 
+  const diffRequest = useRef(null);
+  const [nextDiff, setNextDiff] = useState('');
+  const expandedDiff = useRef(false);
   const pName = podName(pod);
   const pNS = podNS(pod);
   const pUID = pod?.metadata?.uid || pod?.uid || '';
@@ -74,6 +78,13 @@ export function PodDetail({ pod, allEvents = [], activeWatches = [], getSev, onE
   });
 
   useEffect(() => {
+    expandedDiff.current = false;
+    setDiff([]);
+    setNextDiff('');
+    setDiffLoading(false);
+    return () => diffRequest.current?.abort();
+  }, [pNS, pName]);
+  useEffect(() => {
     const active = activeWatches.find(w => w.namespace === pNS && w.pod === pName);
     setWatching(Boolean(active));
     setWatchSource(active?.source || null);
@@ -81,7 +92,10 @@ export function PodDetail({ pod, allEvents = [], activeWatches = [], getSev, onE
 
   useEffect(() => {
     if (!watching) return;
-    const t = setInterval(fetchDiff, 30_000);
+    void fetchDiff();
+    const t = setInterval(() => {
+      if (!expandedDiff.current) void fetchDiff();
+    }, 30_000);
     return () => clearInterval(t);
   }, [watching, pNS, pName]);
 
@@ -182,16 +196,28 @@ export function PodDetail({ pod, allEvents = [], activeWatches = [], getSev, onE
     saveWatch(isOn ? watchedSyscalls.filter(n => n !== name) : [...watchedSyscalls, name]);
   };
 
-  const fetchDiff = async () => {
+  const fetchDiff = async (after = '') => {
+    diffRequest.current?.abort();
+    const request = new AbortController();
+    diffRequest.current = request;
+    expandedDiff.current = !!after;
     setDiffLoading(true);
     try {
-      const res = await apiFetch(`/sensor/api/forensic/diff/${pNS}/${pName}`, { credentials: 'same-origin' });
-      if (res.ok) {
-        const data = await res.json();
-        setDiff(data.entries || []);
+      const q = new URLSearchParams({ limit: '500' });
+      if (after) q.set('after', after);
+      const url = `/sensor/api/forensic/diff/${encodeURIComponent(pNS)}/${encodeURIComponent(pName)}?${q}`;
+      const response = await apiFetch(url, { credentials: 'same-origin', signal: request.signal });
+      if (!response.ok) return;
+      const page = await response.json();
+      if (!request.signal.aborted) {
+        setDiff(prev => (after ? prev.concat(page.entries || []) : page.entries || []));
+        setNextDiff(page.nextAfter || '');
       }
-    } catch {}
-    setDiffLoading(false);
+    } catch {
+      /* Preserve the previous page when navigation is interrupted. */
+    } finally {
+      if (!request.signal.aborted) setDiffLoading(false);
+    }
   };
 
   const doWatch = async () => {
@@ -215,30 +241,6 @@ export function PodDetail({ pod, allEvents = [], activeWatches = [], getSev, onE
       setWatching(false);
       setWatchSource(null);
     } catch {}
-  };
-
-  const doUpperDir = async () => {
-    setUpperLoading(true);
-    try {
-      const res = await apiFetch(`/sensor/api/forensic/tar/${pNS}/${pName}`, { credentials: 'same-origin' });
-      if (!res.ok) {
-        alert('Upper dir failed: ' + res.status);
-        return;
-      }
-      const blob = await res.blob();
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = `upperdir-${pName}-${Date.now()}.tar.gz`;
-      document.body.appendChild(a);
-      a.click();
-      document.body.removeChild(a);
-      setTimeout(() => URL.revokeObjectURL(url), 10_000);
-    } catch (e) {
-      alert('Error: ' + e.message);
-    } finally {
-      setUpperLoading(false);
-    }
   };
 
   const clearEvents = async () => {
@@ -279,8 +281,11 @@ export function PodDetail({ pod, allEvents = [], activeWatches = [], getSev, onE
       if (!e.podUID && e.containerId && pContainerID && e.containerId !== pContainerID) return false;
       return isWithinWindow(e.ts, now, windowMs);
     });
-    return dedupRuntimeEvents(mergeWatchGroups(binary, watch));
-  }, [allEvents, pulled.events, liveEvents, pName, pNS, pUID, pContainerID, windowH, watchEvents]);
+    return dedupRuntimeEvents(mergeWatchGroups(binary, watch)).map(e => ({
+      ...e,
+      _sev: getSev(e.syscall, e.execpath, e.process),
+    }));
+  }, [allEvents, pulled.events, liveEvents, pName, pNS, pUID, pContainerID, windowH, watchEvents, getSev]);
 
   const containers = useMemo(() => {
     const fromSpec = podContainers(pod);
@@ -302,10 +307,11 @@ export function PodDetail({ pod, allEvents = [], activeWatches = [], getSev, onE
   const containerHasAlert = c =>
     podEvents.some(e => {
       if (baseContainer(e.container) !== c) return false;
-      const sev = getSev(e.syscall, e.execpath, e.process);
+      const sev = e._sev;
       return sev === 'critical' || sev === 'high';
     });
 
+  const stats = usePodStats(pNS, pName, pUID || null, pContainerID, windowH);
   const table = useEventTable({
     events: podEvents,
     activeContainer,
@@ -385,15 +391,13 @@ export function PodDetail({ pod, allEvents = [], activeWatches = [], getSev, onE
           )}
           {clearError && <div className="fns-snap-error">{clearError}</div>}
           {!gone && (
-            <button className="fns-btn fns-btn--upper" disabled={upperLoading} onClick={doUpperDir}>
-              {upperLoading ? (
-                <Icon name="loader" />
-              ) : (
-                <>
-                  <Icon name="download" /> Upper Dir
-                </>
-              )}
-            </button>
+            <a
+              className="fns-btn fns-btn--upper"
+              href={clusterUrl(`/sensor/api/forensic/tar/${encodeURIComponent(pNS)}/${encodeURIComponent(pName)}`)}
+              download
+            >
+              Upper Dir
+            </a>
           )}
         </div>
       </div>
@@ -430,7 +434,20 @@ export function PodDetail({ pod, allEvents = [], activeWatches = [], getSev, onE
         </div>
 
         {contentTab === 'fsdiff' && (
-          <FsDiffPanel diff={diff} loading={diffLoading} watching={watching} gone={gone} onRefresh={fetchDiff} />
+          <>
+            <FsDiffPanel
+              diff={diff}
+              loading={diffLoading}
+              watching={watching}
+              gone={gone}
+              onRefresh={() => fetchDiff()}
+            />
+            {nextDiff && (
+              <button className="fns-btn" disabled={diffLoading} onClick={() => fetchDiff(nextDiff)}>
+                Load older changes
+              </button>
+            )}
+          </>
         )}
 
         {WATCH_TABS.filter(t => t.id === contentTab).map(t => (
@@ -448,6 +465,7 @@ export function PodDetail({ pod, allEvents = [], activeWatches = [], getSev, onE
 
         {contentTab === 'syscalls' && (
           <RuntimeEventsTab
+            stats={stats}
             table={table}
             windowH={windowH}
             setWindowH={setWindowH}

@@ -484,14 +484,19 @@ func (c *Scoped) InsertAuditRun(ctx context.Context, tool, runID, status string,
 	if !doneAt.IsZero() {
 		da = &doneAt
 	}
-	if _, err := c.s.pool.Exec(ctx,
-		`INSERT INTO audit_runs(cluster_id, tool, run_id, status, started_at, done_at, data)
-		 VALUES ($1, $2, $3, $4, $5, $6, $7)`,
-		c.id, tool, runID, status, sa, da, data); err != nil {
+	return pgx.BeginFunc(ctx, c.s.pool, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, c.id+":"+tool); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `INSERT INTO audit_runs(cluster_id,tool,run_id,status,started_at,done_at,data)
+           SELECT $1,$2,$3,$4,$5,$6,$7::jsonb WHERE NOT EXISTS (
+            SELECT 1 FROM audit_runs WHERE cluster_id=$1 AND tool=$2 AND run_id=$3 AND data=$7::jsonb)`,
+			c.id, tool, runID, status, sa, da, data); err != nil {
+			return err
+		}
+		_, err := sweepOldAuditRuns(ctx, tx)
 		return err
-	}
-	_, err := c.s.SweepOldAuditRuns(ctx)
-	return err
+	})
 }
 
 func (s *Store) SweepOldAuditRuns(ctx context.Context) (int64, error) {

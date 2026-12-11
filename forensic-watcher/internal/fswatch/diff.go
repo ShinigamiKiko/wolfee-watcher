@@ -31,6 +31,7 @@ func (w *Watcher) GetDiff(ctx context.Context, ns, pod string) ([]FileEntry, err
 }
 
 func (w *Watcher) pollAll(ctx context.Context) {
+	ctx = context.WithValue(ctx, mountsKey{}, sync.OnceValues(readOverlayMounts))
 	w.mu.RLock()
 	keys := make(map[string]bool, len(w.watches)+len(w.final))
 	for key := range w.watches {

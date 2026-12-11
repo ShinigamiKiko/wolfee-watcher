@@ -250,17 +250,38 @@ func forensicDiffHandler(st *store.Store) http.HandlerFunc {
 			return
 		}
 		ns, pod := parts[0], parts[1]
-		entries, err := st.QueryForensicEvents(r.Context(), ns, pod)
+		var entries []store.ForensicEntry
+		var err error
+		var next string
+		q := r.URL.Query()
+		if q.Has("limit") || q.Has("after") {
+			limit := 500
+			var after int64
+			if q.Has("limit") {
+				limit, err = strconv.Atoi(q.Get("limit"))
+			}
+			if err == nil && q.Has("after") {
+				after, err = strconv.ParseInt(q.Get("after"), 10, 64)
+			}
+			if err != nil || limit < 1 || limit > 500 || after < 0 {
+				http.Error(w, "invalid pagination", 400)
+				return
+			}
+			entries, next, err = st.ForensicPage(r.Context(), ns, pod, after, limit)
+		} else {
+			entries, err = st.QueryForensicEvents(r.Context(), ns, pod)
+		}
 		if err != nil {
 			http.Error(w, `{"error":"query failed"}`, http.StatusInternalServerError)
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(map[string]interface{}{
-			"ns":      ns,
-			"pod":     pod,
-			"count":   len(entries),
-			"entries": entries,
+			"ns":        ns,
+			"pod":       pod,
+			"count":     len(entries),
+			"nextAfter": next,
+			"entries":   entries,
 		})
 	}
 }

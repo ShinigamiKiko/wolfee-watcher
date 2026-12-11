@@ -52,6 +52,8 @@ type queueItem struct {
 }
 
 type Server struct {
+	metrics            atomic.Pointer[k8s.K8sMetricsResult]
+	kafkaStats         atomic.Pointer[hub.KafkaAdminResult]
 	ctx                context.Context
 	hub                *hub.Hub
 	addr               string
@@ -172,6 +174,9 @@ func (s *Server) enrich(item queueItem) {
 }
 
 func (s *Server) Run() error {
+	if s.podCache != nil && s.hub != nil {
+		go s.refreshMetrics()
+	}
 	traceMux := http.NewServeMux()
 	traceMux.HandleFunc("/tracee/event", httputil.CORS(s.handleTracee))
 	traceMux.HandleFunc("/health", httputil.CORS(s.handleHealth))

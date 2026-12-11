@@ -69,7 +69,17 @@ const Lsm = page(() => import('./pages/lsm'), 'Lsm');
 const RBAC = page(() => import('./pages/rbac'), 'RBAC');
 const Settings = page(() => import('./pages/Settings'), 'Settings');
 
-const initialPageReads = ['/anomaly/api/stats'];
+const initialPageReads = [
+  '/anomaly/api/stats',
+  '/anomaly/api/anomalies?latest=200',
+  '/anomaly/api/network-graph',
+  '/honey/api/honeypots',
+  '/api/policies',
+  '/api/acks',
+  '/anomaly/api/silents',
+  '/audit/api/audit/current',
+  '/scanner/results',
+];
 
 function AuthedShell() {
   return (

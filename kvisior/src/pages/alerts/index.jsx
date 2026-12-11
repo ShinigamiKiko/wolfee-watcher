@@ -17,9 +17,9 @@ import {
 import { apiList as apiHoneypotList } from '../honeypot/honeypotApi';
 import { BucketsPanel, KindReference } from './AlertsUi';
 import { AlertDetail } from './AlertDetail';
+import { groupAnomalies } from './groupAnomalies.mjs';
 import { AlertsList } from './AlertsList';
 
-const FETCH_LIMIT = 150;
 const MAX_EVENTS = 10000;
 
 function honeypotTs(ts) {
@@ -44,7 +44,7 @@ export function Alerts() {
   const [honeypotIPs, setHoneypotIPs] = useState({});
 
   const lastIDRef = useRef('0');
-  const eventsRef = useRef([]);
+
   const statsReachableRef = useRef(false);
   const bucketsRef = useRef(buckets);
 
@@ -243,35 +243,40 @@ export function Alerts() {
       if (!incoming.length) return;
       recordAckMatches(incoming);
       setEvents(prev => {
-        const key = e => e.id || e.ts;
-        const byId = new Map(prev.map(e => [key(e), e]));
-        for (const e of incoming) byId.set(key(e), e);
-        const all = [...byId.values()].sort((a, b) => new Date(b.ts) - new Date(a.ts));
-        eventsRef.current = all;
-        return all.slice(0, MAX_EVENTS);
+        const seen = new Set(incoming.map(e => e.id || e.ts));
+        return [...incoming]
+          .reverse()
+          .concat(prev.filter(e => !seen.has(e.id || e.ts)))
+          .slice(0, 5000);
       });
-      const withID = incoming.filter(e => e.id);
-      if (withID.length) {
-        const maxID = withID.reduce((best, e) => (Number(e.id) > Number(best) ? e.id : best), withID[0].id);
-        lastIDRef.current = maxID;
-      }
     },
     [recordAckMatches],
   );
 
-  const poll = useCallback(async () => {
-    try {
-      const res = await apiFetch(`/anomaly/api/anomalies?since=${lastIDRef.current}&limit=${FETCH_LIMIT}`, {
-        credentials: 'same-origin',
-      });
-      if (!res.ok) throw new Error(res.status);
-      const data = await res.json();
-      mergeEvents(data.events || []);
-      setStatus(s => (s === 'error' ? 'polling' : s === 'connecting' ? 'polling' : s));
-    } catch {
-      if (!statsReachableRef.current) setStatus('error');
-    }
-  }, [mergeEvents]);
+  const poll = useCallback(
+    async signal => {
+      try {
+        let cursor = lastIDRef.current;
+        while (!signal.aborted) {
+          const first = cursor === '0';
+          const url = first ? '/anomaly/api/anomalies?latest=200' : `/anomaly/api/anomalies?since=${cursor}&limit=500`;
+          const res = await apiFetch(url, { credentials: 'same-origin', ...(first ? {} : { signal }) });
+          if (!res.ok) throw new Error(String(res.status));
+          const data = await res.json();
+          if (signal.aborted) return;
+          mergeEvents(data.events || []);
+          const next = data.lastID;
+          if (next) lastIDRef.current = next;
+          if (first || !next || next === cursor || data.events.length < 500) break;
+          cursor = next;
+        }
+        if (!signal.aborted) setStatus(s => (s === 'error' || s === 'connecting' ? 'polling' : s));
+      } catch {
+        if (!signal.aborted && !statsReachableRef.current) setStatus('error');
+      }
+    },
+    [mergeEvents],
+  );
 
   const fetchStats = useCallback(async () => {
     try {
@@ -287,12 +292,18 @@ export function Alerts() {
   }, []);
 
   useEffect(() => {
-    poll();
+    const request = new AbortController();
+    let pollTimer;
+    const run = async () => {
+      await poll(request.signal);
+      if (!request.signal.aborted) pollTimer = setTimeout(run, 30_000);
+    };
+    void run();
     fetchStats();
-    const pollTimer = setInterval(poll, 5000);
     const statsTimer = setInterval(fetchStats, 30000);
     return () => {
-      clearInterval(pollTimer);
+      request.abort();
+      clearTimeout(pollTimer);
       clearInterval(statsTimer);
     };
   }, [poll, fetchStats]);
@@ -314,9 +325,11 @@ export function Alerts() {
   const liveEvents = useMemo(() => {
     const merged = new Map();
     for (const event of [...digestEvents, ...honeypotAlerts, ...anomalyEvents, ...events]) {
-      if (!isBucketed(event)) merged.set(event.id || event.ts, event);
+      if (isBucketed(event)) continue;
+      const key = event.id || event.ts;
+      if ((merged.get(key)?.occurrences || 0) <= (event.occurrences || 1)) merged.set(key, event);
     }
-    return [...merged.values()].sort((a, b) => new Date(b.ts) - new Date(a.ts)).slice(0, MAX_EVENTS);
+    return groupAnomalies([...merged.values()]).slice(0, MAX_EVENTS);
   }, [digestEvents, honeypotAlerts, anomalyEvents, events, isBucketed]);
 
   const networkCount = liveEvents.filter(e => NETWORK_KINDS.has(e.kind)).length;
@@ -522,7 +535,16 @@ export function Alerts() {
             onRestoreEvent={restoreEvent}
           />
         ) : (
-          <AlertDetail selected={selected} bucketsOpen={bucketsOpen} setSelected={setSelected} />
+          <AlertDetail
+            onAck={ackEvent}
+            onFp={fpEvent}
+            onDelete={deleteEvent}
+            selected={
+              selected && (visible.find(e => e.id === selected.id && e.occurrences && selected.occurrences) || selected)
+            }
+            bucketsOpen={bucketsOpen}
+            setSelected={setSelected}
+          />
         )}
       </div>
     </div>

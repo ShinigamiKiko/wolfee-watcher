@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"github.com/wolfee-watcher/pkg/mtls"
 	"net"
 	"sync"
 	"time"
@@ -12,7 +13,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-const DefaultObservationPeriod = 10 * 24 * time.Hour
+const DefaultObservationPeriod = 24 * time.Hour
 
 type EntityType string
 
@@ -127,6 +128,7 @@ type BaselineInfo struct {
 }
 
 type Store struct {
+	Cluster           string
 	mu                sync.Mutex
 	baselines         map[string]*BaselineInfo
 	pool              *pgxpool.Pool
@@ -144,13 +146,16 @@ const (
 )
 
 func New(ctx context.Context, pool *pgxpool.Pool, observationPeriod time.Duration) *Store {
+	return NewForCluster(ctx, pool, observationPeriod, mtls.ClusterID())
+}
+func NewForCluster(ctx context.Context, pool *pgxpool.Pool, observationPeriod time.Duration, cluster string) *Store {
 	if observationPeriod == 0 {
 		observationPeriod = DefaultObservationPeriod
 	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	s := &Store{
+	s := &Store{Cluster: cluster,
 		baselines:         make(map[string]*BaselineInfo),
 		pool:              pool,
 		observationPeriod: observationPeriod,

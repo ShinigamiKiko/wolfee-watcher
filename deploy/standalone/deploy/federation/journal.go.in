@@ -60,6 +60,7 @@ func edgeJournal(pool *pgxpool.Pool, live *hub.Hub) http.Handler {
 		w.Header().Set("X-Accel-Buffering", "no")
 		w.WriteHeader(200)
 		fl.Flush()
+		refs := r.URL.Query().Get("snapshot") == "ref"
 		latestSnapshot := func() json.RawMessage {
 			for _, e := range live.Latest("sensor_snapshot") {
 				if e.Cluster == "" || e.Cluster == clusterctx.Local() {
@@ -86,7 +87,7 @@ func edgeJournal(pool *pgxpool.Pool, live *hub.Hub) http.Handler {
 				slog.Warn("initial_sensor_snapshot_unavailable", "error", err)
 			}
 			if len(snapshot) > 0 {
-				if err := writeJournalEvent(w, 0, "sensor_snapshot", snapshot); err != nil {
+				if err := writeJournalEvent(w, 0, "sensor_snapshot", snapshot, refs); err != nil {
 					return
 				}
 				fl.Flush()
@@ -95,12 +96,12 @@ func edgeJournal(pool *pgxpool.Pool, live *hub.Hub) http.Handler {
 		for {
 			snapshot := latestSnapshot()
 			if len(snapshot) > 0 && !bytes.Equal(snapshot, lastSnapshot) {
-				if err := writeJournalEvent(w, 0, "sensor_snapshot", snapshot); err != nil {
+				if err := writeJournalEvent(w, 0, "sensor_snapshot", snapshot, refs); err != nil {
 					return
 				}
 				lastSnapshot = snapshot
 			}
-			n, last, err := writeJournalPage(r.Context(), w, pool, after, len(snapshot) > 0)
+			n, last, err := writeJournalPage(r.Context(), w, pool, after, len(snapshot) > 0, refs)
 			if err != nil {
 				return
 			}
@@ -123,7 +124,7 @@ func edgeJournal(pool *pgxpool.Pool, live *hub.Hub) http.Handler {
 	})
 }
 
-func writeJournalPage(ctx context.Context, w http.ResponseWriter, pool *pgxpool.Pool, after int64, hasLiveSnapshot bool) (int, int64, error) {
+func writeJournalPage(ctx context.Context, w http.ResponseWriter, pool *pgxpool.Pool, after int64, hasLiveSnapshot bool, refs bool) (int, int64, error) {
 	rows, err := pool.Query(ctx, "select id, kind, data from ui_event_stream where id>$1 order by id limit 200", after)
 	if err != nil {
 		return 0, after, err
@@ -140,14 +141,18 @@ func writeJournalPage(ctx context.Context, w http.ResponseWriter, pool *pgxpool.
 		if hasLiveSnapshot && kind == "sensor_snapshot" {
 			continue
 		}
-		if err := writeJournalEvent(w, after, kind, data); err != nil {
+		if err := writeJournalEvent(w, after, kind, data, refs); err != nil {
 			return count, after, err
 		}
 	}
 	return count, after, rows.Err()
 }
 
-func writeJournalEvent(w http.ResponseWriter, id int64, kind string, data json.RawMessage) error {
+func writeJournalEvent(w http.ResponseWriter, id int64, kind string, data json.RawMessage, refs ...bool) error {
+	if len(refs) > 0 && refs[0] && kind == "sensor_snapshot" {
+		kind = "sensor_snapshot_ref"
+		data = json.RawMessage(`{}`)
+	}
 	event := struct {
 		Cluster string          `json:"cluster"`
 		Type    string          `json:"type"`

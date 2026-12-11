@@ -50,3 +50,14 @@ test('a failed or private background response is fetched again on navigation', a
     assert.equal((await response.json()).revision, url === '/ready' ? 1 : 2);
   }
 });
+
+test('two foreground reads and idle prefetch share one request before the TTL', async t => {
+  let calls = 0;
+  t.mock.method(globalThis, 'fetch', async () => Response.json({ revision: ++calls }));
+  const stop = startPageReads(['/alerts']);
+  t.after(stop);
+  const responses = await Promise.all([pageFetch('/alerts'), pageFetch('/alerts')]);
+  assert.deepEqual(await Promise.all(responses.map(r => r.json())), [{ revision: 1 }, { revision: 1 }]);
+  await new Promise(resolve => setTimeout(resolve, 150));
+  assert.equal(calls, 1);
+});

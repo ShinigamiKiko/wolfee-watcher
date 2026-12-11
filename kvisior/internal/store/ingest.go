@@ -77,6 +77,10 @@ func (c *Scoped) InsertAlerts(ctx context.Context, alerts []IncomingAlert) error
 }
 
 func (s *Store) LoadAlertRules(ctx context.Context, detType string) ([]json.RawMessage, error) {
+	if detType == "bridge-runtime" {
+		return s.listJSONBlobs(ctx, `SELECT data || jsonb_build_object('activeFrom',COALESCE(active_from,updated_at))
+          FROM runtime_policies WHERE alert_only AND enabled AND COALESCE(det_type,'') IN ('','Runtime','Syscall','Binary','LSM','Tracepoint')`)
+	}
 	q := `SELECT data FROM runtime_policies WHERE alert_only = TRUE AND enabled = TRUE`
 	args := []any{}
 	if detType != "" {

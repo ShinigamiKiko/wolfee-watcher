@@ -24,6 +24,9 @@ const (
 var HoneypotProbeTTL = env.HoneypotRetention()
 
 func RunAnomalyCleanup(ctx context.Context, pool *pgxpool.Pool) {
+	RunClusterCleanup(ctx, pool, mtls.ClusterID())
+}
+func RunClusterCleanup(ctx context.Context, pool *pgxpool.Pool, cluster string) {
 	if pool == nil {
 		return
 	}
@@ -36,17 +39,17 @@ func RunAnomalyCleanup(ctx context.Context, pool *pgxpool.Pool) {
 			return
 		case <-t.C:
 			cctx, cancel := context.WithTimeout(ctx, anomalyCleanupOpTimeout)
-			sweepAnomalyEvents(cctx, pool)
+			sweepAnomalyEvents(cctx, pool, cluster)
 			cancel()
 		}
 	}
 }
 
-func sweepAnomalyEvents(ctx context.Context, pool *pgxpool.Pool) {
+func sweepAnomalyEvents(ctx context.Context, pool *pgxpool.Pool, cluster string) {
 	active, err := pool.Exec(ctx,
 		`DELETE FROM anomaly_events
 		 WHERE cluster_id = $1 AND kind <> $3 AND silenced_at IS NULL AND ts < NOW() - $2::interval`,
-		mtls.ClusterID(),
+		cluster,
 		fmt.Sprintf("%d milliseconds", AnomalyEventTTL.Milliseconds()),
 		honeypotProbeKind,
 	)
@@ -59,7 +62,7 @@ func sweepAnomalyEvents(ctx context.Context, pool *pgxpool.Pool) {
 	silent, err := pool.Exec(ctx,
 		`DELETE FROM anomaly_events
 		 WHERE cluster_id = $1 AND kind <> $3 AND silenced_at IS NOT NULL AND silenced_at < NOW() - $2::interval`,
-		mtls.ClusterID(),
+		cluster,
 		fmt.Sprintf("%d milliseconds", AnomalySilentTTL.Milliseconds()),
 		honeypotProbeKind,
 	)
@@ -72,7 +75,7 @@ func sweepAnomalyEvents(ctx context.Context, pool *pgxpool.Pool) {
 	probes, err := pool.Exec(ctx,
 		`DELETE FROM anomaly_events
 		 WHERE cluster_id = $1 AND kind = $3 AND ts < NOW() - $2::interval`,
-		mtls.ClusterID(),
+		cluster,
 		fmt.Sprintf("%d milliseconds", HoneypotProbeTTL.Milliseconds()),
 		honeypotProbeKind,
 	)

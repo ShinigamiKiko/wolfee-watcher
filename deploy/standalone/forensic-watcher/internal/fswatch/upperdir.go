@@ -10,11 +10,10 @@ import (
 
 	"github.com/wolfee-watcher/pkg/env"
 	corev1 "k8s.io/api/core/v1"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
 func (w *Watcher) findUpperDir(ctx context.Context, ns, pod string) (string, error) {
-	p, err := w.client.CoreV1().Pods(ns).Get(ctx, pod, metav1.GetOptions{})
+	p, err := w.getPod(ctx, ns, pod)
 	if err != nil {
 		return "", fmt.Errorf("get pod: %w", err)
 	}
@@ -43,21 +42,37 @@ func (w *Watcher) findUpperDir(ctx context.Context, ns, pod string) (string, err
 
 // findAllUpperDirs resolves every running application or ephemeral container.
 func (w *Watcher) findAllUpperDirs(ctx context.Context, ns, pod string) (map[string]string, error) {
-	p, err := w.client.CoreV1().Pods(ns).Get(ctx, pod, metav1.GetOptions{})
-	if err != nil { return nil, err }
-	if p.Spec.NodeName != w.nodeName { return nil, fmt.Errorf("pod %s/%s is on node %s, not %s", ns, pod, p.Spec.NodeName, w.nodeName) }
+	p, err := w.getPod(ctx, ns, pod)
+	if err != nil {
+		return nil, err
+	}
+	if p.Spec.NodeName != w.nodeName {
+		return nil, fmt.Errorf("pod %s/%s is on node %s, not %s", ns, pod, p.Spec.NodeName, w.nodeName)
+	}
 	base := filepath.Join(w.containerdRoot, "io.containerd.snapshotter.v1.overlayfs", "snapshots")
+	mounts, err := overlayMounts(ctx)
+	if err != nil {
+		return nil, err
+	}
 	result := make(map[string]string)
 	statuses := append(append([]corev1.ContainerStatus(nil), p.Status.ContainerStatuses...), p.Status.EphemeralContainerStatuses...)
 	for _, cs := range statuses {
-		if cs.State.Running == nil || cs.ContainerID == "" { continue }
+		if cs.State.Running == nil || cs.ContainerID == "" {
+			continue
+		}
 		id := strings.TrimPrefix(cs.ContainerID, "containerd://")
-		if !isValidContainerID(id) { return nil, fmt.Errorf("invalid container ID for %s", cs.Name) }
-		dir, err := findUpperDirFromHostMounts(id, w.containerdRoot, base)
-		if err != nil { return nil, fmt.Errorf("resolve %s: %w", cs.Name, err) }
+		if !isValidContainerID(id) {
+			return nil, fmt.Errorf("invalid container ID for %s", cs.Name)
+		}
+		dir, err := upperDirFromMounts(mounts[id], id, w.containerdRoot, base)
+		if err != nil {
+			return nil, fmt.Errorf("resolve %s: %w", cs.Name, err)
+		}
 		result[cs.Name] = dir
 	}
-	if len(result) == 0 { return nil, fmt.Errorf("no running containers in %s/%s", ns, pod) }
+	if len(result) == 0 {
+		return nil, fmt.Errorf("no running containers in %s/%s", ns, pod)
+	}
 	return result, nil
 }
 
@@ -79,11 +94,14 @@ func findUpperDirFromHostMounts(containerID, containerdRoot, snapshotsBase strin
 	if err != nil {
 		return "", fmt.Errorf("read %s: %w", procMounts, err)
 	}
+	return upperDirFromMounts(strings.Split(string(data), "\n"), containerID, containerdRoot, snapshotsBase)
+}
+func upperDirFromMounts(lines []string, containerID, containerdRoot, snapshotsBase string) (string, error) {
 	absSnapshots, err := filepath.Abs(snapshotsBase)
 	if err != nil {
 		return "", fmt.Errorf("abs snapshotsBase: %w", err)
 	}
-	for _, line := range strings.Split(string(data), "\n") {
+	for _, line := range lines {
 		fields := strings.Fields(line)
 		if len(fields) < 4 || fields[2] != "overlay" {
 			continue
@@ -113,7 +131,7 @@ func findUpperDirFromHostMounts(containerID, containerdRoot, snapshotsBase strin
 		}
 		return "", fmt.Errorf("overlay mount for %s has no upperdir option", containerID[:12])
 	}
-	return "", fmt.Errorf("no overlay mount found for containerID=%s in %s", containerID[:12], procMounts)
+	return "", fmt.Errorf("no overlay mount found for containerID=%s", containerID[:12])
 }
 
 func mountpointMatchesContainer(mountPoint, containerID string) bool {
@@ -166,4 +184,34 @@ func findRunningContainerID(p *corev1.Pod) string {
 		}
 	}
 	return ""
+}
+
+type mountsKey struct{}
+
+// A polling pass shares one immutable mount index among its workers.
+func overlayMounts(ctx context.Context) (map[string][]string, error) {
+	if load, ok := ctx.Value(mountsKey{}).(func() (map[string][]string, error)); ok {
+		return load()
+	}
+	return readOverlayMounts()
+}
+func readOverlayMounts() (map[string][]string, error) {
+	file := env.Str("PROC_MOUNTS", "/proc/self/mounts")
+	data, err := os.ReadFile(file)
+	if err != nil {
+		return nil, fmt.Errorf("read %s: %w", file, err)
+	}
+	index := make(map[string][]string)
+	for _, line := range strings.Split(string(data), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) < 4 || fields[2] != "overlay" {
+			continue
+		}
+		for _, id := range strings.Split(unescapeMount(fields[1]), "/") {
+			if isValidContainerID(id) {
+				index[id] = append(index[id], line)
+			}
+		}
+	}
+	return index, nil
 }

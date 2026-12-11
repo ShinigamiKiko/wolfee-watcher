@@ -21,6 +21,10 @@ func (w *Watcher) snapDir(dir string) ([]FileEntry, error) {
 }
 
 func (w *Watcher) snapDirWithGaps(dir string) ([]FileEntry, []string, error) {
+	return w.snapDirWithGapsCached(dir, "", nil)
+}
+
+func (w *Watcher) snapDirWithGapsCached(dir string, prefix string, prev map[string]FileEntry) ([]FileEntry, []string, error) {
 	root, err := os.OpenRoot(dir)
 	if err != nil {
 		return nil, nil, err
@@ -43,8 +47,10 @@ func (w *Watcher) snapDirWithGaps(dir string) ([]FileEntry, []string, error) {
 		if path == "." {
 			return nil
 		}
-		if len(entries) >= maxFilesPerDiff {
-			return fmt.Errorf("snapshot exceeds limit of %d files", maxFilesPerDiff)
+		if len(entries) >= w.snapshotLimit() {
+			log.Printf("[fswatch] snapshot truncated under %s at %d entries", dir, len(entries))
+			gaps = append(gaps, "/")
+			return fs.SkipAll
 		}
 		rel := "/" + path
 		info, err := root.Lstat(path)
@@ -72,7 +78,12 @@ func (w *Watcher) snapDirWithGaps(dir string) ([]FileEntry, []string, error) {
 			return err
 		}
 		if info.Mode().IsRegular() && info.Size() > 0 && info.Size() <= 10*1024*1024 {
-			e.SHA256, err = hashFile(root, path, info)
+			p := prev[prefix+rel]
+			if p.SHA256 != "" && p.Size == e.Size && p.Mtime == e.Mtime && p.Metadata != nil && e.Metadata != nil && p.Metadata.Inode == e.Metadata.Inode && p.Metadata.Device == e.Metadata.Device && p.Metadata.Ctime != "" && p.Metadata.Ctime == e.Metadata.Ctime {
+				e.SHA256 = p.SHA256
+			} else {
+				e.SHA256, err = hashFile(root, path, info)
+			}
 			if err != nil {
 				if os.IsPermission(err) {
 					gaps = append(gaps, rel)
@@ -97,10 +108,14 @@ func (w *Watcher) snapContainers(dirs map[string]string) ([]FileEntry, error) {
 }
 
 func (w *Watcher) snapContainersWithGaps(dirs map[string]string) ([]FileEntry, []string, error) {
+	return w.snapContainersWithGapsCached(dirs, nil)
+}
+
+func (w *Watcher) snapContainersWithGapsCached(dirs map[string]string, prev map[string]FileEntry) ([]FileEntry, []string, error) {
 	var all []FileEntry
 	var gaps []string
 	for name, dir := range dirs {
-		entries, missing, err := w.snapDirWithGaps(dir)
+		entries, missing, err := w.snapDirWithGapsCached(dir, "/containers/"+name, prev)
 		if err != nil {
 			return nil, nil, fmt.Errorf("container %s: %w", name, err)
 		}

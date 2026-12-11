@@ -3,6 +3,7 @@ package checker
 import (
 	"context"
 	"fmt"
+	netinformers "k8s.io/client-go/informers/networking/v1"
 	"log"
 	"net"
 	"sync"
@@ -34,10 +35,11 @@ type nsPolicies struct {
 }
 
 type Checker struct {
-	client kubernetes.Interface
-	mu     sync.RWMutex
-	byNS   map[string]nsPolicies
-	ttl    time.Duration
+	watched netinformers.NetworkPolicyInformer
+	client  kubernetes.Interface
+	mu      sync.RWMutex
+	byNS    map[string]nsPolicies
+	ttl     time.Duration
 }
 
 func New(client kubernetes.Interface) *Checker {
@@ -125,7 +127,19 @@ func egressRuleMatches(rule networkingv1.NetworkPolicyEgressRule, dstIP string, 
 	return false
 }
 
+func (c *Checker) UseInformer(i netinformers.NetworkPolicyInformer) { i.Informer(); c.watched = i }
 func (c *Checker) getPolicies(ctx context.Context, ns string) ([]networkingv1.NetworkPolicy, error) {
+	if i := c.watched; i != nil && i.Informer().HasSynced() {
+		policies, err := i.Lister().NetworkPolicies(ns).List(labels.Everything())
+		if err != nil {
+			return nil, err
+		}
+		out := make([]networkingv1.NetworkPolicy, 0, len(policies))
+		for _, p := range policies {
+			out = append(out, *p)
+		}
+		return out, nil
+	}
 	c.mu.RLock()
 	if e, ok := c.byNS[ns]; ok && time.Since(e.refreshed) < c.ttl {
 		p := e.policies

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -17,10 +18,30 @@ import (
 	"github.com/wolfee-watcher/sensor/internal/collector"
 )
 
+func (s *Server) SnapshotChanges() <-chan struct{} { return s.snapshotChanged }
+
 func (s *Server) SetSnapshot(snap *collector.Snapshot) {
 	raw, err := json.Marshal(snap)
 	if err != nil {
 		slog.Error("snapshot_marshal_failed", "component", "sensor/snapshot", "error", err)
+		return
+	}
+	// CollectedAt is collection metadata. Hash the remaining JSON fields once.
+	// Keep the original payload (and timestamp) for unchanged representations.
+	_, fields, ok := bytes.Cut(raw, []byte(`",`))
+	if !ok || !bytes.HasPrefix(raw, []byte(`{"collected_at":"`)) {
+		fields = raw
+	}
+	etag := fmt.Sprintf(`"%x"`, sha256.Sum256(fields))
+	s.mu.RLock()
+	same := s.snapStruct != nil && s.snapETag == etag
+	cached := s.snapGzip
+	retry := s.persistedETag != etag
+	s.mu.RUnlock()
+	if same {
+		if retry {
+			s.storeSnapshotInPG(cached, etag)
+		}
 		return
 	}
 	gz, err := gzipBytes(raw)
@@ -33,8 +54,6 @@ func (s *Server) SetSnapshot(snap *collector.Snapshot) {
 		slog.Warn("snapshot_too_large", "component", "sensor/snapshot", "size", len(gz), "max_mb", maxMB)
 		return
 	}
-
-	etag := `"` + snap.CollectedAt.UTC().Format(time.RFC3339Nano) + `"`
 	podNode := snapshotPodNode(snap)
 	s.mu.Lock()
 	if snap.CollectedAt.Before(s.snapshotAt) {
@@ -44,6 +63,10 @@ func (s *Server) SetSnapshot(snap *collector.Snapshot) {
 	s.snapGzip, s.snapETag, s.snapshotAt = gz, etag, snap.CollectedAt
 	s.snapStruct, s.podNode = snap, podNode
 	s.mu.Unlock()
+	select {
+	case s.snapshotChanged <- struct{}{}:
+	default:
+	}
 	s.storeSnapshotInPG(gz, etag)
 }
 
@@ -124,6 +147,13 @@ func snapshotEncoding(header string) (gzipPreferred, identityAllowed bool) {
 
 func (s *Server) refreshSnapshotFromPG(ctx context.Context, onlyIfEmpty bool) ([]byte, string, error) {
 	gz, etag, err := s.loadSnapshotFromPG(ctx)
+	s.mu.RLock()
+	if err == nil && etag == s.snapETag && len(s.snapGzip) > 0 {
+		gz = s.snapGzip
+		s.mu.RUnlock()
+		return gz, etag, nil
+	}
+	s.mu.RUnlock()
 	var snap collector.Snapshot
 	var index map[string]string
 	if err == nil {
@@ -153,7 +183,7 @@ func (s *Server) refreshSnapshotFromPG(ctx context.Context, onlyIfEmpty bool) ([
 }
 
 func (s *Server) syncPodNodeFromPG() {
-	if s.ls == nil {
+	if s.ls == nil || s.collecting.Load() {
 		return
 	}
 	ctx, cancel := context.WithTimeout(s.ctx, 15*time.Second)
@@ -169,7 +199,11 @@ func (s *Server) storeSnapshotInPG(gz []byte, etag string) {
 	}
 	if err := s.ls.SetSnapshotCache(s.ctx, gz, etag); err != nil {
 		slog.Error("snapshot_cache_write_failed", "component", "sensor/snapshot", "error", err)
+		return
 	}
+	s.mu.Lock()
+	s.persistedETag = etag
+	s.mu.Unlock()
 }
 
 func (s *Server) loadSnapshotFromPG(ctx context.Context) ([]byte, string, error) {

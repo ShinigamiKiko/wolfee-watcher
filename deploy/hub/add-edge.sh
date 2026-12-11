@@ -31,6 +31,10 @@ HUB_DIR="${HUB_DIR:-/opt/wolfee-hub}"
 set -a; . "$HUB_DIR/hub.env"; set +a
 DATA="${WOLFEE_DATA:-/srv/wolfee}"
 PKI="$DATA/pki"
+if [ -f "$PKI/queue-$CID/edges.json" ] && [ "$DO_DB" -eq 1 ]; then
+  echo "Cluster $CID uses the Kafka edge. PostgreSQL credentials belong to the external hub." >&2
+  exit 1
+fi
 REG="$DATA/edges.d"
 [ -f "$PKI/ca.crt" ] || { echo "$PKI/ca.crt not found, run pki.sh first" >&2; exit 1; }
 

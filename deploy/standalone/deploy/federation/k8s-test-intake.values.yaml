@@ -1,0 +1,31 @@
+postgres:
+  enabled: false
+ui:
+  replicaCount: 1
+  agentEdge:
+    enabled: true
+    cluster: k8s-test
+    topic: wolfee-agent-v1
+    hubURL: https://62.109.31.6:8443
+    keySecret: kvisior-agent-edge
+    caConfigMap: kvisior-edge-ca
+    certServer: https://cert-server.wolfee-watcher.svc.cluster.local:8092
+  image:
+    repository: localhost/wolfee-watcher/kvisior-agent-edge
+    tag: agent-pull-v2
+    pullPolicy: Never
+  ingress:
+    enabled: false
+traceeBridge:
+  image:
+    repository: localhost/wolfee-watcher/tracee-bridge
+    tag: agent-alerts-v1
+    pullPolicy: Never
+centralMigrate:
+  enabled: false
+anomalyDetector:
+  replicaCount: 1
+  image:
+    repository: localhost/wolfee-watcher/kvisior-agent-edge
+    tag: agent-pull-v2
+    pullPolicy: Never

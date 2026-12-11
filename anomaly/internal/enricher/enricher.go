@@ -34,7 +34,8 @@ type SvcInfo struct {
 }
 
 type Enricher struct {
-	client kubernetes.Interface
+	watched *resourceCache
+	client  kubernetes.Interface
 
 	refreshPodMu sync.Mutex
 	muPods       sync.RWMutex
@@ -113,7 +114,7 @@ func (e *Enricher) fetchPod(ctx context.Context, ns, podName, uid string) (PodIn
 	dep := DeploymentFromPod(pod.Name)
 	for _, ref := range pod.OwnerReferences {
 		if ref.Kind == "ReplicaSet" {
-			if rs, err := e.client.AppsV1().ReplicaSets(ns).Get(ctx, ref.Name, metav1.GetOptions{}); err == nil {
+			if rs, err := e.replicaSet(ctx, ns, ref.Name); err == nil {
 				for _, rsRef := range rs.OwnerReferences {
 					if rsRef.Kind == "Deployment" {
 						dep = rsRef.Name
@@ -189,7 +190,7 @@ func (e *Enricher) refreshPods(ctx context.Context) {
 		return
 	}
 
-	list, err := e.client.CoreV1().Pods("").List(ctx, metav1.ListOptions{})
+	list, err := e.listPods(ctx)
 	if err != nil {
 		slog.Error("pod_list_failed", "component", "anomaly-detector/enricher", "error", err)
 		return
@@ -205,7 +206,7 @@ func (e *Enricher) refreshPods(ctx context.Context) {
 				key := pod.Namespace + "/" + ref.Name
 				owner, cached := owners[key]
 				if !cached {
-					rs, err := e.client.AppsV1().ReplicaSets(pod.Namespace).Get(ctx, ref.Name, metav1.GetOptions{})
+					rs, err := e.replicaSet(ctx, pod.Namespace, ref.Name)
 					if err == nil {
 						for _, rsRef := range rs.OwnerReferences {
 							if rsRef.Kind == "Deployment" {
@@ -260,7 +261,7 @@ func (e *Enricher) refreshSvcs(ctx context.Context) {
 	}
 	e.muSvcs.Unlock()
 
-	list, err := e.client.CoreV1().Services("").List(ctx, metav1.ListOptions{})
+	list, err := e.listServices(ctx)
 	if err != nil {
 		slog.Error("service_list_failed", "component", "anomaly-detector/enricher", "error", err)
 		return

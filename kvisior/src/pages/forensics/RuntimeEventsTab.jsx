@@ -1,3 +1,5 @@
+import { useMemo } from 'react';
+import { filterPodStats } from './usePodStats';
 import { TimelineBars } from './TimelineBars';
 import { EventRow } from './EventRow';
 import { BinaryFilter } from './BinaryFilter';
@@ -30,6 +32,7 @@ function Stat({ tone, label, value, sub }) {
 
 export function RuntimeEventsTab({
   table,
+  stats,
   windowH,
   setWindowH,
   coverage,
@@ -39,8 +42,13 @@ export function RuntimeEventsTab({
   getSev,
 }) {
   const { visible, paged } = table;
-  const count = sev => visible.filter(e => getSev(e.syscall, e.execpath, e.process) === sev).length;
-  const procs = new Set(visible.map(e => e.process).filter(Boolean)).size;
+  const activity = useMemo(
+    () => (stats ? filterPodStats(stats, activeContainer, table.filterSev, table.filterBins, getSev) : visible),
+    [stats, activeContainer, table.filterSev, table.filterBins, getSev, visible],
+  );
+  const count = sev =>
+    activity.reduce((n, e) => n + (!sev || getSev(e.syscall, e.execpath, e.process) === sev ? (e.count ?? 1) : 0), 0);
+  const procs = new Set(activity.map(e => e.process).filter(Boolean)).size;
   const containerNote = activeContainer ? ` · ${activeContainer}` : '';
 
   return (
@@ -64,7 +72,7 @@ export function RuntimeEventsTab({
         <Stat tone="red" label="Critical" value={count('critical')} sub="events" />
         <Stat tone="orange" label="High" value={count('high')} sub="events" />
         <Stat tone="yellow" label="Medium" value={count('medium')} sub="events" />
-        <Stat tone="blue" label="Total" value={visible.length} sub={`last ${windowH}h`} />
+        <Stat tone="blue" label="Total" value={count()} sub={`last ${windowH}h`} />
         <Stat tone="green" label="Processes" value={procs} sub="unique" />
       </div>
 
@@ -75,7 +83,7 @@ export function RuntimeEventsTab({
             {windowH}h window · 5min buckets{containerNote}
           </span>
         </div>
-        <TimelineBars events={visible} windowH={windowH} />
+        <TimelineBars events={activity} windowH={windowH} />
         <div className="fns-bar-labels">
           <span>{windowH}h ago</span>
           <span>{Math.round(windowH / 2)}h ago</span>

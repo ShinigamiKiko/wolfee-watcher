@@ -108,7 +108,7 @@ centralMigrate:
     repository: localhost/wolfee-watcher/central-migrate
     tag: latest
     pullPolicy: Never
-  schemaVersion: "0029-forensic-runtime-groups"
+  schemaVersion: "0030-forensic-container-summary"
   adminBootstrapPassword: ""
   resources:
     requests:
@@ -174,7 +174,7 @@ traceeBridge:
 anomalyDetector:
   enabled: true
   replicaCount: 1
-  observationPeriod: "1m"
+  observationPeriod: "24h"
   image:
     repository: localhost/wolfee-watcher/anomaly-detector
     tag: latest
@@ -490,3 +490,16 @@ auditDelivery:
       limits:
         cpu: 2000m
         memory: 512Mi
+
+# One mTLS listener per broker so Kafka metadata and partition leaders remain routable.
+kafkaEdge:
+  readerSecret: kvisior-anomaly-reader
+  readerURL: ""
+  metadataEnabled: false
+  metadataNodePort: 30544
+  enabled: false
+  image: localhost/wolfee-watcher/kvisior-queue-edge:latest
+  tlsSecret: kvisior-queue-edge-tls
+  hubTLSName: ""
+  hubCIDR: ""
+  firstNodePort: 30444

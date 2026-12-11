@@ -108,9 +108,14 @@ export function AlertsList({ visible, status, groupFilter, selected, setSelected
                   <span className="al-dest">{dest}</span>
                   {ev.protocol && <span className="al-proto">{ev.protocol}</span>}
                 </span>
-                <span className="al-kind-label">{ev.syscall ? `${ev.syscall} · ${m.label}` : m.label}</span>
+                <span className="al-kind-label">
+                  {ev.syscall ? `${ev.syscall} · ${m.label}` : m.label}
+                  {ev.occurrences > 1 && ` · ×${ev.occurrences} · last ${fmtClock(ev.last_seen)}`}
+                </span>
               </div>
-              <RowActions ev={ev} onAck={ackEvent} onFp={fpEvent} onDelete={deleteEvent} />
+              {!(ev.members?.length > 1) && (
+                <RowActions ev={ev} onAck={ackEvent} onFp={fpEvent} onDelete={deleteEvent} />
+              )}
             </div>
           );
         })}

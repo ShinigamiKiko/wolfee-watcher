@@ -14,7 +14,10 @@ var journalReferencesEnable string
 //go:embed forensic_history_index.sql
 var forensicHistoryIndex string
 
-const Version = "0020-forensic-runtime-groups"
+//go:embed forensic_hourly.sql
+var forensicHourly string
+
+const Version = "0021-forensic-hourly"
 
 var DDL = []string{
 	`CREATE TABLE IF NOT EXISTS ui_event_journal (
@@ -234,6 +237,7 @@ var DDL = []string{
 	PRIMARY KEY (type, key)
 )`,
 	forensicHistoryIndex,
+	forensicHourly,
 
 	`CREATE TABLE IF NOT EXISTS audit_events (
 	id       BIGSERIAL PRIMARY KEY,

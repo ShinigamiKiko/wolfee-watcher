@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/wolfee-watcher/tracee-bridge/internal/hub"
 	"github.com/wolfee-watcher/tracee-bridge/internal/k8s"
 )
 
@@ -132,19 +133,28 @@ func (s *Server) handleComponents(w http.ResponseWriter, _ *http.Request) {
 		Found bool   `json:"found"`
 	}
 
+	metrics := s.metrics.Load()
+	if metrics == nil {
+		http.Error(w, "metrics warming up", http.StatusServiceUnavailable)
+		return
+	}
+	byID := make(map[string]k8s.ComponentMetrics, len(metrics.Components))
+	for _, cm := range metrics.Components {
+		byID[cm.ID] = cm
+	}
 	ns := currentNamespace()
 	out := make([]entry, 0, len(defaultComponents()))
 	for _, parts := range configuredComponents() {
-		st := s.podCache.ComponentStatus(ns, parts[3], parts[2])
+		st, ok := byID[parts[0]]
 		out = append(out, entry{
 			ID:    parts[0],
 			Label: parts[1],
 			NS:    ns,
 			Name:  parts[3],
 			Kind:  parts[2],
-			Alive: st.Alive,
-			Total: st.Total,
-			Found: st.Found,
+			Alive: st.PodsReady,
+			Total: st.PodsTotal,
+			Found: ok && st.Error == "",
 		})
 	}
 	w.Header().Set("Content-Type", "application/json")
@@ -152,18 +162,21 @@ func (s *Server) handleComponents(w http.ResponseWriter, _ *http.Request) {
 }
 
 func (s *Server) handleK8sMetrics(w http.ResponseWriter, _ *http.Request) {
-	comps := make([]k8s.ComponentSpec, 0, len(defaultComponents()))
-	for _, parts := range configuredComponents() {
-		comps = append(comps, k8s.ComponentSpec{ID: parts[0], Label: parts[1], Kind: parts[2], Name: parts[3]})
+	result := s.metrics.Load()
+	if result == nil {
+		http.Error(w, "metrics warming up", http.StatusServiceUnavailable)
+		return
 	}
-	result := s.podCache.K8sMetrics(currentNamespace(), comps)
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(result)
 }
 
 func (s *Server) handleKafkaStats(w http.ResponseWriter, r *http.Request) {
-	result := s.hub.KafkaAdminStats(r.Context())
-	result.Postgres = s.hub.PGMetrics(r.Context())
+	result := s.kafkaStats.Load()
+	if result == nil {
+		http.Error(w, "metrics warming up", http.StatusServiceUnavailable)
+		return
+	}
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(result)
 }
@@ -207,7 +220,7 @@ func (s *Server) handleEventsQuery(w http.ResponseWriter, r *http.Request) {
 			hours = n
 		}
 	}
-	limit := int64(20000)
+	limit := int64(1000)
 	if v := q.Get("limit"); v != "" {
 		if n, err := strconv.ParseInt(v, 10, 64); err == nil && n > 0 {
 			limit = n
@@ -223,7 +236,12 @@ func (s *Server) handleEventsQuery(w http.ResponseWriter, r *http.Request) {
 
 	ctx, cancel := context.WithTimeout(r.Context(), s.queryTimeout)
 	defer cancel()
-	rawEvents, truncated, err := s.hub.GetWindowHistory(ctx, hours, limit, nsFilter, podFilter, containerFilter)
+	before, err := hub.ParseHistoryCursor(q.Get("before"))
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	rawEvents, truncated, next, err := s.hub.WindowPage(ctx, hours, limit, nsFilter, podFilter, containerFilter, before, q.Get("source") == "1")
 	if err != nil {
 		if ctx.Err() != nil {
 			s.eventsRejected.Add(1)
@@ -248,37 +266,18 @@ func (s *Server) handleEventsQuery(w http.ResponseWriter, r *http.Request) {
 	}
 
 	filtered := make([]json.RawMessage, 0, len(rawEvents))
-	needFilter := nsFilter != "" || podFilter != "" || containerFilter != ""
 	for _, raw := range rawEvents {
-		if needFilter {
-			var ev struct {
-				Namespace string `json:"namespace"`
-				Pod       string `json:"pod"`
-				Container string `json:"container"`
-			}
-			if err := json.Unmarshal(raw, &ev); err != nil {
-				continue
-			}
-			if nsFilter != "" && ev.Namespace != nsFilter {
-				continue
-			}
-			if podFilter != "" && ev.Pod != podFilter {
-				continue
-			}
-			if containerFilter != "" && ev.Container != containerFilter {
-				continue
-			}
-		}
 		filtered = append(filtered, json.RawMessage(raw))
 	}
 
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(map[string]any{
-		"events":    filtered,
-		"hours":     hours,
-		"truncated": truncated,
-		"count":     len(filtered),
-		"pg_mode":   s.hub.PGMode(),
+		"events":     filtered,
+		"hours":      hours,
+		"truncated":  truncated,
+		"nextBefore": next,
+		"count":      len(filtered),
+		"pg_mode":    s.hub.PGMode(),
 	})
 }
 
@@ -304,4 +303,27 @@ func configuredComponents() [][4]string {
 		out = append(out, [4]string{parts[0], parts[1], parts[2], parts[3]})
 	}
 	return out
+}
+
+func (s *Server) refreshMetrics() {
+	ticker := time.NewTicker(15 * time.Second)
+	defer ticker.Stop()
+	for s.ctx.Err() == nil {
+		comps := make([]k8s.ComponentSpec, 0, len(defaultComponents()))
+		for _, parts := range configuredComponents() {
+			comps = append(comps, k8s.ComponentSpec{ID: parts[0], Label: parts[1], Kind: parts[2], Name: parts[3]})
+		}
+		result := s.podCache.K8sMetrics(currentNamespace(), comps)
+		s.metrics.Store(&result)
+		ctx, cancel := context.WithTimeout(s.ctx, 8*time.Second)
+		stats := s.hub.KafkaAdminStats(ctx)
+		stats.Postgres = s.hub.PGMetrics(ctx)
+		cancel()
+		s.kafkaStats.Store(&stats)
+		select {
+		case <-s.ctx.Done():
+			return
+		case <-ticker.C:
+		}
+	}
 }

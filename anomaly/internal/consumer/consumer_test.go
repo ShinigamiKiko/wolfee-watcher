@@ -13,7 +13,7 @@ import (
 )
 
 func testConsumer() *Consumer {
-	return &Consumer{
+	return &Consumer{cluster: "default",
 		enrich:    enricher.New(fake.NewSimpleClientset()),
 		recon:     recon.New(),
 		memfdSeen: make(map[string]memfdState),

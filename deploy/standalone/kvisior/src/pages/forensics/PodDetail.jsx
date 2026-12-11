@@ -1,3 +1,4 @@
+import { usePodStats, filterPodStats } from './usePodStats';
 import { mergeWatchGroups } from './watchGroups.mjs';
 import { useState, useMemo, useRef, useEffect } from 'react';
 import { podName, podNS, podContainers } from '../../utils/format';
@@ -51,7 +52,6 @@ export function PodDetail({ pod, ns, getSev, onBack }) {
   const [logsLoading,     setLogsLoading]     = useState(false);
   const [logsError,       setLogsError]       = useState(null);
   const [watching,        setWatching]        = useState(false);
-  const [upperLoading,    setUpperLoading]    = useState(false);
   const [diff,            setDiff]            = useState([]);
   const [diffLoading,     setDiffLoading]     = useState(false);
   const [contentTab,      setContentTab]      = useState('syscalls');
@@ -74,12 +74,28 @@ export function PodDetail({ pod, ns, getSev, onBack }) {
   const historyGate = useMemo(() => createRequestGate(), []);
   const anomalyGate = useMemo(() => createRequestGate(), []);
 
+  const diffRequest = useRef(null);
+  const [nextDiff, setNextDiff] = useState("");
+  const expandedDiff = useRef(false);
   const pName = podName(pod);
   const pNS   = podNS(pod);
 
   useEffect(() => {
+    const controller = new AbortController();
+    setWatching(false);
+    fetch(`/v1/forensics/watch?ns=${encodeURIComponent(pNS)}&pod=${encodeURIComponent(pName)}`,{signal:controller.signal})
+      .then(async r=>{if(r.ok && (await r.json()).active && !controller.signal.aborted){setWatching(true);void fetchDiff();}})
+      .catch(()=>{});
+    return ()=>controller.abort();
+  },[pNS,pName]);
+  useEffect(() => {
+    expandedDiff.current = false;
+    setDiff([]); setNextDiff(""); setDiffLoading(false);
+    return () => diffRequest.current?.abort();
+  }, [pNS,pName]);
+  useEffect(() => {
     if (!watching) return;
-    const t = setInterval(fetchDiff, 30_000);
+    const t = setInterval(() => { if (!expandedDiff.current) void fetchDiff(); }, 30_000);
     return () => clearInterval(t);
   }, [watching, pNS, pName]);
 
@@ -229,16 +245,25 @@ export function PodDetail({ pod, ns, getSev, onBack }) {
     saveWatch(isOn ? watchedSyscalls.filter(n => n !== name) : [...watchedSyscalls, name]);
   };
 
-  const fetchDiff = async () => {
+  const fetchDiff = async (after = '') => {
+    diffRequest.current?.abort();
+    const request = new AbortController();
+    diffRequest.current = request;
+    expandedDiff.current = !!after;
     setDiffLoading(true);
     try {
-      const res = await fetch(`/sensor/api/forensic/diff/${pNS}/${pName}`, { credentials: 'same-origin' });
-      if (res.ok) {
-        const data = await res.json();
-        setDiff(data.entries || []);
+      const q = new URLSearchParams({ limit: '500' });
+      if (after) q.set('after', after);
+      const url = `/sensor/api/forensic/diff/${encodeURIComponent(pNS)}/${encodeURIComponent(pName)}?${q}`;
+      const response = await fetch(url, { credentials: 'same-origin', signal: request.signal });
+      if (!response.ok) return;
+      const page = await response.json();
+      if (!request.signal.aborted) {
+        setDiff(prev => after ? prev.concat(page.entries || []) : (page.entries || []));
+        setNextDiff(page.nextAfter || '');
       }
-    } catch {}
-    setDiffLoading(false);
+    } catch { /* Preserve the previous page when navigation is interrupted. */ }
+    finally { if (!request.signal.aborted) setDiffLoading(false); }
   };
 
   const doWatch = async () => {
@@ -254,20 +279,7 @@ export function PodDetail({ pod, ns, getSev, onBack }) {
     } catch {}
   };
 
-  const doUpperDir = async () => {
-    setUpperLoading(true);
-    try {
-      const res = await fetch(`/sensor/api/forensic/tar/${pNS}/${pName}`, { credentials: 'same-origin' });
-      if (!res.ok) { alert('Upper dir failed: ' + res.status); return; }
-      const blob = await res.blob();
-      const url  = URL.createObjectURL(blob);
-      const a    = document.createElement('a');
-      a.href = url; a.download = `upperdir-${pName}-${Date.now()}.tar.gz`;
-      document.body.appendChild(a); a.click(); document.body.removeChild(a);
-      setTimeout(() => URL.revokeObjectURL(url), 10_000);
-    } catch(e) { alert('Error: ' + e.message); }
-    finally { setUpperLoading(false); }
-  };
+
 
   const podEvents = useMemo(() => {
     const now = Date.now();
@@ -288,8 +300,8 @@ export function PodDetail({ pod, ns, getSev, onBack }) {
       if (now - new Date(e.ts).getTime() > windowMs) return false;
       return true;
     });
-    return mergeRuntimeEvents(mergeWatchGroups([...binary, ...watch], live));
-  }, [anomalies, pName, pNS, windowH, history, watchEvents]);
+    return mergeRuntimeEvents(mergeWatchGroups([...binary, ...watch], live)).map(e => ({...e, _sev:getSev(e.syscall,e.execpath,e.process)}));
+  }, [anomalies, pName, pNS, windowH, history, watchEvents,getSev]);
 
   const containers = useMemo(() => {
     const fromSpec   = podContainers(pod);
@@ -307,7 +319,7 @@ export function PodDetail({ pod, ns, getSev, onBack }) {
   const baseContainer = (c) => (c && c.includes(':') ? c.split(':')[0] : c);
 
   const containerHasAlert = (c) =>
-    podEvents.some(e => baseContainer(e.container) === c && (getSev(e.syscall, e.execpath, e.process) === 'critical' || getSev(e.syscall, e.execpath, e.process) === 'high'));
+    podEvents.some(e => baseContainer(e.container) === c && (e._sev === 'critical' || e._sev === 'high'));
 
   const toggleSort = (col) => {
     if (col === sortCol) setSortDir(d => d === 'asc' ? 'desc' : 'asc');
@@ -315,7 +327,7 @@ export function PodDetail({ pod, ns, getSev, onBack }) {
   };
   const sortVal = (e) => {
     switch (sortCol) {
-      case 'sev':       return SEV_RANK[getSev(e.syscall, e.execpath, e.process)] ?? 0;
+      case 'sev':       return SEV_RANK[e._sev] ?? 0;
       case 'syscall':   return e.syscall || '';
       case 'cmdline':   return e.cmdline || '';
       case 'process':   return e.process || '';
@@ -329,7 +341,7 @@ export function PodDetail({ pod, ns, getSev, onBack }) {
     return podEvents
       .filter(e => {
         if (activeContainer && e.container && baseContainer(e.container) !== activeContainer) return false;
-        if (filterSev.size > 0 && !filterSev.has(getSev(e.syscall, e.execpath, e.process))) return false;
+        if (filterSev.size > 0 && !filterSev.has(e._sev)) return false;
         if (filterBins.size > 0) {
           const bin = (e.execpath || e.process || '').toLowerCase();
           if (![...filterBins].some(b => bin.includes(b.toLowerCase()))) return false;
@@ -352,10 +364,14 @@ export function PodDetail({ pod, ns, getSev, onBack }) {
     return visibleEvents.slice((cp - 1) * pageSize, cp * pageSize);
   }, [visibleEvents, page, pageSize]);
 
-  const critical = visibleEvents.filter(e => getSev(e.syscall, e.execpath, e.process) === 'critical').length;
-  const high     = visibleEvents.filter(e => getSev(e.syscall, e.execpath, e.process) === 'high').length;
-  const medium   = visibleEvents.filter(e => getSev(e.syscall, e.execpath, e.process) === 'medium').length;
-  const procs    = new Set(visibleEvents.map(e => e.process).filter(Boolean)).size;
+  const rows = usePodStats(pNS, pName, pod?.metadata?.uid || '', '', windowH);
+  const stats = useMemo(() => rows && filterPodStats(rows, activeContainer, filterSev, filterBins, getSev),
+    [rows, activeContainer, filterSev, filterBins, getSev]);
+  const activity = stats ?? visibleEvents;
+  const count = severity => activity.reduce((n, e) =>
+    n + (!severity || (e._sev ?? getSev(e.syscall, e.execpath, e.process)) === severity ? (e.count ?? 1) : 0), 0);
+  const critical = count('critical'), high = count('high'), medium = count('medium');
+  const procs = new Set(activity.map(e => e.process).filter(Boolean)).size;
 
   const doLogs = async (h) => {
     const hours = h || logsHours;
@@ -459,9 +475,7 @@ export function PodDetail({ pod, ns, getSev, onBack }) {
               </div>
             )}
           </div>
-          <button className="fns-btn fns-btn--upper" disabled={upperLoading} onClick={doUpperDir}>
-            {upperLoading ? '⏳…' : '↓ Upper Dir'}
-          </button>
+          <a className="fns-btn fns-btn--upper" href={`/sensor/api/forensic/tar/${encodeURIComponent(pNS)}/${encodeURIComponent(pName)}`} download>Upper Dir</a>
         </div>
       </div>
 
@@ -504,10 +518,11 @@ export function PodDetail({ pod, ns, getSev, onBack }) {
               <>
                 <div className="fns-fsdiff-hdr">
                   <span>{diff.length} изменений</span>
-                  <button className="fns-btn" onClick={fetchDiff} disabled={diffLoading}>
+                  <button className="fns-btn" onClick={() => fetchDiff()} disabled={diffLoading}>
                     {diffLoading ? '⏳' : '↻ Обновить'}
                   </button>
                 </div>
+                {nextDiff && <button className="fns-btn" disabled={diffLoading} onClick={() => fetchDiff(nextDiff)}>Load older changes</button>}
                 <div className="fns-fsdiff-list">
                   <div className="fns-fsdiff-row fns-fsdiff-row--hdr">
                     <span>Op</span><span>Path</span><span>Size</span><span>Modified</span>
@@ -564,7 +579,7 @@ export function PodDetail({ pod, ns, getSev, onBack }) {
           <div className="fns-stat fns-stat--red"><div className="fns-stat-lbl">Critical</div><div className="fns-stat-val">{critical}</div><div className="fns-stat-sub">events</div></div>
           <div className="fns-stat fns-stat--orange"><div className="fns-stat-lbl">High</div><div className="fns-stat-val">{high}</div><div className="fns-stat-sub">events</div></div>
           <div className="fns-stat fns-stat--yellow"><div className="fns-stat-lbl">Medium</div><div className="fns-stat-val">{medium}</div><div className="fns-stat-sub">events</div></div>
-          <div className="fns-stat fns-stat--blue"><div className="fns-stat-lbl">Total</div><div className="fns-stat-val">{visibleEvents.length}</div><div className="fns-stat-sub">last {windowH}h</div></div>
+          <div className="fns-stat fns-stat--blue"><div className="fns-stat-lbl">Total</div><div className="fns-stat-val">{count()}</div><div className="fns-stat-sub">last {windowH}h</div></div>
           <div className="fns-stat fns-stat--green"><div className="fns-stat-lbl">Processes</div><div className="fns-stat-val">{procs}</div><div className="fns-stat-sub">unique</div></div>
         </div>
 
@@ -573,7 +588,7 @@ export function PodDetail({ pod, ns, getSev, onBack }) {
             <span className="fns-section-title">Activity timeline</span>
             <span className="fns-section-count">{windowH}h window · 5min buckets{activeContainer ? ` · ${activeContainer}` : ''}</span>
           </div>
-          <TimelineBars events={visibleEvents} windowH={windowH} />
+          <TimelineBars events={activity} windowH={windowH} />
           <div className="fns-bar-labels">
             <span>{windowH}h ago</span><span>{Math.round(windowH/2)}h ago</span><span>now</span>
           </div>

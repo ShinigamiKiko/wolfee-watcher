@@ -268,7 +268,7 @@ func streamTar(ctx context.Context, w io.Writer, upperDir string) error {
 }
 
 func streamTarRoots(ctx context.Context, w io.Writer, roots map[string]string) error {
-	gz := gzip.NewWriter(w)
+	gz, _ := gzip.NewWriterLevel(w, gzip.BestSpeed)
 	tw := tar.NewWriter(gz)
 	skipped := []string{}
 	addSkipped := func(path, reason string) { skipped = append(skipped, path+": "+reason) }
@@ -425,36 +425,31 @@ func streamTarRoots(ctx context.Context, w io.Writer, roots map[string]string) e
 				return nil
 			}
 
-			data, readErr := io.ReadAll(io.LimitReader(f, opened.Size()+1))
-			after, statErr := f.Stat()
-			f.Close()
-			if readErr != nil {
-				note(rel, readErr.Error())
-				log.Printf("[streamTar] read %s: %v", path, readErr)
-				return nil
-			}
-			if int64(len(data)) > maxTarFileBytes {
-				note(rel, "file exceeds 128 MiB")
-				log.Printf("[streamTar] skip oversized %s (> %d bytes)", rel, maxTarFileBytes)
-				return nil
-			}
-			if statErr != nil || int64(len(data)) != opened.Size() || after.Size() != opened.Size() || !after.ModTime().Equal(opened.ModTime()) {
-				note(rel, "file changed during reading")
-				return nil
-			}
-
-			hdr, err := tar.FileInfoHeader(info, "")
+			defer f.Close()
+			hdr, err := tar.FileInfoHeader(opened, "")
 			if err != nil {
 				return err
 			}
-			total += int64(len(data))
-			hdr.Name, hdr.Size = prefix+rel, int64(len(data))
-			addXattrs(hdr, path, prefix+rel)
+			total += hdr.Size
+			hdr.Name = prefix + rel
+			addXattrs(hdr, path, hdr.Name)
 			if err := tw.WriteHeader(hdr); err != nil {
 				return err
 			}
-			_, err = tw.Write(data)
-			return err
+			n, err := io.CopyN(tw, f, hdr.Size)
+			if err != nil {
+				if !errors.Is(err, io.EOF) {
+					return err
+				}
+				note(rel, "file shrank during export; missing bytes padded with zeros")
+				_, err = io.CopyN(tw, archiveZeros{}, hdr.Size-n)
+				return err
+			}
+			after, err := f.Stat()
+			if err != nil || after.Size() != opened.Size() || !after.ModTime().Equal(opened.ModTime()) {
+				note(rel, "file changed during export")
+			}
+			return nil
 		})
 		if walkErr == nil {
 			var info os.FileInfo
@@ -513,3 +508,7 @@ func envBool(key string, def bool) bool {
 		return def
 	}
 }
+
+type archiveZeros struct{}
+
+func (archiveZeros) Read(p []byte) (int, error) { clear(p); return len(p), nil }

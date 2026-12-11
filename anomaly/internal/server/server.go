@@ -61,12 +61,15 @@ func New(ctx context.Context, addr string, pool *pgxpool.Pool, base *baseline.St
 	}
 }
 
-func (s *Server) Run() error {
+func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	s.registerRoutes(mux)
+	return limitBody(s.logRequests(mux))
+}
+func (s *Server) Run() error {
 	slog.Info("server_listening", "component", "anomaly-detector/server", "addr", s.addr)
 
-	handler := mtls.RequireServiceExcept(limitBody(s.logRequests(mux)), []mtls.ServiceType{mtls.Kvisior}, "/health")
+	handler := mtls.RequireServiceExcept(s.Handler(), []mtls.ServiceType{mtls.Kvisior}, "/health")
 	return mtls.ListenAuto(s.ctx, s.addr, handler, mtls.AnomalyDetector, true)
 }
 

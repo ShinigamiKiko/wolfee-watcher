@@ -16,6 +16,7 @@ TABLES = {
     "honeypot_events": ("namespace honeypot event_id", "ts data created_at"),
     "image_histories": ("image", "updated_at data"),
     "image_scans": ("image", "scanned_at updated_at data"),
+    "scanner_state": ("key", "updated_at data"),
     "snapshot_cache": ("key", "data etag updated_at"),
 }
 
@@ -169,6 +170,8 @@ def destination_sql():
         mutable = [c for c in columns if c not in conflict]
         assignments = ",".join(f"{quoted(c)}=excluded.{quoted(c)}" for c in mutable)
         update_filter = ""
+        if table == "scanner_state":
+            update_filter = "WHERE excluded.updated_at > scanner_state.updated_at"
         if table == "image_scans":
             update_filter = """WHERE (EXCLUDED.scanned_at >= image_scans.scanned_at
 		        OR (image_scans.data->>'status' = 'error' AND EXCLUDED.data->>'status' = 'done'))
@@ -230,7 +233,7 @@ def destination_sql():
 _RECENT_KINDS = {
     "alerts": 3, "audit_events": 40, "anomaly_events": 3, "audit_runs": 3,
     "forensic_events": 3, "kvisior_violations": 3, "honeypot_events": 3,
-    "image_histories": 3, "image_scans": 3, "snapshot_cache": 3, "binary_exec_events": 8,
+    "image_histories": 3, "image_scans": 3, "snapshot_cache": 3, "binary_exec_events": 8, "scanner_state": 3,
 }
 _RECENT_QUERIES = " UNION ALL ".join(
     f"(SELECT kind,identity,revision,data FROM edge_export.pending WHERE kind='{kind}' ORDER BY revision DESC LIMIT {limit})"
@@ -255,7 +258,7 @@ WHERE NOT EXISTS (SELECT 1 FROM oldest o WHERE o.kind=r.kind AND o.identity=r.id
  )
 SELECT b.kind,b.identity,b.revision,
   CASE WHEN b.kind = 'forensic_events' THEN NULL
-       WHEN b.revision > c.revision OR b.kind IN ('audit_runs','image_histories','image_scans','snapshot_cache')
+       WHEN b.revision > c.revision OR b.kind IN ('audit_runs','image_histories','image_scans','snapshot_cache','scanner_state')
         OR (b.kind='binary_exec_events' AND b.data#>>'{data,syscall}' IN ('execve','execveat'))
        THEN b.data END AS data
 FROM batch b CROSS JOIN edge_export.policy_cutover c

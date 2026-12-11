@@ -2,9 +2,11 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"log/slog"
 	"os"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -42,24 +44,22 @@ func openStore(ctx context.Context) (*pgxpool.Pool, *store.Store, error) {
 	return pool, st, nil
 }
 
-func openControlPool(ctx context.Context, data *pgxpool.Pool) (*pgxpool.Pool, func()) {
-	dsn := os.Getenv("POSTGRES_CONTROL_DSN")
-	if dsn == "" {
-		return data, func() {}
+// validateSingleDatabase rejects legacy routing before any database is opened.
+// This prevents a stale configuration from silently hiding cluster data.
+func validateSingleDatabase() error {
+	if strings.TrimSpace(os.Getenv("POSTGRES_CONTROL_DSN")) != "" {
+		return fmt.Errorf("POSTGRES_CONTROL_DSN is unsupported: migrate accounts into POSTGRES_DSN before removing the legacy setting")
 	}
-	pool, err := pgxpool.New(ctx, dsn)
-	if err != nil {
-		slog.Warn("control_plane_pool_failed", "component", "kvisior/main", "error", err)
-		return data, func() {}
+	if path := strings.TrimSpace(os.Getenv("KVISIOR_CLUSTER_DATABASES")); path != "" {
+		routes, err := store.LoadClusterDatabases(path)
+		if err != nil && !os.IsNotExist(err) {
+			return fmt.Errorf("KVISIOR_CLUSTER_DATABASES cannot be inspected; verify the legacy configuration before upgrading")
+		}
+		if len(routes) > 0 {
+			return fmt.Errorf("KVISIOR_CLUSTER_DATABASES contains legacy routes: migrate cluster data into POSTGRES_DSN before clearing the routes")
+		}
 	}
-	pingCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-	defer cancel()
-	if err := pool.Ping(pingCtx); err != nil {
-		slog.Warn("control_plane_unavailable", "component", "kvisior/main", "error", err)
-	} else {
-		slog.Info("control_plane_pool_ready", "component", "kvisior/main")
-	}
-	return pool, pool.Close
+	return nil
 }
 
 func startDatabaseServices(ctx context.Context, st *store.Store, pool *pgxpool.Pool) {

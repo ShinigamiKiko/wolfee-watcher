@@ -17,7 +17,6 @@ func testConsumer() *Consumer {
 		enrich:    enricher.New(fake.NewSimpleClientset()),
 		recon:     recon.New(),
 		memfdSeen: make(map[string]memfdState),
-		dedupSeen: make(map[string]time.Time),
 	}
 }
 

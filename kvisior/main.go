@@ -16,6 +16,7 @@ import (
 	"github.com/wolfee-watcher/kvisior/internal/auth"
 	"github.com/wolfee-watcher/kvisior/internal/clusterctx"
 	"github.com/wolfee-watcher/kvisior/internal/collector"
+	"github.com/wolfee-watcher/kvisior/internal/edgeproxy"
 	"github.com/wolfee-watcher/kvisior/internal/grpcserver"
 	"github.com/wolfee-watcher/kvisior/internal/hub"
 	kafkaconsumer "github.com/wolfee-watcher/kvisior/internal/kafka"
@@ -43,11 +44,20 @@ func envOr(key, fallback string) string {
 
 func main() {
 	logging.Setup("kvisior")
+	if err := validateSingleDatabase(); err != nil {
+		fatal("postgres_config_invalid", "error", err)
+	}
 	clusterctx.Init()
 	addr := envOr("KVISIOR_ADDR", ":8080")
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	if clusterctx.Mode() == "edge-proxy" {
+		if err := edgeproxy.Run(ctx, addr, os.Getenv("KVISIOR_UPSTREAM_ADDR")); err != nil {
+			fatal("edge_proxy_failed", "error", err)
+		}
+		return
+	}
 	if mode := os.Getenv("KVISIOR_MODE"); mode == "ingest" || mode == "audit-worker" {
 		if err := runAuditDelivery(ctx, mode); err != nil {
 			fatal("audit_delivery_failed", "error", err)
@@ -75,6 +85,12 @@ func main() {
 	}
 	uiBus := uibus.New(ctx, evHub, brokers)
 
+	if clusterctx.Mode() == "federated-proxy" {
+		if err := serveFederatedProxy(ctx, addr, backendCfg); err != nil {
+			fatal("federated_proxy_failed", "error", err)
+		}
+		return
+	}
 	pgPool, st, err := openStore(ctx)
 	if err != nil {
 		fatal("postgres_config_invalid", "error", err)
@@ -85,7 +101,9 @@ func main() {
 	if clusterctx.Hub() && st == nil {
 		fatal("config_invalid", "reason", "hub mode needs POSTGRES_DSN")
 	}
-	defer startClusterDatabases(ctx, st)()
+
+	readerKeys := map[string]string{}
+	detectors := map[string]http.Handler{}
 
 	auditEng := auditengine.New(st, uiBus)
 	if st != nil {
@@ -98,12 +116,10 @@ func main() {
 		}
 	}
 
-	ctrlPool, closeCtrl := openControlPool(ctx, pgPool)
-	defer closeCtrl()
 	secureCookie := os.Getenv("KVISIOR_SECURE_COOKIE") == "true"
 	var authMgr *auth.Manager
-	if ctrlPool != nil {
-		authMgr = auth.New(accounts.NewStore(ctrlPool), secureCookie)
+	if pgPool != nil {
+		authMgr = auth.New(accounts.NewStore(pgPool), secureCookie)
 	} else {
 		authMgr = auth.New(nil, secureCookie)
 	}
@@ -159,19 +175,39 @@ func main() {
 		fatal("internal_routes_failed", "error", err)
 	}
 
+	edgeWatches := map[string]*podwatch.Manager{}
+	agentKeys := map[string]string{}
+	auditKeys := map[string]string{}
+	agentRoutes := agentHandlers(pushH, st)
+	if path := os.Getenv("KVISIOR_KAFKA_EDGES_FILE"); path != "" {
+		if !clusterctx.Hub() || len(brokers) > 0 {
+			fatal("edge_kafka_config_invalid", "reason", "requires hub mode without local brokers")
+		}
+		if err := kafkaconsumer.RunEdges(ctx, path, uiBus, st, pgPool, detectors, readerKeys, agentRoutes, agentKeys, auditKeys, edgeWatches); err != nil {
+			fatal("edge_kafka_config_invalid", "error", err)
+		}
+	}
+	registerAgentControl(mux, fed, agentRoutes, agentKeys, auditKeys)
+	if len(readerKeys) > 0 {
+		registerAnomalyReader(mux, fed, detectors, readerKeys)
+	}
 	registerVersionRoute(mux, authed)
-	mux.Handle("/v1/stream", authed(fed.route(evHub)))
-	registerForensicRoutes(mux, st, podWatchMgr, authed, fed)
+	queueClusters := map[string]bool{}
+	for id := range edgeWatches {
+		queueClusters[id] = true
+	}
+	mux.Handle("/v1/stream", authed(fed.queueRoute(queueClusters, evHub)))
+	registerForensicRoutes(mux, st, podWatchMgr, authed, fed, queueClusters, edgeWatches)
 	registerHoneypotRoutes(mux, st, authed)
 	registerViolationRoutes(mux, st, authed)
 	registerAccountRoutes(mux, authMgr, st, authed)
-	registerBlockPolicies(mux, st, authed, fed)
+	registerBlockPolicies(mux, st, authed, fed, queueClusters)
 	drainTerminals := registerPodTerminal(ctx, mux, authMgr, fed)
 	defer drainTerminals()
 	if st != nil {
 		registerStoreRoutes(mux, st, auditEng, authed)
 	}
-	registerBackendProxies(mux, scheme, baseTransport, authed, fed)
+	registerBackendProxies(mux, scheme, baseTransport, authed, fed, detectors)
 	mux.HandleFunc("/health", healthHandler(st, policyConsumer))
 
 	ui, err := uiHandler()

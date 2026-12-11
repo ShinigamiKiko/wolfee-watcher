@@ -4,6 +4,7 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto/rand"
 	"encoding/json"
@@ -24,7 +25,7 @@ import (
 )
 
 const (
-	batchEvents = 256
+	batchEvents = 1024
 	batchBytes  = 1 << 20
 	flushPeriod = 150 * time.Millisecond
 )
@@ -173,24 +174,21 @@ func deliverBatch(ctx context.Context, client *http.Client, endpoint string, bat
 	if err != nil {
 		return false
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(data))
+	status, err := sendRelayBatch(ctx, client, endpoint, data, len(data) >= 4096)
 	if err != nil {
 		return false
 	}
-	req.Header.Set("Content-Type", "application/json")
-	resp, err := client.Do(req)
-	if err != nil {
-		return false
+	if len(data) >= 4096 && (status == http.StatusBadRequest || status == http.StatusUnsupportedMediaType) {
+		// During a rolling upgrade the old bridge only understands identity encoding.
+		status, err = sendRelayBatch(ctx, client, endpoint, data, false)
+		if err != nil {
+			return false
+		}
 	}
-	_, readErr := io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-	resp.Body.Close()
-	if readErr != nil {
-		return false
-	}
-	if resp.StatusCode == http.StatusOK {
+	if status == http.StatusOK {
 		return true
 	}
-	if resp.StatusCode != http.StatusBadRequest && resp.StatusCode != http.StatusRequestEntityTooLarge {
+	if status != http.StatusBadRequest && status != http.StatusRequestEntityTooLarge {
 		return false
 	}
 	if len(batch) > 1 {
@@ -201,7 +199,7 @@ func deliverBatch(ctx context.Context, client *http.Client, endpoint string, bat
 		}
 		return true
 	}
-	reason := fmt.Sprintf("bridge_http_%d", resp.StatusCode)
+	reason := fmt.Sprintf("bridge_http_%d", status)
 	if err := quarantine(data, reason); err != nil {
 		log.Printf("tracee_quarantine_write_failed reason=%s error=%v", reason, err)
 		return false
@@ -310,4 +308,34 @@ func main() {
 	if err := run(); err != nil {
 		log.Fatal(err)
 	}
+}
+
+func sendRelayBatch(ctx context.Context, client *http.Client, endpoint string, data []byte, compress bool) (int, error) {
+	body := data
+	if compress {
+		var b bytes.Buffer
+		z, _ := gzip.NewWriterLevel(&b, gzip.BestSpeed)
+		if _, err := z.Write(data); err != nil {
+			return 0, err
+		}
+		if err := z.Close(); err != nil {
+			return 0, err
+		}
+		body = b.Bytes()
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
+	if err != nil {
+		return 0, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if compress {
+		req.Header.Set("Content-Encoding", "gzip")
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return 0, err
+	}
+	defer resp.Body.Close()
+	_, err = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+	return resp.StatusCode, err
 }

@@ -53,7 +53,7 @@ func TestUnavailablePostgresKeepsReconnectingPool(t *testing.T) {
 	h := New(ctx, []string{"127.0.0.1:1"}, "delivery-startup-test", "postgres://test:test@127.0.0.1:1/test?sslmode=disable&connect_timeout=1")
 	cancel()
 	defer h.producer.Close()
-	defer h.sseConsumer.Close()
+	if h.sseConsumer != nil { t.Fatal("unneeded in-memory history consumer with PostgreSQL configured") }
 	if h.Pool() == nil {
 		t.Fatal("a database outage at startup must not permanently disable the reconnecting pool")
 	}

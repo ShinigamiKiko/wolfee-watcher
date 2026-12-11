@@ -190,6 +190,33 @@ func (s *Store) InsertForensicEvents(ctx context.Context, ns, pod string, entrie
 	return err
 }
 
+func (s *Store) ForensicPage(ctx context.Context, ns, pod string, after int64, limit int) ([]ForensicEntry, string, error) {
+	rows, err := s.pool.Query(ctx, `SELECT id,path,op,size,mtime,sha256,snapped_at,metadata FROM forensic_events WHERE ns=$1 AND pod=$2 AND ($3::bigint=0 OR id<$3) AND ts>now()-interval '24 hours' ORDER BY id DESC LIMIT $4`, ns, pod, after, limit+1)
+	if err != nil {
+		return nil, "", err
+	}
+	defer rows.Close()
+	entries := make([]ForensicEntry, 0)
+	var last int64
+	for rows.Next() {
+		var e ForensicEntry
+		var id int64
+		var sha *string
+		if err := rows.Scan(&id, &e.Path, &e.Op, &e.Size, &e.Mtime, &sha, &e.SnappedAt, &e.Metadata); err != nil {
+			return nil, "", err
+		}
+		if sha != nil {
+			e.SHA256 = *sha
+		}
+		if len(entries) == limit {
+			return entries, strconv.FormatInt(last, 10), nil
+		}
+		last = id
+		entries = append(entries, e)
+	}
+	return entries, "", rows.Err()
+}
+
 func (s *Store) QueryForensicEvents(ctx context.Context, ns, pod string) ([]ForensicEntry, error) {
 	rows, err := s.pool.Query(ctx,
 		`SELECT path, op, size, mtime, sha256, snapped_at, metadata
@@ -383,6 +410,9 @@ func (s *Store) GetSnapshotCache(ctx context.Context, key string) ([]byte, strin
 }
 
 func (s *Store) sweepIngested(ctx context.Context) {
+	if _, err := s.pool.Exec(ctx, `DELETE FROM forensic_pod_hourly WHERE hour<now()-interval '48 hours' OR total=0`); err != nil {
+		log.Printf("[store] forensic hourly retention: %v", err)
+	}
 	for _, t := range []struct {
 		table string
 		ttl   time.Duration
@@ -421,4 +451,10 @@ func retentionColumn(table string) string {
 		return "ingested_at"
 	}
 	return "ts"
+}
+
+func (s *Store) WatchActive(ctx context.Context, ns, pod string) (bool, error) {
+	var active bool
+	err := s.pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM forensic_watches WHERE key=$1 AND active)`, ns+"/"+pod).Scan(&active)
+	return active, err
 }

@@ -89,7 +89,6 @@ export function SyscallDetail({ v, onClose, onFp, onResolve, getMatchedRules, ru
             {kv('Process',   v.process !== '—' ? v.process : (v._raw?.process || '—'))}
             {kv('PID', v.pid)}{kv('UID', v.uid)}
           </>)}
-          {block('Time', <>{kv('First seen', v.firstSeen)}{kv('Last seen', v.lastSeen)}</>)}
         </>}
 
         {tab === 'deployment' && <>

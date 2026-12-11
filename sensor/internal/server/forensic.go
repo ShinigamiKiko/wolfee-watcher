@@ -13,7 +13,10 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/informers"
+	"k8s.io/client-go/tools/cache"
 )
 
 func (s *Server) handleNodeRoutes(w http.ResponseWriter, r *http.Request) {
@@ -129,14 +132,23 @@ func (s *Server) proxyToForensicWatcher(w http.ResponseWriter, r *http.Request, 
 	nodeName, ok := s.podNode[ns+"/"+pod]
 	ready := s.podNode != nil
 	s.mu.RUnlock()
+	if !ok && s.client != nil {
+		obj, err := s.client.CoreV1().Pods(ns).Get(r.Context(), pod, metav1.GetOptions{})
+		if err != nil && !apierrors.IsNotFound(err) {
+			http.Error(w, "pod lookup unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		if err == nil {
+			nodeName, ok = obj.Spec.NodeName, true
+		}
+		ready = true
+	}
 	if !ready {
-		w.WriteHeader(http.StatusServiceUnavailable)
-		json.NewEncoder(w).Encode(map[string]any{"error": "snapshot not ready"})
+		http.Error(w, "snapshot not ready", http.StatusServiceUnavailable)
 		return
 	}
 	if !ok {
-		w.WriteHeader(http.StatusNotFound)
-		json.NewEncoder(w).Encode(map[string]any{"error": "pod not found in snapshot"})
+		http.Error(w, "pod not found", 404)
 		return
 	}
 	if nodeName == "" {
@@ -194,7 +206,34 @@ func copyResponseHeaders(w http.ResponseWriter, resp *http.Response) {
 	}
 }
 
+func (s *Server) startWatcherIndex() {
+	if s.client == nil {
+		return
+	}
+	f := informers.NewSharedInformerFactoryWithOptions(s.client, 0, informers.WithNamespace(mtls.Namespace()), informers.WithTweakListOptions(func(opts *metav1.ListOptions) { opts.LabelSelector = "app=forensic-watcher" }))
+	i := f.Core().V1().Pods().Informer()
+	if err := i.AddIndexers(cache.Indexers{"node": func(obj any) ([]string, error) { p := obj.(*corev1.Pod); return []string{p.Spec.NodeName}, nil }}); err != nil {
+		return
+	}
+	s.watcherPods = i
+	f.Start(s.ctx.Done())
+}
+
 func (s *Server) findForensicWatcherIP(ctx context.Context, nodeName string) (string, error) {
+	if i := s.watcherPods; i != nil && i.HasSynced() {
+		items, err := i.GetIndexer().ByIndex("node", nodeName)
+		if err != nil {
+			return "", err
+		}
+		for _, obj := range items {
+			p := obj.(*corev1.Pod)
+			if p.DeletionTimestamp == nil && p.Status.Phase == corev1.PodRunning && p.Status.PodIP != "" {
+				return p.Status.PodIP, nil
+			}
+		}
+		return "", fmt.Errorf("no running forensic-watcher on node %s", nodeName)
+	}
+
 	pods, err := s.client.CoreV1().Pods(mtls.Namespace()).List(ctx, metav1.ListOptions{
 		LabelSelector: "app=forensic-watcher",
 		FieldSelector: "spec.nodeName=" + nodeName,

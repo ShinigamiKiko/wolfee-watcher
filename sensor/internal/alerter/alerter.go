@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"log/slog"
+	"reflect"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -48,9 +49,10 @@ type deployRule struct {
 }
 
 type Alerter struct {
-	fetcher *alertspkg.RuleFetcher
-	snap    SnapshotProvider
-	fwd     *alertspkg.Forwarder
+	ruleChanges chan struct{}
+	fetcher     *alertspkg.RuleFetcher
+	snap        SnapshotProvider
+	fwd         *alertspkg.Forwarder
 
 	mu    sync.RWMutex
 	rules []deployRule
@@ -64,10 +66,11 @@ type Alerter struct {
 
 func New(ctx context.Context, snap SnapshotProvider) *Alerter {
 	a := &Alerter{
-		fetcher: alertspkg.NewRuleFetcher("Deploy"),
-		snap:    snap,
-		fwd:     alertspkg.NewForwarder(),
-		dedup:   make(map[string]time.Time),
+		ruleChanges: make(chan struct{}, 1),
+		fetcher:     alertspkg.NewRuleFetcher("Deploy"),
+		snap:        snap,
+		fwd:         alertspkg.NewForwarder(),
+		dedup:       make(map[string]time.Time),
 	}
 	a.fwd.OnDeliveryFailed(a.reportUndelivered)
 	if a.fetcher == nil || snap == nil {
@@ -96,7 +99,16 @@ func (a *Alerter) Close() {
 }
 
 func (a *Alerter) evalLoop(ctx context.Context) {
-	t := time.NewTicker(evalInterval)
+	var changes <-chan struct{}
+	period := evalInterval
+	if provider, ok := a.snap.(interface{ SnapshotChanges() <-chan struct{} }); ok {
+		changes = provider.SnapshotChanges()
+		// Re-evaluate long-lived findings when the deduplication window expires.
+		if changes != nil {
+			period = dedupTTL
+		}
+	}
+	t := time.NewTicker(period)
 	defer t.Stop()
 	a.runOnce()
 	for {
@@ -104,8 +116,10 @@ func (a *Alerter) evalLoop(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-t.C:
-			a.runOnce()
+		case <-changes:
+		case <-a.ruleChanges:
 		}
+		a.runOnce()
 	}
 }
 
@@ -152,8 +166,15 @@ func (a *Alerter) refresh(ctx context.Context) error {
 	}
 	a.mu.Lock()
 	prevCount := len(a.rules)
+	changed := !reflect.DeepEqual(a.rules, fresh)
 	a.rules = fresh
 	a.mu.Unlock()
+	if changed {
+		select {
+		case a.ruleChanges <- struct{}{}:
+		default:
+		}
+	}
 	a.lastRefreshOK.Store(time.Now().UnixNano())
 	if prevCount != len(fresh) {
 		slog.Info("rules_changed", "component", "sensor/alerter", "before", prevCount, "after", len(fresh))

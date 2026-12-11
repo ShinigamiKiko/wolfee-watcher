@@ -1,7 +1,7 @@
 import { startPageReads } from './data/pageReads.mjs';
 import './styles/main.scss';
 import { usePerms } from './context/PermissionsContext';
-import { useEffect } from 'react';
+import { lazy, Suspense, useEffect } from 'react';
 
 import { BrowserRouter, Routes, Route, Navigate } from 'react-router-dom';
 import { Topbar } from './components/Topbar';
@@ -14,34 +14,71 @@ import { ScannerProvider } from './context/ScannerContext';
 import { SensorProvider } from './context/SensorContext';
 
 import { Login }         from './pages/Login';
-import { Dashboard }     from './pages/Dashboard';
-import { Violations }    from './pages/violations';
-import { Compliance }    from './pages/compliance';
-import { VulnMgmt }      from './pages/vuln/VulnMgmt';
-import { ConfigMgmt }    from './pages/ConfigMgmt';
-import { Risk }          from './pages/risk';
-import { PolicyMgmt }    from './pages/PolicyMgmt';
-import { SystemHealth }  from './pages/SystemHealth';
-import { NetworkRuntime } from './pages/network/NetworkPolicy';
-import { MyProfile }     from './pages/MyProfile';
-import { Audit }          from './pages/audit';
-import { Alerts }        from './pages/alerts';
-import { Honeypot }      from './pages/honeypot';
-import { SBOM }          from './pages/sbom';
-import { Forensics }     from './pages/forensics';
 import { startForensicsPrefetch } from './pages/forensics/prefetch.mjs';
-import { Tracepoints }   from './pages/tracepoints';
-import { Syscalls }      from './pages/syscalls';
-import { Lsm }           from './pages/lsm';
-import { RBAC }          from './pages/rbac';
-import { Settings }      from './pages/Settings';
 
-const initialPageReads = ['/anomaly/api/stats'];
+const RELOAD_KEY = 'kvisior.chunk-reload';
+
+const pageModules = [];
+const page = (load, name) => {
+  pageModules.push(load);
+  return lazy(() =>
+    load()
+      .then(m => {
+        try {
+          sessionStorage.removeItem(RELOAD_KEY);
+        } catch {}
+        return { default: m[name] };
+      })
+      .catch(err => {
+        try {
+          if (!sessionStorage.getItem(RELOAD_KEY)) {
+            sessionStorage.setItem(RELOAD_KEY, '1');
+            window.location.reload();
+            return new Promise(() => {});
+          }
+        } catch {}
+        throw err;
+      }),
+  );
+};
+
+const Dashboard = page(() => import('./pages/Dashboard'), 'Dashboard');
+const Violations = page(() => import('./pages/violations'), 'Violations');
+const Compliance = page(() => import('./pages/compliance'), 'Compliance');
+const VulnMgmt = page(() => import('./pages/vuln/VulnMgmt'), 'VulnMgmt');
+const ConfigMgmt = page(() => import('./pages/ConfigMgmt'), 'ConfigMgmt');
+const Risk = page(() => import('./pages/risk'), 'Risk');
+const PolicyMgmt = page(() => import('./pages/PolicyMgmt'), 'PolicyMgmt');
+const SystemHealth = page(() => import('./pages/SystemHealth'), 'SystemHealth');
+const NetworkRuntime = page(() => import('./pages/network/NetworkPolicy'), 'NetworkRuntime');
+const MyProfile = page(() => import('./pages/MyProfile'), 'MyProfile');
+const Audit = page(() => import('./pages/audit'), 'Audit');
+const Alerts = page(() => import('./pages/alerts'), 'Alerts');
+const Honeypot = page(() => import('./pages/honeypot'), 'Honeypot');
+const SBOM = page(() => import('./pages/sbom'), 'SBOM');
+const Forensics = page(() => import('./pages/forensics'), 'Forensics');
+const Tracepoints = page(() => import('./pages/tracepoints'), 'Tracepoints');
+const Syscalls = page(() => import('./pages/syscalls'), 'Syscalls');
+const Lsm = page(() => import('./pages/lsm'), 'Lsm');
+const RBAC = page(() => import('./pages/rbac'), 'RBAC');
+const Settings = page(() => import('./pages/Settings'), 'Settings');
+
+const initialPageReads = [
+  '/anomaly/api/stats',
+  '/anomaly/api/anomalies?latest=200',
+  '/anomaly/api/network-graph',
+  '/honey/api/honeypots',
+  '/api/policies',
+  '/api/acks',
+  '/anomaly/api/silents',
+  '/audit/api/audit/current',
+  '/scanner/results',
+];
 
 function AuthedShell() {
   const { me, role } = usePerms();
   useEffect(() => startForensicsPrefetch(), []);
-  useEffect(() => startPageReads(initialPageReads), [me?.id, role]);
+  useEffect(() => startPageReads(initialPageReads, {}, pageModules), [me?.id, role]);
 
   return (
     <BridgeProvider>
@@ -51,6 +88,7 @@ function AuthedShell() {
           <div className="layout">
             <Sidebar />
             <main className="main">
+              <Suspense fallback={<div>Loading…</div>}>
               <Routes>
                 <Route path="/"            element={<Dashboard />} />
                 <Route path="/violations"  element={<Violations />} />
@@ -74,6 +112,7 @@ function AuthedShell() {
                 <Route path="/profile"     element={<MyProfile />} />
                 <Route path="*"            element={<Navigate to="/" replace />} />
               </Routes>
+              </Suspense>
             </main>
           </div>
           <ToastStack />

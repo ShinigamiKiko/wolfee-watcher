@@ -111,13 +111,12 @@ type Consumer struct {
 	lastRecordAt  atomic.Int64
 	heartbeatOnce sync.Once
 
-	memfdMu   sync.Mutex
-	memfdSeen map[string]memfdState
-	dedupMu   sync.Mutex
-	dedupSeen map[string]time.Time
-	debugLogs bool
-	ctx       context.Context
-	notifier  Notifier
+	memfdMu    sync.Mutex
+	memfdSeen  map[string]memfdState
+	wakeOutbox chan struct{}
+	debugLogs  bool
+	ctx        context.Context
+	notifier   Notifier
 }
 
 func (c *Consumer) SetNotifier(n Notifier) { c.notifier = n }
@@ -158,18 +157,18 @@ func New(ctx context.Context, brokers []string, topic string, pool *pgxpool.Pool
 		"topic", topic)
 
 	c := &Consumer{
-		kafka:     kafkaClient,
-		pool:      pool,
-		bcast:     bcast,
-		base:      base,
-		check:     chk,
-		recon:     recon.New(),
-		enrich:    enr,
-		fwd:       alertspkg.NewForwarder(),
-		memfdSeen: make(map[string]memfdState),
-		dedupSeen: make(map[string]time.Time),
-		debugLogs: envBool("ANOMALY_DEBUG_LOGS", false),
-		ctx:       ctx,
+		kafka:      kafkaClient,
+		pool:       pool,
+		bcast:      bcast,
+		base:       base,
+		check:      chk,
+		recon:      recon.New(),
+		enrich:     enr,
+		fwd:        alertspkg.NewForwarder(),
+		memfdSeen:  make(map[string]memfdState),
+		wakeOutbox: make(chan struct{}, 1),
+		debugLogs:  envBool("ANOMALY_DEBUG_LOGS", false),
+		ctx:        ctx,
 	}
 	go c.cleanupMemfd()
 	go c.runOutbox(ctx)
@@ -243,6 +242,22 @@ func (c *Consumer) Run(ctx context.Context) error {
 			case <-time.After(time.Second):
 			}
 		}
+		var pending []pendingAnomaly
+		flush := func() {
+			for len(pending) > 0 && ctx.Err() == nil {
+				if err := c.emitBatch(ctx, pending); err == nil {
+					pending = pending[:0]
+					return
+				} else {
+					slog.Error("anomaly_batch_retry", "error", err)
+				}
+				select {
+				case <-ctx.Done():
+					return
+				case <-time.After(time.Second):
+				}
+			}
+		}
 		runtimewire.Each(fetches, func(r *kgo.Record) {
 			c.processed.Add(1)
 			c.lastRecordAt.Store(time.Now().UnixNano())
@@ -254,7 +269,10 @@ func (c *Consumer) Run(ctx context.Context) error {
 					if err == nil {
 						if ruleID != "" {
 							a.PolicyID = ruleID
-							err = c.emit(ctx, a, extID)
+							pending = append(pending, pendingAnomaly{a, extID})
+							if len(pending) >= 128 {
+								flush()
+							}
 						} else {
 							a.ID = extID
 							var data []byte
@@ -280,6 +298,7 @@ func (c *Consumer) Run(ctx context.Context) error {
 				}
 			}
 		})
+		flush()
 		if ctx.Err() != nil {
 			c.kafka.AllowRebalance()
 			return ctx.Err()
@@ -296,12 +315,11 @@ func (c *Consumer) Stats() (processed, anomalies int64) {
 }
 
 func sourceIdentity(r *kgo.Record) string {
-	sum := sha256.Sum256(r.Value)
 	var event struct {
 		ID string `json:"id"`
 	}
 	if json.Unmarshal(r.Value, &event) == nil && event.ID != "" {
 		return r.Topic + ":" + event.ID
 	}
-	return fmt.Sprintf("%s:%x", r.Topic, sum[:])
+	return fmt.Sprintf("%s:%x", r.Topic, sha256.Sum256(r.Value))
 }

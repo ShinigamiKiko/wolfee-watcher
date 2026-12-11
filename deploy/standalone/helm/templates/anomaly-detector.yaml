@@ -1,4 +1,5 @@
 {{- if .Values.anomalyDetector.enabled }}
+{{- $edge := .Values.ui.agentEdge | default dict }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -21,9 +22,11 @@ spec:
       securityContext:
         runAsNonRoot: true
         runAsUser: 65534
+      {{- if not $edge.enabled }}
       initContainers:
         {{- include "kvisior.deliveryInit" . | nindent 8 }}
         {{- include "kvisior.waitForSchema" (dict "ctx" . "creds" .Values.postgres.serviceCredentials.anomaly) | nindent 8 }}
+      {{- end }}
       containers:
         - name: detector
           image: "{{ include "kvisior.image" .Values.anomalyDetector.image }}"
@@ -32,6 +35,21 @@ spec:
             - containerPort: 8080
               name: https
               protocol: TCP
+          {{- if $edge.enabled }}
+          volumeMounts:
+            - {name: ca, mountPath: /etc/edge-ca, readOnly: true}
+          env:
+            - {name: KVISIOR_ADDR, value: ":8080"}
+            - {name: CLUSTER_ID, value: {{ $edge.cluster | quote }}}
+            - {name: KVISIOR_ANOMALY_READER_URL, value: {{ $edge.hubURL | quote }}}
+            - {name: KVISIOR_HUB_CA, value: /etc/edge-ca/ca.crt}
+            - {name: CERT_SERVER_ADDR, value: {{ $edge.certServer | quote }}}
+            - {name: MTLS_CA_FILE, value: /etc/edge-ca/internal.crt}
+            - {name: MTLS_REQUIRED, value: "true"}
+            - name: KVISIOR_ANOMALY_READER_KEY
+              valueFrom:
+                secretKeyRef: {name: kvisior-anomaly-reader, key: reader-key}
+          {{- else }}
           volumeMounts:
             - name: delivery
               mountPath: /var/lib/wolfee-delivery
@@ -60,6 +78,7 @@ spec:
               value: "http://kvisior-ui.{{ include "kvisior.namespace" . }}.svc.cluster.local:80"
             - name: INTERNAL_PUSH_SECRET
               value: {{ .Values.global.internalPushSecret | quote }}
+          {{- end }}
           readinessProbe:
             httpGet:
               path: /health
@@ -84,9 +103,14 @@ spec:
             capabilities:
               drop: ["ALL"]
       volumes:
+        {{- if $edge.enabled }}
+        - name: ca
+          configMap: {name: {{ $edge.caConfigMap | quote }}}
+        {{- else }}
         - name: delivery
           persistentVolumeClaim:
             claimName: delivery-anomaly-detector
+        {{- end }}
 ---
 apiVersion: v1
 kind: Service

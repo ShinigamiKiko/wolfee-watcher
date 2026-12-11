@@ -105,14 +105,6 @@ export function SyscallDetail({ v, onClose, onFp, onResolve, getMatchedRules, ru
               ]}
             />
           </DetailSection>
-          <DetailSection title="Time">
-            <KV
-              items={[
-                ['First seen', v.firstSeen],
-                ['Last seen', v.lastSeen],
-              ]}
-            />
-          </DetailSection>
         </>
       )}
 

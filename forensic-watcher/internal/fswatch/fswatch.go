@@ -6,10 +6,13 @@ import (
 	"fmt"
 	"hash/crc32"
 	"log/slog"
+	"os"
+	"strconv"
 	"sync"
 	"time"
 
 	"k8s.io/client-go/kubernetes"
+	"k8s.io/client-go/tools/cache"
 )
 
 const (
@@ -56,6 +59,8 @@ type FileMetadata struct {
 }
 
 type Watcher struct {
+	nodePods       cache.SharedIndexInformer
+	fileLimit      int
 	nodeName       string
 	containerdRoot string
 	central        *CentralClient
@@ -82,6 +87,8 @@ type watchState struct {
 
 func New(nodeName, containerdRoot string, central *CentralClient, client kubernetes.Interface) *Watcher {
 	return &Watcher{
+		nodePods:       newNodePodCache(client, nodeName),
+		fileLimit:      configuredFileLimit(),
 		nodeName:       nodeName,
 		containerdRoot: containerdRoot,
 		central:        central,
@@ -92,6 +99,9 @@ func New(nodeName, containerdRoot string, central *CentralClient, client kuberne
 }
 
 func (w *Watcher) Run(ctx context.Context) {
+	if w.nodePods != nil {
+		go w.nodePods.Run(ctx.Done())
+	}
 	slog.Info("watcher_started", "component", "forensic-watcher/fswatch", "node", w.nodeName, "poll", pollInterval)
 	ticker := time.NewTicker(pollInterval)
 	defer ticker.Stop()
@@ -271,4 +281,18 @@ func (w *Watcher) GetUpperDir(ns, pod string) (string, error) {
 		return "", fmt.Errorf("not watching %s/%s", ns, pod)
 	}
 	return s.upperDir, nil
+}
+
+func configuredFileLimit() int {
+	n, err := strconv.Atoi(os.Getenv("FORENSIC_MAX_FILES_PER_DIFF"))
+	if err != nil || n <= 0 {
+		return maxFilesPerDiff
+	}
+	return n
+}
+func (w *Watcher) snapshotLimit() int {
+	if w.fileLimit > 0 {
+		return w.fileLimit
+	}
+	return maxFilesPerDiff
 }

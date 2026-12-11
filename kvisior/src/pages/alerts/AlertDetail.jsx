@@ -1,6 +1,6 @@
 import { kindMeta } from './eventFormat';
 import { fmtPorts } from './eventFormat';
-import { DetailRow } from './AlertsUi';
+import { DetailRow, RowActions } from './AlertsUi';
 import { Icon } from '../../components/Icon';
 
 function shortHash(s) {
@@ -26,7 +26,7 @@ function ipOrDash(ip) {
   return ip && ip !== '0.0.0.0' ? ip : '—';
 }
 
-export function AlertDetail({ selected, bucketsOpen, setSelected }) {
+export function AlertDetail({ selected, bucketsOpen, setSelected, onAck, onFp, onDelete }) {
   if (!selected || bucketsOpen) return null;
   return (
     <div className="al-detail">
@@ -38,6 +38,23 @@ export function AlertDetail({ selected, bucketsOpen, setSelected }) {
       </div>
 
       <div className="al-detail-body">
+        {selected.occurrences > 1 && (
+          <section className="al-section">
+            <DetailRow label="Occurrences" val={selected.occurrences} />
+            <DetailRow label="First seen" val={new Date(selected.ts).toLocaleString()} />
+            <DetailRow label="Last seen" val={new Date(selected.last_seen).toLocaleString()} />
+            {selected.members?.length > 1 && (
+              <details>
+                <summary>Individual events</summary>
+                {selected.members.map(e => (
+                  <button key={e.id} onClick={() => setSelected(e)}>
+                    #{e.id} · {new Date(e.ts).toLocaleTimeString()} {e.dst_port || ''}
+                  </button>
+                ))}
+              </details>
+            )}
+          </section>
+        )}
         {selected._isDigest ? (
           <>
             <section className="al-section">
@@ -83,6 +100,7 @@ export function AlertDetail({ selected, bucketsOpen, setSelected }) {
             })()}
             <section className="al-section">
               <div className="al-section-title">Event</div>
+              {!selected.members && <RowActions ev={selected} onAck={onAck} onFp={onFp} onDelete={onDelete} />}
               <DetailRow label="ID" val={selected.id} mono />
               <DetailRow label="Timestamp" val={new Date(selected.ts).toLocaleString()} />
               <DetailRow label="Kind" val={selected.kind} mono />
@@ -150,6 +168,7 @@ export function AlertDetail({ selected, bucketsOpen, setSelected }) {
 
             <section className="al-section">
               <div className="al-section-title">Event</div>
+              {!selected.members && <RowActions ev={selected} onAck={onAck} onFp={onFp} onDelete={onDelete} />}
               <DetailRow label="ID" val={selected.id} mono />
               <DetailRow label="Timestamp" val={new Date(selected.ts).toLocaleString()} />
               <DetailRow label="Kind" val={selected.kind} mono />

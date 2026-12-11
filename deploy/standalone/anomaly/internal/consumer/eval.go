@@ -255,7 +255,7 @@ func (c *Consumer) evalBind(ev map[string]interface{}, base *AnomalyEvent) []*An
 	if port == 0 {
 		return nil
 	}
-	if label, bad := suspiciousBindPorts()[port]; bad {
+	if label, bad := suspiciousBindPorts[port]; bad {
 		a := clone(base)
 		a.Kind = KindSuspiciousBind
 		a.DstIP = extractIP(ev)
@@ -267,19 +267,17 @@ func (c *Consumer) evalBind(ev map[string]interface{}, base *AnomalyEvent) []*An
 	return nil
 }
 
-func suspiciousBindPorts() map[uint32]string {
-	return map[uint32]string{
-		4444:  "metasploit-default",
-		4445:  "metasploit-alt",
-		1337:  "c2-common",
-		31337: "elite-c2",
-		9001:  "tor",
-		9050:  "tor-socks",
-		6666:  "irc-c2",
-		6667:  "irc",
-		7777:  "c2-common",
-		8888:  "c2-common",
-	}
+var suspiciousBindPorts = map[uint32]string{
+	4444:  "metasploit-default",
+	4445:  "metasploit-alt",
+	1337:  "c2-common",
+	31337: "elite-c2",
+	9001:  "tor",
+	9050:  "tor-socks",
+	6666:  "irc-c2",
+	6667:  "irc",
+	7777:  "c2-common",
+	8888:  "c2-common",
 }
 
 func (c *Consumer) evalAccept(ev map[string]interface{}, base *AnomalyEvent) []*AnomalyEvent {

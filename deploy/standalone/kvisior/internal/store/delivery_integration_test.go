@@ -56,7 +56,10 @@ func TestDeliveryPersistenceIntegration(t *testing.T) {
 	if err := pool.QueryRow(ctx, `SELECT count(*) FROM runtime_events WHERE data->>'id'=$1`, "integration-"+stamp).Scan(&count); err != nil || count != 1 {
 		t.Fatalf("runtime retry count=%d: %v", count, err)
 	}
-	alert := IncomingAlert{DeliveryID: "integration-" + stamp, Source: "test", DetType: "test", Data: raw}
+	ruleID := "delivery-rule-"+stamp
+	if _, err := pool.Exec(ctx, `INSERT INTO runtime_policies(id,data) VALUES($1,'{"enabled":true}')`,ruleID); err != nil { t.Fatal(err) }
+	defer pool.Exec(ctx,`DELETE FROM runtime_policies WHERE id=$1`,ruleID)
+	alert := IncomingAlert{RuleID:ruleID,DeliveryID: "integration-" + stamp, Source: "test", DetType: "test", Data: raw}
 	for i := 0; i < 2; i++ {
 		if err := s.InsertAlerts(ctx, []IncomingAlert{alert}); err != nil {
 			t.Fatal(err)

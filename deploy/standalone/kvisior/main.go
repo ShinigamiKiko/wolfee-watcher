@@ -4,10 +4,8 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
-	"embed"
 	"encoding/json"
 	"errors"
-	"io/fs"
 	"log"
 	"net/http"
 	"os"
@@ -38,9 +36,6 @@ import (
 	"github.com/wolfee-watcher/pkg/mtls"
 	"google.golang.org/grpc/credentials"
 )
-
-//go:embed all:dist
-var uiFiles embed.FS
 
 type backend struct {
 	prefix  string
@@ -184,16 +179,6 @@ func main() {
 		log.Printf("[kvisior] POSTGRES_DSN not set вЂ” /api/* proxied to tracee-bridge")
 	}
 
-	secureCookie := os.Getenv("KVISIOR_SECURE_COOKIE") == "true"
-	var authMgr *auth.Manager
-	if pgPool != nil {
-		authMgr = auth.New(accounts.NewStore(pgPool), secureCookie)
-	} else {
-
-		authMgr = auth.New(nil, secureCookie)
-	}
-	authMgr.StartSessionPurge(ctx)
-
 	agg := collector.New(
 		evHub,
 		mkBkCl(), mkBkCl(),
@@ -273,6 +258,36 @@ func main() {
 	mux.HandleFunc("/internal/pull/integration", pushWrap(pushH.HandleIntegrationPull))
 	log.Printf("[kvisior] push endpoints: /internal/push/{events,audit,sensor,anomaly,honeypot,scan,audit-run,histories,scanner-state,forensic,forensic-watch,logs,snapshot-cache}, /internal/pull/{scanner-state,forensic,alert-rules,logs,log-cursors,snapshot-cache} (secret=%v)", os.Getenv("INTERNAL_PUSH_SECRET") != "")
 
+	internalSecret := os.Getenv("INTERNAL_PUSH_SECRET")
+	alertLog := internalPushAuth(internalSecret)(makeAlertLogHandler(st))
+	mux.Handle("/internal/alert-log", alertLog)
+	auditMux.Handle("/internal/alert-log", alertLog)
+	if internalSecret != "" {
+		log.Printf("[kvisior] alert-log endpoint: POST /internal/alert-log (auth via X-Internal-Push-Secret)")
+	} else {
+		log.Printf("[kvisior] !!! SECURITY: INTERNAL_PUSH_SECRET unset вЂ” /internal/push/* and " +
+			"/internal/alert-log will reject all requests (fail closed). Set INTERNAL_PUSH_SECRET to enable ingestion.")
+	}
+
+	mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Write([]byte(`{"status":"ok","service":"kvisior"}`))
+	})
+
+	if intakeOnly {
+		runReceivers(addr, auditAddr, receiverTLS, mux, auditMux)
+		return
+	}
+	secureCookie := os.Getenv("KVISIOR_SECURE_COOKIE") == "true"
+	var authMgr *auth.Manager
+	if pgPool != nil {
+		authMgr = auth.New(accounts.NewStore(pgPool), secureCookie)
+	} else {
+
+		authMgr = auth.New(nil, secureCookie)
+	}
+	authMgr.StartSessionPurge(ctx)
+
 	var summaryCache *forensicSummaryCache
 	if st != nil {
 		summaryCache = newForensicSummaryCache(st, 30*time.Second)
@@ -280,6 +295,29 @@ func main() {
 	}
 	mux.Handle("/v1/stream", authMgr.RequireAuth(evHub))
 	mux.Handle("/v1/events", authMgr.RequireAuth(journalEventsHandler(st)))
+	mux.Handle("/v1/forensics/watch", authMgr.RequireAuth(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			http.Error(w, "GET only", 405)
+			return
+		}
+		q := r.URL.Query()
+		if q.Get("ns") == "" || q.Get("pod") == "" {
+			http.Error(w, "ns and pod required", 400)
+			return
+		}
+		if st == nil {
+			http.Error(w, "storage unavailable", 503)
+			return
+		}
+		active, err := st.WatchActive(r.Context(), q.Get("ns"), q.Get("pod"))
+		if err != nil {
+			http.Error(w, "watch unavailable", 503)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(map[string]bool{"active": active})
+	})))
+	mux.Handle("GET /v1/forensics/pod-stats", authMgr.RequireAuth(podStatsHandler(st)))
 	mux.Handle("/v1/forensics/summary", authMgr.RequireAuth(forensicSummaryHandler(summaryCache)))
 	mux.Handle("/v1/forensics/events", authMgr.RequireAuth(forensicEventsHandler(st)))
 	mux.Handle("/v1/forensics/anomaly-summary", authMgr.RequireAuth(forensicAnomalySummaryHandler(st)))
@@ -536,17 +574,6 @@ func main() {
 	mux.Handle("/api/tokens", adminMut(authMgr.HandleTokens))
 	mux.Handle("/api/tokens/", adminMut(authMgr.HandleTokenItem))
 
-	internalSecret := os.Getenv("INTERNAL_PUSH_SECRET")
-	alertLog := internalPushAuth(internalSecret)(makeAlertLogHandler(st))
-	mux.Handle("/internal/alert-log", alertLog)
-	auditMux.Handle("/internal/alert-log", alertLog)
-	if internalSecret != "" {
-		log.Printf("[kvisior] alert-log endpoint: POST /internal/alert-log (auth via X-Internal-Push-Secret)")
-	} else {
-		log.Printf("[kvisior] !!! SECURITY: INTERNAL_PUSH_SECRET unset вЂ” /internal/push/* and " +
-			"/internal/alert-log will reject all requests (fail closed). Set INTERNAL_PUSH_SECRET to enable ingestion.")
-	}
-
 	if st != nil {
 		apihandler.New(st).Register(mux, func(h http.Handler) http.Handler {
 			return authMgr.RequireAuth(mutationsRequireAdmin(h))
@@ -566,33 +593,11 @@ func main() {
 
 	registerBackendProxies(mux, scheme, baseTransport, authMgr)
 
-	mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		w.Write([]byte(`{"status":"ok","service":"kvisior"}`))
-	})
+	registerStaticUI(mux)
+	runReceivers(addr, auditAddr, receiverTLS, mux, auditMux)
+}
 
-	distFS, err := fs.Sub(uiFiles, "dist")
-	if err != nil {
-		log.Fatalf("[kvisior] embed dist: %v", err)
-	}
-	fileServer := http.FileServer(http.FS(distFS))
-
-	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
-		path := strings.TrimPrefix(r.URL.Path, "/")
-		if path != "" {
-			if _, err := fs.Stat(distFS, path); err == nil {
-				fileServer.ServeHTTP(w, r)
-				return
-			}
-		}
-		w.Header().Set("Cache-Control", "no-store, no-cache")
-		w.Header().Set("Content-Security-Policy", "frame-ancestors 'self'")
-		w.Header().Set("X-Frame-Options", "sameorigin")
-		w.Header().Set("X-Content-Type-Options", "nosniff")
-		w.Header().Set("X-XSS-Protection", "1; mode=block")
-		http.ServeFileFS(w, r, distFS, "index.html")
-	})
-
+func runReceivers(addr, auditAddr string, receiverTLS *tls.Config, mux, auditMux *http.ServeMux) {
 	if auditAddr != "" {
 		if receiverTLS == nil {
 			log.Fatal("[kvisior] audit HTTPS requires a serving certificate")
@@ -617,7 +622,7 @@ func main() {
 	}
 
 	log.Printf("[kvisior] listening on %s", addr)
-	if err := http.ListenAndServe(addr, mux); err != nil {
+	if err := http.ListenAndServe(addr, compressResponses(mux)); err != nil {
 		log.Fatalf("[kvisior] %v", err)
 	}
 }

@@ -1,10 +1,12 @@
 package server
 
 import (
-	"encoding/json"
+	"compress/gzip"
 	"errors"
+	"io"
 	"log/slog"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/twmb/franz-go/pkg/kerr"
@@ -38,7 +40,22 @@ func (s *Server) handleTracee(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "bridge is busy", http.StatusServiceUnavailable)
 		return
 	}
-	events, err := payload.ParseTraceePayloadStream(r.Body, 16<<20)
+	var body io.Reader = r.Body
+	switch strings.ToLower(r.Header.Get("Content-Encoding")) {
+	case "", "identity":
+	case "gzip":
+		zr, err := gzip.NewReader(http.MaxBytesReader(w, r.Body, (16<<20)+65536))
+		if err != nil {
+			http.Error(w, "invalid gzip", http.StatusBadRequest)
+			return
+		}
+		defer zr.Close()
+		body = zr
+	default:
+		http.Error(w, "unsupported content encoding", http.StatusUnsupportedMediaType)
+		return
+	}
+	events, err := payload.ParseTraceePayloadStream(body, 16<<20)
 	if err != nil {
 		slog.Warn("tracee_payload_parse_failed",
 			"component", "tracee-bridge/ingest",
@@ -76,11 +93,6 @@ func (s *Server) handleTracee(w http.ResponseWriter, r *http.Request) {
 			hostTID:  te.HostThreadID,
 		}
 		s.enrich(item)
-		raw, err := json.Marshal(ui)
-		if err != nil || len(raw) > 9_000_000 {
-			http.Error(w, "event too large", http.StatusRequestEntityTooLarge)
-			return
-		}
 		batch = append(batch, ui)
 	}
 	if len(batch) > 0 {

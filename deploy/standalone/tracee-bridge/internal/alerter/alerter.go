@@ -5,7 +5,10 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
+	"io"
 	"log"
+	"net/http"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -44,10 +47,20 @@ func New(ctx context.Context, pool *pgxpool.Pool) *Alerter {
 		dedup: make(map[string]time.Time),
 	}
 
-	a.fwd.OnDeliveryFailed(a.persistBatch)
+	if pool != nil {
+		a.fwd.OnDeliveryFailed(a.persistBatch)
+	}
 	a.send = a.fwd.Send
 	if pool == nil {
-		return a
+		if os.Getenv("KVISIOR_EDGE_ALERTS") != "true" {
+			return a
+		}
+		a.send = func(alert alertspkg.AlertLog) error {
+			if !a.fwd.Deliver(ctx, []alertspkg.AlertLog{alert}) {
+				return fmt.Errorf("edge did not acknowledge alert")
+			}
+			return nil
+		}
 	}
 	go func() {
 		if err := a.refresh(ctx); err != nil {
@@ -197,6 +210,44 @@ func (a *Alerter) refreshLoop(ctx context.Context) {
 func (a *Alerter) refresh(ctx context.Context) error {
 	loadCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
+	if a.pool == nil {
+		req, err := http.NewRequestWithContext(loadCtx, http.MethodGet, strings.TrimRight(os.Getenv("KVISIOR_URL"), "/")+"/internal/pull/alert-rules?detType=bridge-runtime", nil)
+		if err != nil {
+			return err
+		}
+		req.Header.Set("X-Internal-Push-Secret", os.Getenv("INTERNAL_PUSH_SECRET"))
+		res, err := http.DefaultClient.Do(req)
+		if err != nil {
+			return err
+		}
+		defer res.Body.Close()
+		if res.StatusCode != 200 {
+			return fmt.Errorf("rule fetch returned %d", res.StatusCode)
+		}
+		var body struct {
+			Policies []json.RawMessage `json:"policies"`
+		}
+		if err := json.NewDecoder(io.LimitReader(res.Body, 16<<20)).Decode(&body); err != nil {
+			return err
+		}
+		var fresh []matcher.Rule
+		for _, raw := range body.Policies {
+			var r matcher.Rule
+			var times struct {
+				ActiveFrom time.Time `json:"activeFrom"`
+			}
+			if err := json.Unmarshal(raw, &r); err != nil {
+				return err
+			}
+			if err := json.Unmarshal(raw, &times); err != nil || times.ActiveFrom.IsZero() {
+				return fmt.Errorf("runtime rule lacks activation time")
+			}
+			r.ActiveFrom = times.ActiveFrom
+			fresh = append(fresh, r)
+		}
+		a.install(fresh)
+		return nil
+	}
 	rows, err := a.pool.Query(loadCtx, `
 		SELECT data, COALESCE(active_from,updated_at) FROM runtime_policies
 		WHERE alert_only = TRUE
@@ -223,6 +274,11 @@ func (a *Alerter) refresh(ctx context.Context) error {
 	if err := rows.Err(); err != nil {
 		return err
 	}
+	a.install(fresh)
+	return nil
+}
+
+func (a *Alerter) install(fresh []matcher.Rule) {
 	a.mu.Lock()
 	prevCount := len(a.rules)
 	a.rules = fresh
@@ -231,7 +287,6 @@ func (a *Alerter) refresh(ctx context.Context) error {
 	if prevCount != len(fresh) {
 		log.Printf("[alerter] rule set changed: %d → %d alertOnly rule(s)", prevCount, len(fresh))
 	}
-	return nil
 }
 
 func (a *Alerter) dedupSweepLoop(ctx context.Context) {

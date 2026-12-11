@@ -178,7 +178,7 @@ func (h *Hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			if want != "" && want != "*" && e.Cluster != "" && e.Cluster != want {
 				continue
 			}
-			b, _ := json.Marshal(e)
+			b, _ := json.Marshal(streamEvent(e, r.URL.Query().Get("snapshot") == "ref"))
 			if _, err := io.WriteString(w, "data: "+string(b)+"\n\n"); err != nil {
 				return
 			}
@@ -192,4 +192,12 @@ func (h *Hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+}
+
+func streamEvent(e Event, refs bool) Event {
+	if refs && e.Type == "sensor_snapshot" {
+		e.Type = "sensor_snapshot_ref"
+		e.Data = json.RawMessage(`{}`)
+	}
+	return e
 }

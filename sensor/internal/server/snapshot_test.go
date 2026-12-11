@@ -118,3 +118,26 @@ func TestSnapshotEncodingNegotiation(t *testing.T) {
 		}
 	}
 }
+
+func TestIdenticalSnapshotRetriesFailedPersistence(t *testing.T) {
+	var attempts atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if attempts.Add(1) == 1 {
+			http.Error(w, "unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer upstream.Close()
+	t.Setenv("KVISIOR_URL", upstream.URL)
+	server := New(context.Background(), "", nil, logstore.New(central.New(), nil), nil)
+	now := time.Now()
+	server.SetSnapshot(&collector.Snapshot{CollectedAt: now})
+	tag := server.snapETag
+	for i := 1; i <= 2; i++ {
+		server.SetSnapshot(&collector.Snapshot{CollectedAt: now.Add(time.Duration(i) * time.Minute)})
+	}
+	if attempts.Load() != 2 || tag != server.snapETag || server.persistedETag != tag {
+		t.Fatalf("attempts=%d local=%s persisted=%s", attempts.Load(), server.snapETag, server.persistedETag)
+	}
+}

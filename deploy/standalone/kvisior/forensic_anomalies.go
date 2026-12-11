@@ -11,6 +11,10 @@ import (
 )
 
 func forensicAnomalySummaryHandler(st *store.Store) http.HandlerFunc {
+	var cache *summaryCache[store.AnomalySummary]
+	if st != nil {
+		cache = &summaryCache[store.AnomalySummary]{read: st.AnomalySummaries, ttl: 30 * time.Second}
+	}
 	return func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet {
 			http.Error(w, "GET only", http.StatusMethodNotAllowed)
@@ -20,7 +24,7 @@ func forensicAnomalySummaryHandler(st *store.Store) http.HandlerFunc {
 			http.Error(w, "persistent storage unavailable", http.StatusServiceUnavailable)
 			return
 		}
-		items, err := st.AnomalySummaries(r.Context())
+		items, err := cache.Get(r.Context())
 		if err != nil {
 			http.Error(w, "anomaly summary unavailable", http.StatusServiceUnavailable)
 			return

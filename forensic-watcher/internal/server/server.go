@@ -422,7 +422,7 @@ func walkArchive(ctx context.Context, root *os.Root, tw *tar.Writer) error {
 }
 
 func streamTar(ctx context.Context, w io.Writer, root *os.Root) error {
-	gz := gzip.NewWriter(w)
+	gz, _ := gzip.NewWriterLevel(w, gzip.BestSpeed)
 	tw := tar.NewWriter(gz)
 	if err := walkArchive(ctx, root, tw); err != nil {
 		return err

@@ -1,6 +1,6 @@
 export function createStreamRequest(pathname, cursors) {
   const mode = pathname === '/forensics' ? 'sensor' : 'full';
-  const params = new URLSearchParams();
+  const params = new URLSearchParams({ snapshot: 'ref' });
   const cursor = cursors[mode] || '';
   if (cursor) params.set('since', cursor);
   if (mode === 'sensor') {

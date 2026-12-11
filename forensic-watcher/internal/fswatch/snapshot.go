@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
@@ -32,6 +33,7 @@ func (w *Watcher) snapDir(dir string, prev map[string]FileEntry) (map[string]Fil
 	}
 	defer root.Close()
 	out := make(map[string]FileEntry)
+	truncated := false
 	err = fs.WalkDir(root.FS(), ".", func(name string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
@@ -39,8 +41,9 @@ func (w *Watcher) snapDir(dir string, prev map[string]FileEntry) (map[string]Fil
 		if name == "." {
 			return nil
 		}
-		if len(out) >= maxFilesPerDiff {
-			return fmt.Errorf("snapshot exceeds %d entries", maxFilesPerDiff)
+		if len(out) >= w.snapshotLimit() {
+			truncated = true
+			return fs.SkipAll
 		}
 		rel := "/" + name
 		base := filepath.Base(rel)
@@ -94,8 +97,14 @@ func (w *Watcher) snapDir(dir string, prev map[string]FileEntry) (map[string]Fil
 	if err != nil {
 		return nil, err
 	}
-	if len(out) > maxFilesPerDiff {
-		return nil, fmt.Errorf("snapshot exceeds %d entries", maxFilesPerDiff)
+	if truncated {
+		slog.Warn("snapshot_truncated", "dir", dir, "entries", len(out))
+		// Unknown paths may still exist beyond the scan boundary.
+		for path, old := range prev {
+			if _, seen := out[path]; !seen {
+				out[path] = old
+			}
+		}
 	}
 	return out, nil
 }

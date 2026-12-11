@@ -12,7 +12,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-const DefaultObservationPeriod = 10 * 24 * time.Hour
+const DefaultObservationPeriod = 24 * time.Hour
 
 type EntityType string
 

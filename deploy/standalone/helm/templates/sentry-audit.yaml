@@ -71,11 +71,11 @@ spec:
             - name: MTLS_REQUIRED
               value: {{ .Values.global.mtlsRequired | quote }}
             - name: KVISIOR_URL
-              value: "https://kvisior-ui:8443"
+              value: {{ ternary "https://kvisior:8443" "https://kvisior-ui:8443" ((.Values.ui.agentEdge | default dict).enabled | default false) | quote }}
             - name: KVISIOR_CA_FILE
               value: /etc/kvisior-ca/ca.crt
             - name: KVISIOR_PUSH_URL
-              value: "https://kvisior-ui:8443"
+              value: {{ ternary "https://kvisior:8443" "https://kvisior-ui:8443" ((.Values.ui.agentEdge | default dict).enabled | default false) | quote }}
             - name: INTERNAL_PUSH_SECRET
               value: {{ .Values.global.internalPushSecret | quote }}
           readinessProbe:

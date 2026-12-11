@@ -1,3 +1,5 @@
+import { useMemo } from 'react';
+import { groupAnomalies } from './alerts/groupAnomalies.mjs';
 import { useNavigate } from 'react-router-dom';
 import { useBridge } from '../context/BridgeContext';
 import { useScanner } from '../context/ScannerContext';
@@ -60,6 +62,7 @@ function HealthTile({ label, icon, value, ready, total, hint }) {
 
 export function Dashboard() {
   const { violations, auditViolations, anomalyEvents, connected, stats, components, kafkaStats } = useBridge();
+  const anomalyCount = useMemo(() => groupAnomalies(anomalyEvents).length, [anomalyEvents]);
   const { summary, results, agentOnline } = useScanner();
   const { nodes, pods, namespaces, sensorOnline, lastUpdated } = useSensor();
   const navigate = useNavigate();
@@ -143,7 +146,7 @@ export function Dashboard() {
               label="Anomalies"
               icon="alerts"
               tone="warning"
-              value={num(anomalyEvents?.length)}
+              value={num(anomalyCount)}
               sub="behaviour deviations"
               onClick={() => navigate('/alerts')}
             />

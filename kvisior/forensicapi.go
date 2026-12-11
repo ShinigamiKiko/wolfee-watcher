@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/wolfee-watcher/kvisior/internal/clusterctx"
+	"github.com/wolfee-watcher/kvisior/internal/podwatch"
 	"github.com/wolfee-watcher/kvisior/internal/store"
 )
 
@@ -86,12 +87,21 @@ type forensicWatch interface {
 	GetEvents(string, string, string, string) []json.RawMessage
 }
 
-func registerForensicRoutes(mux *http.ServeMux, st *store.Store, watches forensicWatch, authed func(http.Handler) http.Handler, fed *federation) {
+func registerForensicRoutes(mux *http.ServeMux, st *store.Store, localWatches forensicWatch, authed func(http.Handler) http.Handler, fed *federation, clusters map[string]bool, edgeWatches map[string]*podwatch.Manager) {
+	route := func(h func(http.ResponseWriter, *http.Request, forensicWatch)) http.Handler {
+		return fed.queueRoute(clusters, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			watches := localWatches
+			if p := edgeWatches[clusterctx.ForRead(r)]; p != nil {
+				watches = p
+			}
+			h(w, r, watches)
+		}))
+	}
 	if st != nil {
 		registerForensicHistoryRoutes(mux, st, authed)
 	}
 
-	mux.Handle("/v1/pod-watch", authed(mutationsRequireAdmin(fed.routeFunc(func(w http.ResponseWriter, r *http.Request) {
+	mux.Handle("/v1/pod-watch", authed(mutationsRequireAdmin(route(func(w http.ResponseWriter, r *http.Request, watches forensicWatch) {
 		ns := r.URL.Query().Get("ns")
 		pod := r.URL.Query().Get("pod")
 		if ns == "" || pod == "" {
@@ -136,7 +146,7 @@ func registerForensicRoutes(mux *http.ServeMux, st *store.Store, watches forensi
 		}
 	}))))
 
-	mux.Handle("/v1/pod-syscall-events", authed(fed.routeFunc(func(w http.ResponseWriter, r *http.Request) {
+	mux.Handle("/v1/pod-syscall-events", authed(route(func(w http.ResponseWriter, r *http.Request, watches forensicWatch) {
 		ns := r.URL.Query().Get("ns")
 		pod := r.URL.Query().Get("pod")
 		podUID := r.URL.Query().Get("pod_uid")
@@ -197,6 +207,7 @@ func registerForensicHistoryRoutes(mux *http.ServeMux, st *store.Store, authed f
 		json.NewEncoder(w).Encode(map[string]any{"events": events, "total": len(events)})
 	})))
 
+	mux.Handle("GET /v1/forensics/pod-stats", authed(podStatsHandler(st)))
 	mux.Handle("/v1/forensic-summary", authed(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet {
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)

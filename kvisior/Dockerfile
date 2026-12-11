@@ -10,6 +10,7 @@ ARG VERSION=dev
 WORKDIR /repo
 COPY kvisior/ ./kvisior/
 COPY pkg/ ./pkg/
+COPY anomaly/ ./anomaly/
 COPY --from=ui /app/dist/ ./kvisior/dist/
 WORKDIR /repo/kvisior
 RUN CGO_ENABLED=0 GOOS=linux GOWORK=off go build -mod=mod -ldflags="-s -w -X main.buildVersion=${VERSION}" -o /kvisior .

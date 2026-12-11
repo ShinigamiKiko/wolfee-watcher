@@ -77,8 +77,7 @@ func New(ctx context.Context) *PodCache {
 		pc.mc = mc
 	}
 
-	pc.refresh()
-	watcher := cache.NewSharedIndexInformer(cache.NewListWatchFromClient(cs.CoreV1().RESTClient(), "pods", metav1.NamespaceAll, fields.Everything()), &corev1.Pod{}, 0, cache.Indexers{})
+	watcher := cache.NewSharedIndexInformer(cache.NewListWatchFromClient(cs.CoreV1().RESTClient(), "pods", metav1.NamespaceAll, fields.Everything()), &corev1.Pod{}, 8*time.Hour, cache.Indexers{})
 	_, _ = watcher.AddEventHandler(cache.ResourceEventHandlerFuncs{
 		AddFunc: func(obj interface{}) {
 			if pod, ok := obj.(*corev1.Pod); ok {
@@ -87,6 +86,15 @@ func New(ctx context.Context) *PodCache {
 		},
 		UpdateFunc: func(_, obj interface{}) {
 			if pod, ok := obj.(*corev1.Pod); ok {
+				pc.rememberPod(pod)
+			}
+		},
+		DeleteFunc: func(obj any) {
+			if tomb, ok := obj.(cache.DeletedFinalStateUnknown); ok {
+				obj = tomb.Obj
+			}
+			if pod, ok := obj.(*corev1.Pod); ok {
+				// Late runtime events may arrive after their pod was deleted.
 				pc.rememberPod(pod)
 			}
 		},
@@ -100,7 +108,7 @@ func New(ctx context.Context) *PodCache {
 			case <-ctx.Done():
 				return
 			case <-t.C:
-				pc.refresh()
+				pc.expire()
 			}
 		}
 	}()

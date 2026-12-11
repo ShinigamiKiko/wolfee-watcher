@@ -112,11 +112,50 @@ export function BridgeProvider({ children }) {
     let alive = true;
     let errorCount = 0;
 
+    let snapshotRequest;
+    let snapshotTag;
+    let snapshotRetry;
+    let snapshotChanged = false;
+    const loadSnapshot = async () => {
+      if (!alive) return;
+      if (snapshotRequest) {
+        snapshotChanged = true;
+        return;
+      }
+      clearTimeout(snapshotRetry);
+      const request = new AbortController();
+      snapshotRequest = request;
+      try {
+        const response = await apiFetch('/sensor/api/snapshot', {
+          credentials: 'same-origin',
+          signal: request.signal,
+          headers: snapshotTag ? { 'If-None-Match': snapshotTag } : {},
+        });
+        if (response.status === 304) return;
+        if (!response.ok) throw new Error(String(response.status));
+        const tag = response.headers.get('etag');
+        if (tag && tag === snapshotTag) return;
+        const data = await response.json();
+        if (alive && !request.signal.aborted) {
+          snapshotTag = tag;
+          setSnapshot(data);
+        }
+      } catch {
+        if (alive) snapshotRetry = setTimeout(loadSnapshot, 10000);
+      } finally {
+        snapshotRequest = null;
+        if (alive && snapshotChanged) {
+          snapshotChanged = false;
+          void loadSnapshot();
+        }
+      }
+    };
     const connect = () => {
       if (!alive) return;
-      es = new EventSource(sseUrl('/v1/stream'));
+      es = new EventSource(sseUrl('/v1/stream?snapshot=ref'));
 
       es.onopen = () => {
+        void loadSnapshot();
         setConnected(true);
         delay = 2_000;
         errorCount = 0;
@@ -215,6 +254,9 @@ export function BridgeProvider({ children }) {
             break;
           }
 
+          case 'sensor_snapshot_ref':
+            void loadSnapshot();
+            break;
           case 'sensor_snapshot':
             setSnapshot(data);
             break;
@@ -222,7 +264,13 @@ export function BridgeProvider({ children }) {
           case 'anomaly_event': {
             setAnomalyEvents(prev => {
               const key = eventKey(data);
-              if (key && prev.some(e => eventKey(e) === key)) return prev;
+              const index = key ? prev.findIndex(e => eventKey(e) === key) : -1;
+              if (index >= 0) {
+                if ((data.occurrences || 1) <= (prev[index].occurrences || 1)) return prev;
+                const updated = prev.slice();
+                updated[index] = data;
+                return updated;
+              }
               return [...prev, data].slice(-HISTORY_CAP);
             });
             break;
@@ -250,6 +298,8 @@ export function BridgeProvider({ children }) {
 
     connect();
     return () => {
+      clearTimeout(snapshotRetry);
+      snapshotRequest?.abort();
       alive = false;
       clearTimeout(retryTimer);
       es?.close();
@@ -358,10 +408,8 @@ export function BridgeProvider({ children }) {
 
   useEffect(() => {
     let alive = true;
-    fetchPaged(
-      (since, limit) => `/anomaly/api/anomalies?since=${since}&limit=${limit}`,
-      d => d?.events,
-    )
+    apiFetch('/anomaly/api/anomalies?latest=200', { credentials: 'same-origin' })
+      .then(async r => (r.ok ? (await r.json()).events || [] : []))
       .then(rows => {
         if (!alive) return;
         setAnomalyEvents(prev => {

@@ -2,7 +2,7 @@ package server
 
 import (
 	"encoding/json"
-	"github.com/wolfee-watcher/pkg/mtls"
+
 	"net/http"
 	"strconv"
 	"time"
@@ -11,11 +11,19 @@ import (
 func (s *Server) handleAnomalies(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	sinceID, limit := parseAnomalyQuery(r)
-	rows, err := s.pool.Query(r.Context(),
-		`SELECT id, data FROM anomaly_events
-		 WHERE cluster_id = $1 AND id > $2 AND silenced_at IS NULL ORDER BY id LIMIT $3`,
-		mtls.ClusterID(), sinceID, limit,
-	)
+	query := `SELECT id, data || jsonb_build_object('id',id::text) FROM anomaly_events
+		 WHERE cluster_id = $1 AND id > $2 AND silenced_at IS NULL ORDER BY id LIMIT $3`
+	args := []any{s.base.Cluster, sinceID, limit}
+	if raw := r.URL.Query().Get("latest"); raw != "" {
+		latest, err := strconv.Atoi(raw)
+		if err != nil || latest < 1 || latest > 1000 {
+			writeJSONError(w, http.StatusBadRequest, "latest must be between 1 and 1000")
+			return
+		}
+		query = `SELECT id,data || jsonb_build_object('id',id::text) FROM (SELECT id,data FROM anomaly_events WHERE cluster_id = $1 AND silenced_at IS NULL ORDER BY id DESC LIMIT $2) recent ORDER BY id`
+		args = []any{s.base.Cluster, latest}
+	}
+	rows, err := s.pool.Query(r.Context(), query, args...)
 	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
 		return
@@ -45,8 +53,8 @@ func parseAnomalyQuery(r *http.Request) (int64, int64) {
 func scanAnomalyEvents(rows interface {
 	Next() bool
 	Scan(dest ...any) error
-}) ([]map[string]any, string) {
-	events := []map[string]any{}
+}) ([]json.RawMessage, string) {
+	events := []json.RawMessage{}
 	var lastID string
 	for rows.Next() {
 		var id int64
@@ -54,14 +62,8 @@ func scanAnomalyEvents(rows interface {
 		if err := rows.Scan(&id, &data); err != nil {
 			continue
 		}
-		var ev map[string]any
-		if err := json.Unmarshal(data, &ev); err != nil {
-			continue
-		}
-		idStr := strconv.FormatInt(id, 10)
-		ev["id"] = idStr
-		events = append(events, ev)
-		lastID = idStr
+		events = append(events, json.RawMessage(data))
+		lastID = strconv.FormatInt(id, 10)
 	}
 	return events, lastID
 }
@@ -81,7 +83,7 @@ func (s *Server) handleAnomalyDelete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	tag, err := s.pool.Exec(r.Context(),
-		`DELETE FROM anomaly_events WHERE cluster_id = $1 AND id = $2`, mtls.ClusterID(), id)
+		`DELETE FROM anomaly_events WHERE cluster_id = $1 AND id = $2`, s.base.Cluster, id)
 	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
 		return
@@ -116,9 +118,9 @@ func (s *Server) handleAnomaliesSilent(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	_, limit := parseAnomalyQuery(r)
 	rows, err := s.pool.Query(r.Context(),
-		`SELECT id, data FROM anomaly_events
+		`SELECT id, data || jsonb_build_object('id',id::text) FROM anomaly_events
 		 WHERE cluster_id = $1 AND silenced_at IS NOT NULL ORDER BY silenced_at DESC LIMIT $2`,
-		mtls.ClusterID(),
+		s.base.Cluster,
 		limit,
 	)
 	if err != nil {
@@ -157,7 +159,7 @@ func (s *Server) setEventSilenced(w http.ResponseWriter, r *http.Request, silenc
 	if !silence {
 		query = `UPDATE anomaly_events SET silenced_at = NULL WHERE cluster_id = $1 AND id = $2`
 	}
-	tag, err := s.pool.Exec(r.Context(), query, mtls.ClusterID(), id)
+	tag, err := s.pool.Exec(r.Context(), query, s.base.Cluster, id)
 	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
 		return
@@ -188,7 +190,7 @@ func (s *Server) handleSilents(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleSilentsList(w http.ResponseWriter, r *http.Request) {
 	rows, err := s.pool.Query(r.Context(),
 		`SELECT type, key, summary, created_at FROM anomaly_silents
-		 WHERE cluster_id = $1 ORDER BY created_at DESC`, mtls.ClusterID())
+		 WHERE cluster_id = $1 ORDER BY created_at DESC`, s.base.Cluster)
 	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
 		return
@@ -229,7 +231,7 @@ func (s *Server) handleSilentsUpsert(w http.ResponseWriter, r *http.Request) {
 		`INSERT INTO anomaly_silents (cluster_id, type, key, summary)
  VALUES ($1, $2, $3, $4)
  ON CONFLICT (cluster_id, type, key) DO UPDATE SET summary = EXCLUDED.summary`,
-		mtls.ClusterID(), body.Type, body.Key, body.Summary)
+		s.base.Cluster, body.Type, body.Key, body.Summary)
 	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
 		return
@@ -246,7 +248,7 @@ func (s *Server) handleSilentsDelete(w http.ResponseWriter, r *http.Request) {
 	}
 	tag, err := s.pool.Exec(r.Context(),
 		`DELETE FROM anomaly_silents WHERE cluster_id = $1 AND type = $2 AND key = $3`,
-		mtls.ClusterID(), typ, key)
+		s.base.Cluster, typ, key)
 	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
 		return

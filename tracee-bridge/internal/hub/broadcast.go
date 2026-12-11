@@ -3,6 +3,8 @@ package hub
 import (
 	"context"
 	"encoding/json"
+
+	"github.com/twmb/franz-go/pkg/kerr"
 	"github.com/twmb/franz-go/pkg/kgo"
 	"github.com/wolfee-watcher/tracee-bridge/internal/mapper"
 )
@@ -13,6 +15,9 @@ func (h *Hub) PublishBatch(ctx context.Context, events []*mapper.UIEvent) error 
 		data, err := json.Marshal(ev)
 		if err != nil {
 			return err
+		}
+		if len(data) > 9_000_000 {
+			return kerr.MessageTooLarge
 		}
 		records = append(records, &kgo.Record{Value: data, Key: []byte(ev.Namespace + "/" + ev.Pod)})
 	}

@@ -16,7 +16,7 @@ type AnomalySummary struct {
 func (s *Store) AnomalySummaries(ctx context.Context) ([]AnomalySummary, error) {
 	rows, err := s.pool.Query(ctx, `SELECT src_namespace,src_pod,count(*)
 		FROM anomaly_events
-		WHERE silenced_at IS NULL AND coalesce(src_namespace,'')<>'' AND coalesce(src_pod,'')<>''
+		WHERE ts >= now() - interval '24 hours' AND silenced_at IS NULL AND coalesce(src_namespace,'')<>'' AND coalesce(src_pod,'')<>''
 		GROUP BY 1,2 ORDER BY 1,2`)
 	if err != nil {
 		return nil, err

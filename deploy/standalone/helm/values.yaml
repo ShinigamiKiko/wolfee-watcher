@@ -54,7 +54,7 @@ centralMigrate:
     repository: localhost/wolfee-watcher/central-migrate
     tag: forensic-page-20261130-2
     pullPolicy: Never
-  schemaVersion: "0020-forensic-runtime-groups"
+  schemaVersion: "0021-forensic-hourly"
   adminBootstrapPassword: ""
   resources:
     requests:
@@ -120,7 +120,7 @@ traceeBridge:
 anomalyDetector:
   enabled: true
   replicaCount: 1
-  observationPeriod: "1m"
+  observationPeriod: "24h"
   image:
     repository: localhost/wolfee-watcher/anomaly-detector
     tag: latest
@@ -242,7 +242,7 @@ ui:
   servicePort: 80
   secureCookie: "false"
   ingress:
-    enabled: true
+    enabled: false
     className: nginx
     host: kvisior.example.com
     annotations: {}

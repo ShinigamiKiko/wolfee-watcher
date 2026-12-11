@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"log"
 	"net/http"
-	"strings"
 	"time"
 
 	"github.com/wolfee-watcher/kvisior/internal/hub"
@@ -34,9 +33,10 @@ func (b bk) get(ctx context.Context, path string, out interface{}) error {
 }
 
 type Aggregator struct {
-	hub     *hub.Hub
-	anomaly bk
-	sensor  bk
+	sensorETag string
+	hub        *hub.Hub
+	anomaly    bk
+	sensor     bk
 
 	anomalyCursor string
 	anomalyErrN   int
@@ -86,7 +86,11 @@ func (a *Aggregator) pollAnomaly(ctx context.Context) {
 	var resp struct {
 		Events []json.RawMessage `json:"events"`
 	}
-	if err := a.anomaly.get(ctx, fmt.Sprintf("/api/anomalies?since=%s&limit=50", a.anomalyCursor), &resp); err != nil {
+	path := "/api/anomalies?latest=200"
+	if a.anomalyCursor != "" {
+		path = fmt.Sprintf("/api/anomalies?since=%s&limit=50", a.anomalyCursor)
+	}
+	if err := a.anomaly.get(ctx, path, &resp); err != nil {
 		logPollErr("anomaly", &a.anomalyErrN, err)
 		return
 	}
@@ -106,38 +110,28 @@ func (a *Aggregator) pollAnomaly(ctx context.Context) {
 }
 
 func (a *Aggregator) pollSensor(ctx context.Context) {
-	var snapshot json.RawMessage
-	if err := a.sensor.get(ctx, "/api/snapshot", &snapshot); err != nil {
-		log.Printf("[collector/sensor] fetch failed: %v", err)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, a.sensor.base+"/api/snapshot", nil)
+	if err != nil {
 		return
 	}
+	if a.sensorETag != "" {
+		req.Header.Set("If-None-Match", a.sensorETag)
+	}
+	resp, err := a.sensor.client.Do(req)
+	if err != nil {
+		return
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusNotModified {
+		return
+	}
+	if resp.StatusCode != http.StatusOK {
+		return
+	}
+	var snapshot json.RawMessage
+	if err := json.NewDecoder(resp.Body).Decode(&snapshot); err != nil {
+		return
+	}
+	a.sensorETag = resp.Header.Get("ETag")
 	a.hub.Publish(hub.Event{Type: "sensor_snapshot", Data: snapshot})
-	log.Printf("[collector/sensor] snapshot published: %d bytes, %s", len(snapshot), summarizeSnapshot(snapshot))
-}
-
-func summarizeSnapshot(raw json.RawMessage) string {
-	var top map[string]json.RawMessage
-	if err := json.Unmarshal(raw, &top); err != nil {
-		return "unparseable"
-	}
-	if len(top) == 0 {
-		return "empty object"
-	}
-	var parts []string
-	for _, k := range []string{"pods", "namespaces", "workloads", "nodes", "services", "edges"} {
-		if v, ok := top[k]; ok {
-			var arr []json.RawMessage
-			if json.Unmarshal(v, &arr) == nil {
-				parts = append(parts, fmt.Sprintf("%s=%d", k, len(arr)))
-			}
-		}
-	}
-	if len(parts) == 0 {
-		keys := make([]string, 0, len(top))
-		for k := range top {
-			keys = append(keys, k)
-		}
-		return "keys=" + strings.Join(keys, ",")
-	}
-	return strings.Join(parts, " ")
 }

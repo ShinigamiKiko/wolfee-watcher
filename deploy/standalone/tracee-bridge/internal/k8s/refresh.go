@@ -1,32 +1,13 @@
 package k8s
 
 import (
-	"context"
-	"log"
 	"strings"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
-func (pc *PodCache) refresh() {
-	if pc.cs == nil {
-		return
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-
-	pods, err := pc.cs.CoreV1().Pods("").List(ctx, metav1.ListOptions{})
-	if err != nil {
-		log.Printf("[podcache] refresh error: %v", err)
-		return
-	}
-
-	for _, pod := range pods.Items {
-		pc.rememberPod(&pod)
-	}
-
+func (pc *PodCache) expire() {
 	pc.mu.Lock()
 	cutoff := time.Now().Add(-24 * time.Hour)
 	for id, last := range pc.seen {
@@ -40,9 +21,7 @@ func (pc *PodCache) refresh() {
 			delete(pc.misses, id)
 		}
 	}
-	count := len(pc.cache)
 	pc.mu.Unlock()
-	log.Printf("[podcache] refreshed — %d containers indexed", count)
 }
 
 func (pc *PodCache) rememberPod(pod *corev1.Pod) {

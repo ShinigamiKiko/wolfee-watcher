@@ -22,10 +22,14 @@ done
 [ -f "$HUB_DIR/hub.env" ] || { echo "$HUB_DIR/hub.env not found, set HUB_DIR" >&2; exit 1; }
 
 set -a; . "$HUB_DIR/hub.env"; set +a
-HUB_UI_PASSWORD="$PG_UI_PASSWORD"
 HUB_DB_HOST="${HUB_DB_HOST:-${1%%/*}}"
 DATA="${WOLFEE_DATA:-/srv/wolfee}"
 PKI="$DATA/pki"
+if [ -f "$PKI/queue-$CID/edges.json" ]; then
+  echo "Cluster $CID uses the Kafka edge. PostgreSQL credentials belong to the external hub." >&2
+  exit 1
+fi
+HUB_UI_PASSWORD="$PG_UI_PASSWORD"
 [ -f "$PKI/ca.key" ] || { echo "$PKI/ca.key not found, run pki.sh first" >&2; exit 1; }
 
 log() { echo "$*" >&2; }

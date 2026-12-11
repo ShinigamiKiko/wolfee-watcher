@@ -36,6 +36,7 @@ func healthHandler(st *store.Store, consumer *kafkaconsumer.Consumer) http.Handl
 }
 
 func serve(ctx context.Context, addr string, handler http.Handler) error {
+	handler = compressResponses(handler)
 	srv := &http.Server{
 		Addr:              addr,
 		Handler:           handler,

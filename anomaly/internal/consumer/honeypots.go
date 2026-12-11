@@ -31,7 +31,8 @@ type trap struct {
 }
 
 type trapIndex struct {
-	pool *pgxpool.Pool
+	cluster string
+	pool    *pgxpool.Pool
 
 	mu    sync.RWMutex
 	list  []trap
@@ -41,7 +42,7 @@ type trapIndex struct {
 }
 
 func newTrapIndex(pool *pgxpool.Pool) *trapIndex {
-	return &trapIndex{pool: pool, byIP: map[string]trap{}}
+	return &trapIndex{cluster: mtls.ClusterID(), pool: pool, byIP: map[string]trap{}}
 }
 
 func (t *trapIndex) load(ctx context.Context) []trap {
@@ -54,7 +55,7 @@ func (t *trapIndex) load(ctx context.Context) []trap {
 	}
 	rows, err := t.pool.Query(ctx,
 		`SELECT id, namespace, name, service, kind, port, target_port, cluster_ip, selector
-		   FROM honeypots WHERE cluster_id = $1`, mtls.ClusterID())
+		   FROM honeypots WHERE cluster_id = $1`, t.cluster)
 	if err != nil {
 		return t.refreshFailed(err)
 	}

@@ -15,6 +15,7 @@ tag = os.environ.get('DELIVERY_RELEASE_TAG','delivery-20261128-2')
 path = root / 'release-values.json'
 if path.exists():
     values = json.loads(path.read_text())
+    values.setdefault('ui', {}).setdefault('ingress', {})['enabled'] = False
     for name in ['centralMigrate','traceeBridge','sensor','anomalyDetector','sentryAudit','honeyOperator','auditRunner','scannerAgent','certServer','forensicWatcher','ui']:
         values[name]['image']['tag'] = tag
     values.setdefault('honeyOperator',{})['honeypotImage'] = 'localhost/wolfee-watcher/honeypot:'+tag
@@ -38,7 +39,7 @@ values = {
            'brokers':','.join('kafka-%d.kafka-headless.wolfee-watcher.svc.cluster.local:9092'%i for i in range(3)),
            'heapOpts':'-Xms128m -Xmx384m'},
  'networkPolicy':{'nodeCIDRs':['62.109.31.6/32']},
- 'ui':{'secureCookie':'true', 'ingress':{'host':'wolfee-events.62.109.31.6.sslip.io','denyInternalPaths':False,
+ 'ui':{'secureCookie':'true', 'ingress':{'enabled':False, 'host':'wolfee-events.62.109.31.6.sslip.io','denyInternalPaths':False,
         'annotations':{'nginx.ingress.kubernetes.io/ssl-redirect':'true'}}},
  'centralMigrate':{'adminBootstrapPassword':admin_password},
  'honeyOperator':{'honeypotImage':'localhost/wolfee-watcher/honeypot:'+tag},

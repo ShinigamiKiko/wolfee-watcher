@@ -4,20 +4,24 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
-	"time"
 )
 
-func TestSnapshotTooLargeDoesNotReturnPartialState(t *testing.T) {
+func TestTruncatedSnapshotPreservesUnscannedFiles(t *testing.T) {
 	dir := t.TempDir()
-	for i := 0; i <= maxFilesPerDiff; i++ {
-		name := filepath.Join(dir, time.Unix(int64(i), 0).UTC().Format("20060102T150405"))
-		if err := os.WriteFile(name, nil, 0600); err != nil {
+	for _, name := range []string{"a", "b", "c"} {
+		if err := os.WriteFile(filepath.Join(dir, name), nil, 0600); err != nil {
 			t.Fatal(err)
 		}
 	}
-	_, err := (&Watcher{}).snapDir(dir)
-	if err == nil {
-		t.Fatal("oversized snapshot must fail instead of silently dropping files")
+	w := &Watcher{fileLimit: 2}
+	entries, gaps, err := w.snapDirWithGaps(dir)
+	if err != nil || len(entries) != 2 || len(gaps) != 1 || gaps[0] != "/" {
+		t.Fatalf("entries=%d gaps=%v err=%v", len(entries), gaps, err)
+	}
+	current := mapEntriesByPath(entries)
+	preserveInaccessible(current, map[string]FileEntry{"/c": {Path: "/c"}}, gaps)
+	if _, ok := current["/c"]; !ok {
+		t.Fatal("unscanned file was lost")
 	}
 }
 

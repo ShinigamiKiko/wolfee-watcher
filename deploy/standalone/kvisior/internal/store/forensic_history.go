@@ -31,10 +31,7 @@ type forensicCursor struct {
 }
 
 func (s *Store) ForensicSummaries(ctx context.Context) ([]ForensicSummary, error) {
-	rows, err := s.pool.Query(ctx, `SELECT namespace, pod, coalesce(pod_uid,''), count(*) FILTER (WHERE syscall IN ('execve','execveat'))
-		FROM runtime_events WHERE ts >= now() - interval '24 hours'
-		AND coalesce(namespace,'') <> '' AND coalesce(pod,'') <> ''
-		GROUP BY 1,2,3 ORDER BY 1,2,3`)
+	rows, err := s.pool.Query(ctx, `SELECT namespace,pod,pod_uid,sum(exec_cnt)::bigint FROM forensic_pod_hourly WHERE total>0 AND hour>=date_trunc('hour', now()-interval '24 hours','UTC') GROUP BY 1,2,3 ORDER BY 1,2,3`)
 	if err != nil {
 		return nil, err
 	}

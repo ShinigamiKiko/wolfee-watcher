@@ -28,7 +28,8 @@ type SvcInfo struct {
 }
 
 type Enricher struct {
-	client kubernetes.Interface
+	watched *resourceCache
+	client  kubernetes.Interface
 
 	muPods sync.RWMutex
 	pods   map[string]PodInfo
@@ -80,7 +81,7 @@ func (e *Enricher) refreshPods(ctx context.Context) {
 		return
 	}
 
-	list, err := e.client.CoreV1().Pods("").List(ctx, metav1.ListOptions{})
+	list, err := e.listPods(ctx)
 	if err != nil {
 		log.Printf("[enricher] pod list: %v", err)
 		return
@@ -92,7 +93,7 @@ func (e *Enricher) refreshPods(ctx context.Context) {
 
 		for _, ref := range pod.OwnerReferences {
 			if ref.Kind == "ReplicaSet" {
-				rs, err := e.client.AppsV1().ReplicaSets(pod.Namespace).Get(ctx, ref.Name, metav1.GetOptions{})
+				rs, err := e.replicaSet(ctx, pod.Namespace, ref.Name)
 				if err == nil {
 					for _, rsRef := range rs.OwnerReferences {
 						if rsRef.Kind == "Deployment" {
@@ -140,7 +141,7 @@ func (e *Enricher) refreshSvcs(ctx context.Context) {
 	}
 	e.muSvcs.Unlock()
 
-	list, err := e.client.CoreV1().Services("").List(ctx, metav1.ListOptions{})
+	list, err := e.listServices(ctx)
 	if err != nil {
 		log.Printf("[enricher] svc list: %v", err)
 		return

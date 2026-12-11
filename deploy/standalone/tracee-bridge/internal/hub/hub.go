@@ -91,7 +91,8 @@ func New(ctx context.Context, brokers []string, topic string, pgDSN string) *Hub
 		kgo.SeedBrokers(brokers...),
 		kgo.DefaultProduceTopic(topic),
 		kgo.ProducerBatchMaxBytes(10_000_000),
-		kgo.ProducerBatchCompression(kgo.ZstdCompression()),
+		kgo.ProducerBatchCompression(kgo.ZstdCompression(), kgo.Lz4Compression()),
+		kgo.ProducerLinger(5*time.Millisecond),
 		kgo.RecordDeliveryTimeout(5*time.Second),
 		kgo.RequiredAcks(kgo.AllISRAcks()),
 	)
@@ -114,19 +115,21 @@ func New(ctx context.Context, brokers []string, topic string, pgDSN string) *Hub
 		go ensureTopic(ctx, adm, topic+"-quarantine", partitions, replicas)
 	}
 
-	sseConsumer, err := kgo.NewClient(
-		kgo.SeedBrokers(brokers...),
-		kgo.ConsumeTopics(topic),
-		kgo.ConsumeResetOffset(kgo.NewOffset().AtEnd()),
-	)
-	if err != nil {
-		log.Fatalf("[hub] kafka sse consumer init: %v", err)
-	}
-	h.sseConsumer = sseConsumer
 	defer func() {
-		go h.sseFanOutLoop()
+		if h.pool == nil {
+			sseConsumer, err := kgo.NewClient(
+				kgo.SeedBrokers(brokers...),
+				kgo.ConsumeTopics(topic),
+				kgo.ConsumeResetOffset(kgo.NewOffset().AtEnd()),
+			)
+			if err != nil {
+				log.Fatalf("[hub] kafka sse consumer init: %v", err)
+			}
+			h.sseConsumer = sseConsumer
+			go h.sseFanOutLoop()
+		}
 		go h.logFunnelLoop()
-		if h.pool != nil && os.Getenv("DELIVERY_SPOOL_DIR") != "" {
+		if (h.pool != nil && os.Getenv("DELIVERY_SPOOL_DIR") != "") || os.Getenv("KVISIOR_EDGE_ALERTS") == "true" {
 			go h.runAlerts(brokers, topic)
 		} else {
 			slog.Error("alert_consumer_disabled", "reason", "persistent storage and postgres are required")

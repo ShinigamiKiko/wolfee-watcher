@@ -7,6 +7,7 @@ import (
 	"github.com/wolfee-watcher/pkg/alerts/runtimepolicy"
 	"github.com/wolfee-watcher/pkg/alerts/runtimewire"
 	"log/slog"
+	"net"
 	"os"
 	"sync"
 	"sync/atomic"
@@ -60,10 +61,16 @@ const (
 )
 
 type AnomalyEvent struct {
-	PolicyID string      `json:"policyId,omitempty"`
-	ID       string      `json:"id"`
-	Ts       time.Time   `json:"ts"`
-	Kind     AnomalyKind `json:"kind"`
+	contextSignature string      // command or socket descriptor used only for grouping
+	Occurrences      int64       `json:"occurrences,omitempty"`
+	LastSeen         *time.Time  `json:"last_seen,omitempty"`
+	PodUID           string      `json:"src_pod_uid,omitempty"`
+	ContainerID      string      `json:"src_container_id,omitempty"`
+	Parent           string      `json:"src_parent,omitempty"`
+	PolicyID         string      `json:"policyId,omitempty"`
+	ID               string      `json:"id"`
+	Ts               time.Time   `json:"ts"`
+	Kind             AnomalyKind `json:"kind"`
 
 	SrcNamespace      string `json:"src_namespace"`
 	SrcDeployment     string `json:"src_deployment"`
@@ -105,6 +112,7 @@ type memfdState struct {
 }
 
 type Consumer struct {
+	cluster   string
 	kafka     *kgo.Client
 	pool      *pgxpool.Pool
 	bcast     *broadcast.Hub
@@ -124,12 +132,14 @@ type Consumer struct {
 	lastRecordAt  atomic.Int64
 	heartbeatOnce sync.Once
 
-	memfdMu   sync.Mutex
-	memfdSeen map[string]memfdState
-	dedupMu   sync.Mutex
-	dedupSeen map[string]time.Time
-	debugLogs bool
-	ctx       context.Context
+	memfdMu    sync.Mutex
+	memfdSeen  map[string]memfdState
+	liveGroups map[string]liveGroup
+	liveSweep  time.Time
+	dedupMu    sync.Mutex
+	dedupSeen  map[string]time.Time
+	debugLogs  bool
+	ctx        context.Context
 }
 
 func (c *Consumer) Close() {
@@ -139,10 +149,13 @@ func (c *Consumer) Close() {
 
 func New(ctx context.Context, brokers []string, topic string, pool *pgxpool.Pool, base *baseline.Store,
 	chk *checker.Checker, enr *enricher.Enricher, bcast *broadcast.Hub) *Consumer {
-	kafkaClient, err := kgo.NewClient(
+	return NewForCluster(ctx, brokers, topic, pool, base, chk, enr, bcast, mtls.ClusterID(), nil)
+}
+func NewForCluster(ctx context.Context, brokers []string, topic string, pool *pgxpool.Pool, base *baseline.Store, chk *checker.Checker, enr *enricher.Enricher, bcast *broadcast.Hub, cluster string, dial func(context.Context, string, string) (net.Conn, error)) *Consumer {
+	opts := []kgo.Opt{
 		kgo.SeedBrokers(brokers...),
 		kgo.ConsumerGroup("anomaly-v1"),
-		kgo.FetchMaxBytes(8<<20),
+		kgo.FetchMaxBytes(8 << 20),
 		kgo.MaxConcurrentFetches(2),
 		kgo.ConsumeTopics(topic),
 
@@ -160,7 +173,11 @@ func New(ctx context.Context, brokers []string, topic string, pool *pgxpool.Pool
 				"component", "anomaly-detector/consumer",
 				"revoked", revoked)
 		}),
-	)
+	}
+	if dial != nil {
+		opts = append(opts, kgo.Dialer(dial))
+	}
+	kafkaClient, err := kgo.NewClient(opts...)
 	if err != nil {
 		slog.Error("kafka_client_failed", "component", "anomaly-detector/consumer", "error", err)
 		os.Exit(1)
@@ -171,7 +188,7 @@ func New(ctx context.Context, brokers []string, topic string, pool *pgxpool.Pool
 		"brokers", brokers,
 		"topic", topic)
 
-	c := &Consumer{
+	c := &Consumer{cluster: cluster,
 		kafka:     kafkaClient,
 		pool:      pool,
 		bcast:     bcast,
@@ -179,7 +196,7 @@ func New(ctx context.Context, brokers []string, topic string, pool *pgxpool.Pool
 		check:     chk,
 		recon:     recon.New(),
 		enrich:    enr,
-		traps:     newTrapIndex(pool),
+		traps:     &trapIndex{pool: pool, cluster: cluster, byIP: map[string]trap{}},
 		fwd:       alertspkg.NewForwarder(),
 		memfdSeen: make(map[string]memfdState),
 		dedupSeen: make(map[string]time.Time),
@@ -194,7 +211,7 @@ func New(ctx context.Context, brokers []string, topic string, pool *pgxpool.Pool
 
 // The alerts are already durable. Only the structured log needs a local fallback.
 func (c *Consumer) logCommittedAlerts(batch []alertspkg.AlertLog) {
-	clusterID := mtls.ClusterID()
+	clusterID := c.cluster
 	name := c.clusterNames.Resolve(context.Background(), c.pool, clusterID)
 	for _, al := range batch {
 		al.ClusterID, al.ClusterName = clusterID, name
@@ -300,13 +317,20 @@ func (c *Consumer) persistRecord(ctx context.Context, r *kgo.Record) error {
 			ruleID, err := runtimepolicy.FirstMatch(ctx, c.pool, r.Value)
 			if err == nil {
 				a.PolicyID = ruleID
-				if c.isDuplicate(a) {
+				if !a.groupable() && c.isDuplicate(a) {
 					break
 				}
 				if ruleID != "" {
-					err = c.emit(ctx, a, r)
+					if a.groupable() {
+						err = c.emitGrouped(ctx, a, r)
+					} else {
+						err = c.emit(ctx, a, r)
+					}
 				} else {
 					a.ID = fmt.Sprintf("%s:%d:%s:%s", r.Topic, r.Partition, runtimewire.OffsetID(r), a.Kind)
+					if a.groupable() && !c.liveOccurrence(a, r) {
+						break
+					}
 					var data []byte
 					data, err = json.Marshal(a)
 					if err == nil {
@@ -315,7 +339,9 @@ func (c *Consumer) persistRecord(ctx context.Context, r *kgo.Record) error {
 				}
 			}
 			if err == nil {
-				c.markEmitted(a)
+				if !a.groupable() {
+					c.markEmitted(a)
+				}
 				c.anomalies.Add(1)
 				break
 			}

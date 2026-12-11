@@ -82,7 +82,15 @@ func clusterFromOUs(ous []string) (string, bool) {
 	return "", false
 }
 
+type authenticatedAgent struct{}
+
+func WithAuthenticatedAgent(ctx context.Context, id string) context.Context {
+	return context.WithValue(ctx, authenticatedAgent{}, id)
+}
 func ForPush(r *http.Request) string {
+	if id, ok := r.Context().Value(authenticatedAgent{}).(string); ok && store.ValidClusterID(id) {
+		return id
+	}
 	if id, ok := FromPeerCert(r); ok {
 		return id
 	}

@@ -23,6 +23,7 @@ func (w *Watcher) GetDiff(ctx context.Context, ns, pod string) ([]FileEntry, err
 }
 
 func (w *Watcher) pollAll(ctx context.Context) {
+	ctx = context.WithValue(ctx, mountsKey{}, sync.OnceValues(readOverlayMounts))
 	w.mu.RLock()
 	states := make([]*watchState, 0, len(w.watches))
 	for _, s := range w.watches {
@@ -89,6 +90,7 @@ func (w *Watcher) collectDiff(ctx context.Context, s *watchState, final bool) er
 			}
 		}
 	}
+	prevSnap := w.copyLastSnap(s)
 	var current []FileEntry
 	var gaps []string
 	var err error
@@ -107,10 +109,10 @@ func (w *Watcher) collectDiff(ctx context.Context, s *watchState, final bool) er
 			}
 		}
 		var missing []string
-		current, missing, err = w.snapContainersWithGaps(dirs)
+		current, missing, err = w.snapContainersWithGapsCached(dirs, prevSnap)
 		gaps = append(gaps, missing...)
 	} else {
-		current, gaps, err = w.snapDirWithGaps(s.upperDir)
+		current, gaps, err = w.snapDirWithGapsCached(s.upperDir, "", prevSnap)
 		if final && errors.Is(err, os.ErrNotExist) {
 			return nil
 		}
@@ -119,7 +121,7 @@ func (w *Watcher) collectDiff(ctx context.Context, s *watchState, final bool) er
 		return err
 	}
 	currentMap := mapEntriesByPath(current)
-	prevSnap := w.copyLastSnap(s)
+
 	if len(gaps) > 0 {
 		log.Printf("[fswatch] %s/%s: %d inaccessible paths; preserving previous state", s.ns, s.pod, len(gaps))
 		preserveInaccessible(currentMap, prevSnap, gaps)
@@ -142,6 +144,9 @@ func (w *Watcher) collectDiff(ctx context.Context, s *watchState, final bool) er
 	}
 	diffs := buildDiffs(currentMap, prevSnap)
 	if len(diffs) == 0 {
+		if reflect.DeepEqual(prevSnap, currentMap) {
+			return nil
+		}
 		previous := s.lastSnap
 		w.storeLastSnap(s, currentMap)
 		if err := w.saveState(s); err != nil {

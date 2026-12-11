@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"k8s.io/client-go/kubernetes"
+	"k8s.io/client-go/tools/cache"
 
 	"github.com/wolfee-watcher/pkg/env"
 	"github.com/wolfee-watcher/pkg/httputil"
@@ -24,12 +25,16 @@ type AlerterStats interface {
 }
 
 type Server struct {
+	snapshotChanged chan struct{}
+	watcherPods     cache.SharedIndexInformer
+	collecting      atomic.Bool
 	addr            string
 	ctx             context.Context
 	client          kubernetes.Interface
 	mu              sync.RWMutex
 	snapGzip        []byte
 	snapETag        string
+	persistedETag   string
 	snapStruct      *collector.Snapshot
 	podNode         map[string]string
 	snapshotAt      time.Time
@@ -67,6 +72,7 @@ func New(ctx context.Context, addr string, client kubernetes.Interface, ls *logs
 		httpClient = http.DefaultClient
 	}
 	return &Server{
+		snapshotChanged: make(chan struct{}, 1),
 		addr:            addr,
 		ctx:             ctx,
 		client:          client,
@@ -79,6 +85,8 @@ func New(ctx context.Context, addr string, client kubernetes.Interface, ls *logs
 }
 
 func (s *Server) Run() error {
+	s.startWatcherIndex()
+
 	go s.runSnapshotSyncLoop()
 
 	mux := http.NewServeMux()
@@ -187,3 +195,6 @@ func (rw *statusRecorder) WriteHeader(code int) {
 	rw.status = code
 	rw.ResponseWriter.WriteHeader(code)
 }
+
+// SetCollecting tracks the lifetime of the elected local collector.
+func (s *Server) SetCollecting(active bool) { s.collecting.Store(active) }

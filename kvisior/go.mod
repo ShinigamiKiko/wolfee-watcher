@@ -27,6 +27,7 @@ require (
 require (
 	github.com/moby/spdystream v0.5.0 // indirect
 	github.com/mxk/go-flowrate v0.0.0-20140419014527-cca7078d478f // indirect
+	github.com/wolfee-watcher/pkg/httputil v0.0.0 // indirect
 )
 
 require (
@@ -49,7 +50,7 @@ require (
 	github.com/jackc/puddle/v2 v2.2.1 // indirect
 	github.com/josharian/intern v1.0.0 // indirect
 	github.com/json-iterator/go v1.1.12 // indirect
-	github.com/klauspost/compress v1.17.11 // indirect
+	github.com/klauspost/compress v1.17.11
 	github.com/mailru/easyjson v0.7.7 // indirect
 	github.com/modern-go/concurrent v0.0.0-20180306012644-bacd9c7ef1dd // indirect
 	github.com/modern-go/reflect2 v1.0.2 // indirect
@@ -87,3 +88,8 @@ replace (
 )
 
 replace github.com/wolfee-watcher/pkg/alerts/runtimewire => ../pkg/alerts/runtimewire
+require github.com/wolfee-watcher/anomaly-detector v0.0.0
+
+replace github.com/wolfee-watcher/anomaly-detector => ../anomaly
+
+replace github.com/wolfee-watcher/pkg/httputil => ../pkg/httputil

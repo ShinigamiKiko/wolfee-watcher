@@ -119,7 +119,9 @@ func main() {
 }
 
 func runDataLoops(ctx context.Context, client kubernetes.Interface, cfg *rest.Config, srv *server.Server, interval time.Duration) {
-	go collector.RunLoop(ctx, client, cfg, interval, func(snap *collector.Snapshot) {
+	srv.SetCollecting(true)
+	defer srv.SetCollecting(false)
+	collector.RunLoop(ctx, client, cfg, interval, func(snap *collector.Snapshot) {
 		srv.SetSnapshot(snap)
 	})
 	<-ctx.Done()

@@ -81,7 +81,7 @@ export function Compliance() {
     try {
       const [scanRes, anomalyRes] = await Promise.all([
         apiFetch('/scanner/results', { credentials: 'same-origin' }).catch(() => null),
-        apiFetch('/anomaly/api/anomalies?limit=500', {
+        apiFetch('/anomaly/api/anomalies?latest=200', {
           credentials: 'same-origin',
           signal: AbortSignal.timeout(5000),
         }).catch(() => null),

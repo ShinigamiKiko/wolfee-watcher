@@ -44,7 +44,7 @@ func serveJournalAndLive(w http.ResponseWriter, r *http.Request, journal Journal
 	tick := time.NewTicker(500 * time.Millisecond)
 	defer tick.Stop()
 	writeEvent := func(ev JournalEvent) error {
-		data, err := json.Marshal(ev.Event)
+		data, err := json.Marshal(streamEvent(ev.Event, r.URL.Query().Get("snapshot") == "ref"))
 		if err != nil {
 			return err
 		}
@@ -112,7 +112,7 @@ func serveJournalAndLive(w http.ResponseWriter, r *http.Request, journal Journal
 				if _, want := types[ev.Type]; types != nil && !want {
 					continue
 				}
-				data, err := json.Marshal(ev)
+				data, err := json.Marshal(streamEvent(ev, r.URL.Query().Get("snapshot") == "ref"))
 				if err != nil {
 					return
 				}

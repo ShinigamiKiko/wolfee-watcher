@@ -24,7 +24,7 @@ export function useEventTable({ events, activeContainer, getSev, podIP, windowH 
   const sortVal = e => {
     switch (sortCol) {
       case 'sev':
-        return SEV_RANK[getSev(e.syscall, e.execpath, e.process)] ?? 0;
+        return SEV_RANK[e._sev] ?? 0;
       case 'syscall':
         return e.syscall || '';
       case 'cmdline':
@@ -46,7 +46,7 @@ export function useEventTable({ events, activeContainer, getSev, podIP, windowH 
     return events
       .filter(e => {
         if (activeContainer && e.container && baseContainer(e.container) !== activeContainer) return false;
-        if (filterSev.size > 0 && !filterSev.has(getSev(e.syscall, e.execpath, e.process))) return false;
+        if (filterSev.size > 0 && !filterSev.has(e._sev)) return false;
         if (filterBins.size > 0) {
           const bin = (e.execpath || e.process || '').toLowerCase();
           if (![...filterBins].some(b => bin.includes(b.toLowerCase()))) return false;

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"flag"
+	"k8s.io/client-go/informers"
 	"log"
 	"log/slog"
 	"os"
@@ -38,8 +39,8 @@ func main() {
 	brokers := flag.String("kafka", env.Str("KAFKA_BROKERS", "kafka:9092"), "Kafka brokers, comma-separated")
 	topic := flag.String("topic", env.Str("KAFKA_TOPIC", "tracee-events"), "Kafka topic to consume")
 	obsPeriod := flag.Duration("observation-period",
-		parseDuration(env.Str("OBSERVATION_PERIOD", "240h")),
-		"baseline observation period (default: 10 days)")
+		parseDuration(env.Str("OBSERVATION_PERIOD", "24h")),
+		"baseline observation period (default: 24 hours)")
 	flag.Parse()
 
 	if *brokers == "" {
@@ -94,10 +95,14 @@ func main() {
 	}
 
 	enr := enricher.New(k8s)
-	enr.StartBackgroundRefresh(ctx)
 
 	rec := recon.New()
 	chk := checker.New(k8s)
+	factory := informers.NewSharedInformerFactory(k8s, 0)
+	enr.UseInformers(factory)
+	chk.UseInformer(factory.Networking().V1().NetworkPolicies())
+	factory.Start(ctx.Done())
+	enr.StartBackgroundRefresh(ctx)
 
 	bcast := broadcast.New()
 	cons := consumer.New(ctx, strings.Split(*brokers, ","), *topic, pool, base, chk, enr, bcast)

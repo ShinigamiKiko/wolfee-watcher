@@ -236,6 +236,11 @@ func Collect(ctx context.Context, client kubernetes.Interface, cfg *rest.Config)
 }
 
 func RunLoop(ctx context.Context, client kubernetes.Interface, cfg *rest.Config, interval time.Duration, store func(*Snapshot)) {
+	if runInformers(ctx, client, cfg, interval, store) || ctx.Err() != nil {
+		return
+	}
+	// Installations with partial resource permissions retain the periodic collector.
+
 	timeoutSec := envInt("SENSOR_COLLECT_TIMEOUT_SEC", 45)
 	snap, err := collectWithTimeout(ctx, client, cfg, time.Duration(timeoutSec)*time.Second)
 	if err == nil {

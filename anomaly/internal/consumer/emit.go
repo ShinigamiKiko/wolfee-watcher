@@ -13,14 +13,13 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/twmb/franz-go/pkg/kgo"
 	alertspkg "github.com/wolfee-watcher/pkg/alerts"
-	"github.com/wolfee-watcher/pkg/mtls"
 )
 
 func (c *Consumer) emit(ctx context.Context, event *AnomalyEvent, r *kgo.Record) error {
 	// Each evaluator emits at most one event of a given kind per source record.
 	prefix := fmt.Sprintf("%d:%s:", r.Partition, runtimewire.OffsetID(r))
 	extID := r.Topic + ":" + prefix + string(event.Kind)
-	cluster := mtls.ClusterID()
+	cluster := c.cluster
 	var alert alertspkg.AlertLog
 	err := pgx.BeginFunc(ctx, c.pool, func(tx pgx.Tx) error {
 		a := *event
@@ -72,27 +71,30 @@ func (c *Consumer) emit(ctx context.Context, event *AnomalyEvent, r *kgo.Record)
 		if err != nil {
 			return err
 		}
-		tag, err := tx.Exec(ctx, `INSERT INTO alerts
-   (cluster_id,ts,source,det_type,rule_id,rule_name,severity,namespace,target,syscall,detail,fingerprint,data,source_delivery_id)
-   VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)
-   ON CONFLICT(cluster_id,source_delivery_id) WHERE source_delivery_id IS NOT NULL DO NOTHING`,
-			cluster, alert.Timestamp, alert.Source, alert.DetType, alert.RuleID, alert.RuleName, alert.Severity,
-			alert.Namespace, alert.Target, alert.Syscall, alert.Detail, alert.Fingerprint, alert.Data, "anomaly:"+extID)
-		if err == nil && tag.RowsAffected() == 0 {
-			alert = alertspkg.AlertLog{}
-		}
-		return err
+		return insertAlert(ctx, tx, cluster, extID, &alert)
 	})
 	if err != nil {
 		return err
 	}
 	if alert.Data != nil {
-		slog.Warn("anomaly_detected", "component", "anomaly-detector/consumer", "kind", alert.RuleName, "src_namespace", alert.Namespace, "target", alert.Target, "detail", alert.Detail)
-		// Kvisior only needs the log notification. Its alerts table was written above.
+		slog.Warn("anomaly_detected", "kind", alert.RuleName, "target", alert.Target)
 		c.fwd.Send(alert)
 		c.bcast.Broadcast(alert.Data)
 	}
 	return nil
+}
+
+func insertAlert(ctx context.Context, tx pgx.Tx, cluster, extID string, alert *alertspkg.AlertLog) error {
+	tag, err := tx.Exec(ctx, `INSERT INTO alerts
+   (cluster_id,ts,source,det_type,rule_id,rule_name,severity,namespace,target,syscall,detail,fingerprint,data,source_delivery_id)
+   VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)
+   ON CONFLICT(cluster_id,source_delivery_id) WHERE source_delivery_id IS NOT NULL DO NOTHING`,
+		cluster, alert.Timestamp, alert.Source, alert.DetType, alert.RuleID, alert.RuleName, alert.Severity,
+		alert.Namespace, alert.Target, alert.Syscall, alert.Detail, alert.Fingerprint, alert.Data, "anomaly:"+extID)
+	if err == nil && tag.RowsAffected() == 0 {
+		*alert = alertspkg.AlertLog{}
+	}
+	return err
 }
 
 func makeAlert(a *AnomalyEvent) (alertspkg.AlertLog, error) {

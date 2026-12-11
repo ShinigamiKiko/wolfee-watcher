@@ -12,12 +12,14 @@ type summaryReader interface {
 	ForensicSummaries(context.Context) ([]store.ForensicSummary, error)
 }
 
-type forensicSummaryCache struct {
-	reader summaryReader
-	ttl    time.Duration
+type forensicSummaryCache = summaryCache[store.ForensicSummary]
+
+type summaryCache[T any] struct {
+	read func(context.Context) ([]T, error)
+	ttl  time.Duration
 
 	mu         sync.RWMutex
-	items      []store.ForensicSummary
+	items      []T
 	ready      bool
 	fresh      time.Time
 	refreshing bool
@@ -29,10 +31,10 @@ func newForensicSummaryCache(reader summaryReader, ttl time.Duration) *forensicS
 	if ttl <= 0 {
 		ttl = 30 * time.Second
 	}
-	return &forensicSummaryCache{reader: reader, ttl: ttl}
+	return &forensicSummaryCache{read: reader.ForensicSummaries, ttl: ttl}
 }
 
-func (c *forensicSummaryCache) Refresh(ctx context.Context) error {
+func (c *summaryCache[T]) Refresh(ctx context.Context) error {
 	c.mu.Lock()
 	if c.refreshing {
 		wait := c.wait
@@ -41,6 +43,8 @@ func (c *forensicSummaryCache) Refresh(ctx context.Context) error {
 		case <-ctx.Done():
 			return ctx.Err()
 		case <-wait:
+			c.mu.RLock()
+			defer c.mu.RUnlock()
 			return c.lastErr
 		}
 	}
@@ -48,7 +52,7 @@ func (c *forensicSummaryCache) Refresh(ctx context.Context) error {
 	c.wait = make(chan struct{})
 	c.mu.Unlock()
 
-	items, err := c.reader.ForensicSummaries(ctx)
+	items, err := c.read(ctx)
 	c.mu.Lock()
 	if err == nil {
 		c.items = items
@@ -63,7 +67,7 @@ func (c *forensicSummaryCache) Refresh(ctx context.Context) error {
 	return err
 }
 
-func (c *forensicSummaryCache) Get(ctx context.Context) ([]store.ForensicSummary, error) {
+func (c *summaryCache[T]) Get(ctx context.Context) ([]T, error) {
 	c.mu.RLock()
 	ready := c.ready
 	stale := ready && time.Since(c.fresh) >= c.ttl
@@ -83,7 +87,7 @@ func (c *forensicSummaryCache) Get(ctx context.Context) ([]store.ForensicSummary
 	return c.items, nil
 }
 
-func (c *forensicSummaryCache) Run(ctx context.Context) {
+func (c *summaryCache[T]) Run(ctx context.Context) {
 	_ = c.Refresh(ctx)
 	ticker := time.NewTicker(c.ttl)
 	defer ticker.Stop()

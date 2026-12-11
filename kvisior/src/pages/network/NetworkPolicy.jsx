@@ -77,7 +77,7 @@ export function NetworkRuntime() {
   const load = useCallback(async () => {
     setError(null);
     try {
-      const res = await apiFetch('/anomaly/api/anomalies?limit=200', { credentials: 'same-origin' }).catch(() => null);
+      const res = await apiFetch('/anomaly/api/anomalies?latest=200', { credentials: 'same-origin' }).catch(() => null);
       const anom = res?.ok ? await res.json() : { events: [] };
       setAnomalies(anom.events || []);
     } catch (e) {
@@ -86,14 +86,13 @@ export function NetworkRuntime() {
   }, []);
 
   useEffect(() => {
-    load();
-  }, [load]);
-
-  useEffect(() => {
     let lastID = '0';
     const poll = async () => {
       try {
-        const res = await apiFetch(`/anomaly/api/anomalies?since=${lastID}&limit=100`, { credentials: 'same-origin' });
+        const res = await apiFetch(
+          lastID === '0' ? '/anomaly/api/anomalies?latest=200' : `/anomaly/api/anomalies?since=${lastID}&limit=100`,
+          { credentials: 'same-origin' },
+        );
         if (!res.ok) return;
         const data = await res.json();
         const evs = data.events || [];

@@ -27,6 +27,7 @@ type TableGrant struct {
 var Grants = map[string][]TableGrant{
 
 	RoleUI: {
+		{"forensic_pod_hourly", "SELECT, INSERT, UPDATE, DELETE"},
 		{"ui_event_journal", "SELECT, INSERT, DELETE"},
 		{"ui_event_stream", "SELECT"},
 		{"runtime_events", "SELECT, INSERT, DELETE"},

@@ -37,14 +37,15 @@ func (c *Consumer) evaluateRaw(ctx context.Context, data []byte) []*AnomalyEvent
 		srcNode = strVal(ev, "node")
 	}
 	base := &AnomalyEvent{
-		Ts:                time.Now(),
-		SrcNamespace:      srcNS,
-		SrcDeployment:     podInfo.Deployment,
-		SrcPod:            srcPod,
-		SrcNode:           srcNode,
-		SrcProcess:        strVal(ev, "process"),
-		SrcIP:             podInfo.PodIP,
-		SrcContainer:      strVal(ev, "container"),
+		Ts:            time.Now(),
+		SrcNamespace:  srcNS,
+		SrcDeployment: podInfo.Deployment,
+		SrcPod:        srcPod,
+		SrcNode:       srcNode,
+		SrcProcess:    strVal(ev, "process"),
+		SrcIP:         podInfo.PodIP,
+		SrcContainer:  strVal(ev, "container"),
+		PodUID:        strVal(ev, "podUID"), ContainerID: strVal(ev, "containerId"), Parent: strVal(ev, "parent_process"),
 		SrcServiceAccount: podInfo.ServiceAccount,
 		Syscall:           syscall,
 		EventKind:         strVal(ev, "event_kind"),
@@ -279,7 +280,7 @@ func (c *Consumer) evalBind(ev map[string]any, base *AnomalyEvent) []*AnomalyEve
 	if port == 0 {
 		return nil
 	}
-	if label, bad := suspiciousBindPorts()[port]; bad {
+	if label, bad := suspiciousBindPorts[port]; bad {
 		a := clone(base)
 		a.Kind = KindSuspiciousBind
 		a.DstIP = ip
@@ -291,19 +292,17 @@ func (c *Consumer) evalBind(ev map[string]any, base *AnomalyEvent) []*AnomalyEve
 	return nil
 }
 
-func suspiciousBindPorts() map[uint32]string {
-	return map[uint32]string{
-		4444:  "metasploit-default",
-		4445:  "metasploit-alt",
-		1337:  "c2-common",
-		31337: "elite-c2",
-		9001:  "tor",
-		9050:  "tor-socks",
-		6666:  "irc-c2",
-		6667:  "irc",
-		7777:  "c2-common",
-		8888:  "c2-common",
-	}
+var suspiciousBindPorts = map[uint32]string{
+	4444:  "metasploit-default",
+	4445:  "metasploit-alt",
+	1337:  "c2-common",
+	31337: "elite-c2",
+	9001:  "tor",
+	9050:  "tor-socks",
+	6666:  "irc-c2",
+	6667:  "irc",
+	7777:  "c2-common",
+	8888:  "c2-common",
 }
 
 func (c *Consumer) evalAccept(ev map[string]any, base *AnomalyEvent) []*AnomalyEvent {
@@ -315,6 +314,10 @@ func (c *Consumer) evalAccept(ev map[string]any, base *AnomalyEvent) []*AnomalyE
 	}
 	a := clone(base)
 	a.Kind = KindUnexpectedListen
+	if args, ok := ev["args"].(map[string]any); ok {
+		fd, _ := json.Marshal(args["sockfd"])
+		a.contextSignature = string(fd)
+	}
 
 	a.DstIP, a.DstPort = endpoint(ev)
 	a.Detail = "unexpected incoming connection accepted"
@@ -387,6 +390,7 @@ func (c *Consumer) evalExecve(ev map[string]any, base *AnomalyEvent) []*AnomalyE
 		if c.base.ProcessExecUpdate(base.SrcNamespace, base.SrcDeployment, bin, base.Ts) == baseline.ResultAnomaly {
 			a := withDetail(base, KindUnexpectedBinary, "binary never seen during baseline window: "+bin)
 			a.BaselineState = "locked"
+			a.contextSignature = strVal(ev, "cmdline")
 			return []*AnomalyEvent{a}
 		}
 	}

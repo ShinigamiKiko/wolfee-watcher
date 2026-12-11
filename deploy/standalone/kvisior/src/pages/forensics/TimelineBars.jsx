@@ -10,7 +10,7 @@ export function TimelineBars({ events, windowH }) {
       const age = now - new Date(e.ts).getTime();
       if (age < 0 || age > windowMs) return;
       const idx = Math.min(59, Math.floor((windowMs - age) / bucketMs));
-      arr[idx]++;
+      arr[idx] += e.count ?? 1;
     });
     return arr;
   }, [events, windowH]);
