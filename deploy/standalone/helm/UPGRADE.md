@@ -366,3 +366,19 @@ Readers use `runtimewire.Visit` and commit the parent offset after every
 member succeeds. An operator can disable packing immediately. Keep compatible
 readers until the last packed offset has expired or has been processed by
 every consumer that still needs it. Topic retention continues to govern replay.
+
+### Tracee readiness
+
+Deploy the updated relay image together with this chart. Set `tracee.relayImage`
+if `traceeBridge.image` still contains an older relay. The relay binds
+`127.0.0.1:3367` on each node. Set `tracee.readinessPort` to an unused port
+if needed. The kubelet checks `/readyz` there. It succeeds only when Tracee
+answers `GET http://127.0.0.1:3366/healthz` with HTTP 200 and the exact body
+`OK`. The bridge and Kafka have separate delivery checks.
+
+With the stock `aquasec/tracee:0.24.1` image the chart loads a second policy
+for the internal heartbeat. The exclusions match all 71 public entries in
+the image's `default` set, including bundled signatures. When changing the
+image or its signatures, check `/tracee/tracee list --wide` against those
+exclusions and verify the native heartbeat with the collection policy active.
+Other image tags skip the version-specific policy.

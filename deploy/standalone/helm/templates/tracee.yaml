@@ -1,4 +1,5 @@
 {{- if .Values.tracee.enabled }}
+{{- $needsHeartbeatPolicy := eq (toString .Values.tracee.image.tag) "0.24.1" }}
 apiVersion: v1
 kind: ServiceAccount
 metadata:
@@ -187,6 +188,36 @@ data:
         - event: security_bpf
         - event: security_bpf_map
         - event: security_kernel_read_file
+  {{- if $needsHeartbeatPolicy }}
+  # In Tracee 0.24.1 the internal heartbeat_event can only be selected via
+  # the default set. Exclude every public default (including signatures)
+  # in a separate policy so the collection rules above remain independent.
+  heartbeat.yaml: |
+    apiVersion: tracee.aquasec.com/v1beta1
+    kind: Policy
+    metadata:
+      name: tracee-heartbeat
+    spec:
+      scope: [container]
+      defaultActions: [log]
+      rules:
+        - event: default
+        - event: "-creat,-chmod,-fchmod,-chown,-fchown,-lchown,-ptrace"
+        - event: "-setuid,-setgid,-setpgid,-setreuid,-setregid,-setresuid,-setresgid,-setfsuid,-setfsgid"
+        - event: "-init_module,-fchownat,-fchmodat,-setns,-process_vm_readv,-process_vm_writev"
+        - event: "-finit_module,-memfd_create,-move_mount,-sched_process_exec,-security_inode_unlink"
+        - event: "-security_socket_connect,-security_socket_accept,-security_socket_bind"
+        - event: "-security_sb_mount,-security_sb_umount,-net_tcp_connect,-container_create,-container_remove"
+        - event: "-net_packet_icmp,-net_packet_icmpv6,-net_packet_dns_request,-net_packet_dns_response"
+        - event: "-net_packet_http_request,-net_packet_http_response"
+        - event: "-stdio_over_socket,-k8s_api_connection,-aslr_inspection,-proc_mem_code_injection"
+        - event: "-docker_abuse,-scheduled_task_mod,-ld_preload,-cgroup_notify_on_release,-default_loader_mod"
+        - event: "-sudoers_modification,-sched_debug_recon,-system_request_key_mod,-cgroup_release_agent"
+        - event: "-rcd_modification,-core_pattern_modification,-proc_kcore_read,-proc_mem_access"
+        - event: "-hidden_file_created,-anti_debugging,-ptrace_code_injection,-process_vm_write_inject"
+        - event: "-disk_mount,-dynamic_code_loading,-fileless_execution,-illegitimate_shell,-kernel_module_loading"
+        - event: "-k8s_cert_theft,-proc_fops_hooking,-syscall_hooking,-dropped_executable"
+  {{- end }}
 ---
 apiVersion: apps/v1
 kind: DaemonSet
@@ -240,7 +271,12 @@ spec:
             - --server=metrics
             - --server=healthz
             - --policy=/policies/wolfee-watcher.yaml
+            {{- if $needsHeartbeatPolicy }}
+            - --policy=/policies/heartbeat.yaml
+            {{- end }}
           env:
+            - name: TRACEE_READINESS_PORT
+              value: {{ .Values.tracee.readinessPort | quote }}
             - name: DELIVERY_SPOOL_DIR
               value: /var/lib/wolfee-source
             {{- if .Values.tracee.podmanInventory }}
@@ -287,10 +323,13 @@ spec:
               readOnly: true
           resources:
             {{- toYaml .Values.tracee.resources | nindent 12 }}
+          # hostNetwork lets the kubelet reach the relay on node loopback.
           readinessProbe:
             httpGet:
-              path: /healthz
-              port: metrics
+              host: 127.0.0.1
+              path: /readyz
+              port: {{ .Values.tracee.readinessPort }}
+            timeoutSeconds: 3
             periodSeconds: 5
       volumes:
         - name: relay

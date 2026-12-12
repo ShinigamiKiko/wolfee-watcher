@@ -274,6 +274,13 @@ func run() error {
 		return err
 	}
 	defer journal.file.Close()
+	if port := os.Getenv("TRACEE_READINESS_PORT"); port != "" {
+		srv, err := startReadiness(port)
+		if err != nil {
+			return err
+		}
+		defer srv.Close()
+	}
 	cmd := exec.CommandContext(ctx, "/tracee/tracee", os.Args[1:]...)
 	cmd.Stderr = os.Stderr
 	cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGTERM) }

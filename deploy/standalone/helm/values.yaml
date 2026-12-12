@@ -304,6 +304,8 @@ tracee:
   perfBufferSize: 4096
   spoolHostPath: /var/lib/wolfee-watcher/tracee-source
   podmanInventory: false
+  # Node loopback only. Requires a tracee-relay image with the readiness handler.
+  readinessPort: 3367
   # Defaults to the bridge image containing /tracee-relay.
   relayImage: {}
   resources:

@@ -18,6 +18,10 @@ ui:
     enabled: false
 tracee:
   podmanInventory: true
+  relayImage:
+    repository: localhost/wolfee-watcher/tracee-relay
+    tag: heartbeat-m2smkamu
+    pullPolicy: Never
 traceeBridge:
   image:
     repository: localhost/wolfee-watcher/tracee-bridge
