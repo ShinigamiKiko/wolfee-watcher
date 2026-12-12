@@ -31,14 +31,20 @@ type postureSave struct {
 }
 
 type postureRunner struct {
-	st    *store.Store
-	hub   *hub.Hub
-	seen  map[string]map[string]int64
-	saved map[string]postureSave
+	st       *store.Store
+	hub      *hub.Hub
+	seen     map[string]map[string]int64
+	saved    map[string]postureSave
+	checks   *sensorChecks
+	revision string
 }
 
-func runPosture(ctx context.Context, st *store.Store, h *hub.Hub) {
-	r := &postureRunner{st: st, hub: h, seen: map[string]map[string]int64{}, saved: map[string]postureSave{}}
+func runPosture(ctx context.Context, st *store.Store, h *hub.Hub, checks *sensorChecks) {
+	var changed <-chan struct{}
+	if checks != nil {
+		changed = checks.changed
+	}
+	r := &postureRunner{st: st, hub: h, checks: checks, seen: map[string]map[string]int64{}, saved: map[string]postureSave{}}
 	t := time.NewTicker(postureInterval)
 	defer t.Stop()
 	for {
@@ -46,8 +52,9 @@ func runPosture(ctx context.Context, st *store.Store, h *hub.Hub) {
 		case <-ctx.Done():
 			return
 		case <-t.C:
-			r.tick(ctx)
+		case <-changed:
 		}
+		r.tick(ctx)
 	}
 }
 
@@ -56,24 +63,41 @@ func (r *postureRunner) tick(ctx context.Context) {
 	if len(snaps) == 0 {
 		return
 	}
-	raw, err := r.st.ListPolicies(ctx)
+	load, cancel := context.WithTimeout(ctx, 5*time.Second)
+	raw, err := r.st.ListPolicies(load)
+	cancel()
 	if err != nil {
 		slog.Warn("posture_policies_failed", "component", "kvisior/posture", "error", err)
 		return
 	}
+	revision := store.PolicyRevision(raw)
+	if revision != r.revision {
+		r.saved = map[string]postureSave{}
+		r.revision = revision
+	}
 	policies := make([]posture.Policy, 0, len(raw))
 	for _, blob := range raw {
 		var p posture.Policy
-		if json.Unmarshal(blob, &p) == nil && (p.DetType == "Build" || p.DetType == "Deploy") {
+		if json.Unmarshal(blob, &p) == nil && (p.Enabled == nil || *p.Enabled) && (p.DetType == "Build" || p.DetType == "Deploy") {
 			policies = append(policies, p)
 		}
+	}
+	if len(policies) == 0 {
+		clear(r.seen)
+		return
 	}
 	for _, ev := range snaps {
 		cluster := ev.Cluster
 		if cluster == "" {
 			cluster = store.DefaultCluster
 		}
-		if err := r.evaluate(ctx, cluster, ev.Data, policies); err != nil && ctx.Err() == nil {
+		if !r.checks.fresh(cluster) {
+			continue
+		}
+		task, stop := context.WithTimeout(ctx, 15*time.Second)
+		err := r.evaluate(task, cluster, ev.Data, policies)
+		stop()
+		if err != nil && ctx.Err() == nil {
 			slog.Warn("posture_evaluation_failed", "component", "kvisior/posture", "cluster", cluster, "error", err)
 		}
 	}
@@ -85,9 +109,17 @@ func (r *postureRunner) evaluate(ctx context.Context, cluster string, data json.
 		return err
 	}
 	scope := r.st.Cluster(cluster)
-	blobs, err := scope.ListImageHistories(ctx)
-	if err != nil {
-		return err
+	var build, deploy bool
+	for _, p := range policies {
+		build = build || p.DetType == "Build"
+		deploy = deploy || p.DetType == "Deploy"
+	}
+	var blobs []json.RawMessage
+	if build {
+		blobs, err = scope.ListImageHistories(ctx)
+		if err != nil {
+			return err
+		}
 	}
 	histories := make([]posture.History, 0, len(blobs))
 	for _, b := range blobs {
@@ -98,9 +130,12 @@ func (r *postureRunner) evaluate(ctx context.Context, cluster string, data json.
 	}
 	now := time.Now()
 	ev := posture.Evaluator{Cluster: cluster, Now: now}
-	findings := map[string][]posture.Finding{
-		"build":  ev.Build(policies, snap, histories),
-		"deploy": ev.Deploy(policies, snap),
+	findings := map[string][]posture.Finding{}
+	if build {
+		findings["build"] = ev.Build(policies, snap, histories)
+	}
+	if deploy {
+		findings["deploy"] = ev.Deploy(policies, snap)
 	}
 
 	prev := r.seen[cluster]
@@ -175,7 +210,7 @@ func (r *postureRunner) evaluate(ctx context.Context, cluster string, data json.
 	return nil
 }
 
-func postureHandler(st *store.Store) http.HandlerFunc {
+func postureHandler(st *store.Store, checks *sensorChecks) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet {
 			writeAPIError(w, http.StatusMethodNotAllowed, "method not allowed")
@@ -186,7 +221,10 @@ func postureHandler(st *store.Store) http.HandlerFunc {
 			writeAPIError(w, http.StatusBadRequest, "type must be build or deploy")
 			return
 		}
-		state, err := st.Cluster(clusterctx.ForRead(r)).Posture(r.Context(), vtype)
+		cluster := clusterctx.ForRead(r)
+		ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+		defer cancel()
+		state, err := st.Cluster(cluster).Posture(ctx, vtype)
 		if errors.Is(err, store.ErrPostureUnavailable) {
 			writeJSON(w, http.StatusOK, map[string]any{"unavailable": true, "findings": []any{}})
 			return
@@ -195,6 +233,11 @@ func postureHandler(st *store.Store) http.HandlerFunc {
 			slog.Error("posture_query_failed", "component", "kvisior/posture", "error", err)
 			writeAPIError(w, http.StatusInternalServerError, "query failed")
 			return
+		}
+		if !state.Disabled && (state.Stale || state.EvaluatedAt == nil || time.Since(*state.EvaluatedAt) > postureRefreshEvery+2*postureInterval || !checks.fresh(cluster)) {
+			state.Stale = true
+			state.Findings = json.RawMessage("[]")
+			state.Count = 0
 		}
 		writeJSON(w, http.StatusOK, state)
 	}

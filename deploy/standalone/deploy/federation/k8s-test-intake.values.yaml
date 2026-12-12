@@ -22,6 +22,12 @@ sensor:
     repository: localhost/wolfee-watcher/sensor
     tag: sentry-uutmacwi
     pullPolicy: Never
+scannerAgent:
+  replicaCount: 1
+  image:
+    repository: localhost/wolfee-watcher/scanner-agent
+    tag: hub-etopfxjd
+    pullPolicy: Never
 sentryAudit:
   replicaCount: 1
   image:

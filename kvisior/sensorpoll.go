@@ -10,15 +10,44 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/wolfee-watcher/kvisior/internal/clusterctx"
 	"github.com/wolfee-watcher/kvisior/internal/hub"
 )
 
+// Only a successful edge read (including a validated 304) refreshes the
+// lease. collected_at can legitimately stay the same on an idle cluster.
+type sensorChecks struct {
+	last    sync.Map
+	changed chan struct{}
+}
+
+func (s *sensorChecks) fresh(cluster string) bool {
+	if s == nil {
+		return true
+	}
+	t, ok := s.last.Load(cluster)
+	return ok && time.Since(t.(time.Time)) < 100*time.Second
+}
+func (s *sensorChecks) confirm(cluster string, changed bool) {
+	if s == nil {
+		return
+	}
+	recovered := !s.fresh(cluster)
+	s.last.Store(cluster, time.Now())
+	if changed || recovered {
+		select {
+		case s.changed <- struct{}{}:
+		default:
+		}
+	}
+}
+
 // A hub does not run the in-cluster collector. Read through each configured
 // federation edge so the index and SSE subscribers share the latest snapshot.
-func (f *federation) watchSensor(ctx context.Context, cluster string, publish hub.Publisher) {
+func (f *federation) watchSensor(ctx context.Context, cluster string, publish hub.Publisher, checks *sensorChecks) {
 	var etag string
 	interval := time.NewTicker(30 * time.Second)
 	defer interval.Stop()
@@ -29,8 +58,12 @@ func (f *federation) watchSensor(ctx context.Context, cluster string, publish hu
 			var next string
 			next, err = f.fetchSensor(attempt, cluster, ep.url, etag, publish)
 			if err == nil {
+				checks.confirm(cluster, next == "" || next != etag)
 				etag = next
 			}
+		} else if err == nil && checks != nil {
+			checks.last.Delete(cluster)
+			etag = ""
 		}
 		cancel()
 		if err != nil && ctx.Err() == nil {

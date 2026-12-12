@@ -3,14 +3,25 @@ package main
 import (
 	"context"
 	"errors"
-	"github.com/wolfee-watcher/kvisior/internal/kafka"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"reflect"
 	"testing"
 	"time"
+
+	"github.com/wolfee-watcher/kvisior/internal/kafka"
+	"github.com/wolfee-watcher/kvisior/internal/store"
 )
+
+func TestHealthUnavailableStore(t *testing.T) {
+	t.Setenv("POSTGRES_DSN", "")
+	w := httptest.NewRecorder()
+	healthHandler(store.FromPool(nil), nil, nil, nil)(w, httptest.NewRequest("GET", "/health", nil))
+	if w.Code != http.StatusServiceUnavailable {
+		t.Fatalf("unavailable store: %d %s", w.Code, w.Body)
+	}
+}
 
 func TestRuntimeRequiredForEdgeHealth(t *testing.T) {
 	t.Setenv("POSTGRES_DSN", "")

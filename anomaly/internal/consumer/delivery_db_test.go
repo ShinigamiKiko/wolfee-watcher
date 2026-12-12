@@ -56,7 +56,9 @@ func TestAnomalyDeliveryReplay(t *testing.T) {
 	c.pool = pool
 	c.bcast = broadcast.New()
 	c.recordMemfd(&AnomalyEvent{SrcNamespace: "src", SrcPod: "sample", SrcPID: "7", Ts: time.Now()})
-	r := &kgo.Record{Topic: "events", Partition: 0, Offset: 10, Value: event(map[string]any{"namespace": "src", "pod": "sample", "pid": "7", "syscall": "execve"})}
+	// A Kafka timestamp establishes that this live event occurred after
+	// policy activation even when the sensor omits its timestamp.
+	r := &kgo.Record{Topic: "events", Partition: 0, Offset: 10, Timestamp: time.Now(), Value: event(map[string]any{"namespace": "src", "pod": "sample", "pid": "7", "syscall": "execve"})}
 	if err := c.persistRecord(ctx, r); err != nil {
 		t.Fatal(err)
 	}

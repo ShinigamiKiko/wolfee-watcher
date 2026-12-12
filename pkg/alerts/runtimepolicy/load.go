@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 )
@@ -38,6 +39,10 @@ func Load(ctx context.Context, pool *pgxpool.Pool) ([]Rule, error) {
 
 // FirstMatch checks the original sensor record before storing a derived detection.
 func FirstMatch(ctx context.Context, pool *pgxpool.Pool, raw []byte) (string, error) {
+	return FirstMatchAt(ctx, pool, raw, time.Time{})
+}
+
+func FirstMatchAt(ctx context.Context, pool *pgxpool.Pool, raw []byte, fallback time.Time) (string, error) {
 	var event map[string]any
 	if err := json.Unmarshal(raw, &event); err != nil {
 		return "", err
@@ -48,7 +53,7 @@ func FirstMatch(ctx context.Context, pool *pgxpool.Pool, raw []byte) (string, er
 	}
 	matcher := New()
 	matcher.Replace(active)
-	for _, hit := range matcher.Match(event) {
+	for _, hit := range matcher.MatchAt(event, fallback) {
 		return hit.RuleID, nil
 	}
 	return "", nil

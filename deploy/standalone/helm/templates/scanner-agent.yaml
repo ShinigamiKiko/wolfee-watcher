@@ -9,6 +9,11 @@ metadata:
     app.kubernetes.io/name: scanner-agent
 spec:
   replicas: {{ .Values.scannerAgent.replicaCount }}
+  {{- if eq (int .Values.scannerAgent.replicaCount) 1 }}
+  # Avoid two processes draining the same delivery volume during an update.
+  strategy:
+    type: Recreate
+  {{- end }}
   selector:
     matchLabels:
       app.kubernetes.io/name: scanner-agent

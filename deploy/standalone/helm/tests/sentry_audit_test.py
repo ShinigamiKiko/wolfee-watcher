@@ -24,9 +24,9 @@ class SentryAuditChartTest(unittest.TestCase):
             "ui.agentEdge.hubURL=https://example.invalid", "ui.agentEdge.keySecret=edge",
             "ui.agentEdge.caConfigMap=edge-ca", "ui.agentEdge.topic=agents",
             "ui.agentEdge.certServer=https://cert-server:8092", "postgres.enabled=false",
-            "sensor.replicaCount=1", "sentryAudit.replicaCount=1", "sentryAudit.auditLog.enabled=true",
+            "sensor.replicaCount=1", "scannerAgent.replicaCount=1", "sentryAudit.replicaCount=1", "sentryAudit.auditLog.enabled=true",
         )
-        for name in ("sensor", "sentry-audit"):
+        for name in ("sensor", "sentry-audit", "scanner-agent"):
             spec = named(docs, "Deployment", name)[0]["spec"]
             self.assertEqual(spec["strategy"], {"type": "Recreate"})
             pod = spec["template"]["spec"]

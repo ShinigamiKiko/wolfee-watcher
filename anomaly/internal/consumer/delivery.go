@@ -137,7 +137,7 @@ func (c *Consumer) persistRecord(ctx context.Context, r *kgo.Record) error {
 	var ruleID string
 	err := c.retry(ctx, "policy", &c.emitFailures, r, func(attempt context.Context) error {
 		var err error
-		ruleID, err = runtimepolicy.FirstMatch(attempt, c.pool, r.Value)
+		ruleID, err = runtimepolicy.FirstMatchAt(attempt, c.pool, r.Value, r.Timestamp)
 		return err
 	})
 	if err != nil {

@@ -1,4 +1,5 @@
 import { apiFetch } from '../../data/cluster';
+import { postureState } from './postureState.mjs';
 import { useState, useMemo, useEffect, useRef } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useBridge } from '../../context/BridgeContext';
@@ -284,59 +285,50 @@ export function Violations() {
     }
     return m;
   }, [violations, ruleDetType]);
-  const [posture, setPosture] = useState({ build: null, deploy: null, unavailable: false });
-  const postureSeen = useRef({ build: undefined, deploy: undefined });
+  const [posture, setPosture] = useState({});
   useEffect(() => {
-    let alive = true;
-    postureSeen.current = { build: undefined, deploy: undefined };
-    const load = () =>
-      Promise.all(
-        ['build', 'deploy'].map(type =>
-          apiFetch(`/v1/posture?type=${type}`, { credentials: 'same-origin' })
-            .then(r => (r.ok ? r.json() : null))
-            .catch(() => null),
-        ),
-      ).then(([build, deploy]) => {
-        if (!alive) return;
-        if (build?.unavailable || deploy?.unavailable) {
-          setPosture(prev => (prev.unavailable ? prev : { build: null, deploy: null, unavailable: true }));
-          return;
-        }
-        const fresh = (type, res) => Array.isArray(res?.findings) && res.evaluatedAt !== postureSeen.current[type];
-        const nextBuild = fresh('build', build),
-          nextDeploy = fresh('deploy', deploy);
-        if (!nextBuild && !nextDeploy) return;
-        if (nextBuild) postureSeen.current.build = build.evaluatedAt;
-        if (nextDeploy) postureSeen.current.deploy = deploy.evaluatedAt;
-        setPosture(prev => ({
-          build: nextBuild ? build.findings : prev.build,
-          deploy: nextDeploy ? deploy.findings : prev.deploy,
-          unavailable: false,
-        }));
-      });
-    load();
-    const t = setInterval(load, POSTURE_REFRESH_MS);
+    const controller = new AbortController();
+    let timer;
+    const load = async () => {
+      const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(15000)]);
+      const [build, deploy] = await Promise.all(
+        ['build', 'deploy'].map(async type => {
+          try {
+            const response = await apiFetch('/v1/posture?type=' + type, { signal, cache: 'no-store' });
+            return postureState(response.ok ? await response.json() : null);
+          } catch {
+            return postureState(null);
+          }
+        }),
+      );
+      if (controller.signal.aborted) return;
+      setPosture({ build, deploy });
+      timer = setTimeout(load, POSTURE_REFRESH_MS);
+    };
+    void load();
     return () => {
-      alive = false;
-      clearInterval(t);
+      controller.abort();
+      clearTimeout(timer);
     };
   }, [rulesVersion]);
 
-  const localPosture = posture.unavailable;
   const buildViolations = useMemo(
-    () => (localPosture ? evalBuildViolations(buildRules, clusterImages, histories) : posture.build || []),
-    [localPosture, posture.build, buildRules, clusterImages, histories],
+    () =>
+      posture.build?.legacy ? evalBuildViolations(buildRules, clusterImages, histories) : posture.build?.findings || [],
+    [posture.build, buildRules, clusterImages, histories],
   );
   const deployViolations = useMemo(
-    () => (localPosture ? evalDeployViolations(deployRules, workloads, snapshot) : posture.deploy || []),
-    [localPosture, posture.deploy, deployRules, workloads, snapshot],
+    () =>
+      posture.deploy?.legacy ? evalDeployViolations(deployRules, workloads, snapshot) : posture.deploy?.findings || [],
+    [posture.deploy, deployRules, workloads, snapshot],
   );
 
   useEffect(() => {
-    if (!localPosture) return;
-    for (const v of buildViolations) recordBuildDeploy(v, 'Build');
-    for (const v of deployViolations) recordBuildDeploy(v, 'Deploy');
-  }, [localPosture, buildViolations, deployViolations]);
+    if (posture.build?.legacy) for (const v of buildViolations) recordBuildDeploy(v, 'Build');
+    if (posture.deploy?.legacy) for (const v of deployViolations) recordBuildDeploy(v, 'Deploy');
+  }, [posture, buildViolations, deployViolations]);
+  const buildNotice = posture.build ? posture.build.message : 'Loading the build assessment…';
+  const deployNotice = posture.deploy ? posture.deploy.message : 'Loading the deployment assessment…';
 
   const q = search.toLowerCase();
   const bySev = v => sevChecked.includes(v.sev);
@@ -625,7 +617,12 @@ export function Violations() {
             apiRules.length > 0 ? (
               <>
                 <span className="t-accent">{activePolicies}</span> {apiRules.length === 1 ? 'policy' : 'policies'}{' '}
-                active · <span className="t-ok">{totalViolations}</span> total violations
+                active ·{' '}
+                {buildNotice || deployNotice ? (
+                  <span className="t-warning">{totalViolations} known violations · assessments incomplete</span>
+                ) : (
+                  <span className="t-ok">{totalViolations} total violations</span>
+                )}
               </>
             ) : (
               <>
@@ -706,9 +703,10 @@ export function Violations() {
                 <tbody>
                   {filteredBuild.length === 0 ? (
                     <EmptyRow cols={6}>
-                      {buildRules.length === 0
-                        ? 'No Build policies - create one in Policy Management'
-                        : 'No build violations detected in scanned images'}
+                      {buildNotice ||
+                        (posture.build?.disabled || buildRules.length === 0
+                          ? 'No active Build policies. Enable one in Policy Management.'
+                          : 'No build violations detected in scanned images')}
                     </EmptyRow>
                   ) : (
                     paginate(sortRows(filteredBuild, buildCols, buildDeployTimeOf)).map((v, i) => (
@@ -747,9 +745,10 @@ export function Violations() {
                 <tbody>
                   {filteredDeploy.length === 0 ? (
                     <EmptyRow cols={8}>
-                      {deployRules.length === 0
-                        ? 'No Deploy policies - create one in Policy Management'
-                        : 'No deploy violations in current workloads'}
+                      {deployNotice ||
+                        (posture.deploy?.disabled || deployRules.length === 0
+                          ? 'No active Deploy policies. Enable one in Policy Management.'
+                          : 'No deploy violations in current workloads')}
                     </EmptyRow>
                   ) : (
                     paginate(sortRows(filteredDeploy, deployCols, buildDeployTimeOf)).map((v, i) => (

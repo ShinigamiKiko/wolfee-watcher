@@ -10,10 +10,12 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
 type Event struct {
+	Replay  bool            `json:"replay,omitempty"`
 	Type    string          `json:"type"`
 	Cluster string          `json:"cluster,omitempty"`
 	Data    json.RawMessage `json:"data"`
@@ -25,7 +27,7 @@ type Publisher interface {
 
 type Hub struct {
 	mu       sync.Mutex
-	clients  map[chan<- Event]struct{}
+	clients  map[*subscriber]struct{}
 	buf      []Event
 	bufBytes int
 	bufMax   int
@@ -43,7 +45,7 @@ var latestOnly = map[string]bool{
 
 func New(bufMax int) *Hub {
 	return &Hub{
-		clients: make(map[chan<- Event]struct{}),
+		clients: make(map[*subscriber]struct{}),
 		bufMax:  bufMax,
 		latest:  make(map[string]Event),
 	}
@@ -63,12 +65,46 @@ func (h *Hub) Publish(e Event) {
 			h.buf = h.buf[1:]
 		}
 	}
-	for ch := range h.clients {
-		select {
-		case ch <- e:
-		default:
+	for sub := range h.clients {
+		if !sub.filter.match(e) || sub.slow {
+			continue
 		}
+		msg := streamEvent(e, sub.filter.refs)
+		n := int64(len(msg.Data))
+		// Allow one full-size legacy snapshot, but never let a stalled
+		// subscriber pin an unbounded sequence of them.
+		if pending := sub.bytes.Add(n); pending <= maxBufBytes || pending == n {
+			select {
+			case sub.live <- msg:
+				continue
+			default:
+			}
+		}
+		sub.bytes.Add(-n)
+		sub.slow = true
+		close(sub.overflow)
+		slog.Warn("sse_client_overflow", "component", "kvisior/hub", "cluster", sub.filter.cluster)
 	}
+}
+
+type streamFilter struct {
+	cluster                                 string
+	refs, auditOnly, markReplay, skipReplay bool
+}
+
+func (f streamFilter) match(e Event) bool {
+	if f.cluster != "" && f.cluster != "*" && e.Cluster != "" && e.Cluster != f.cluster {
+		return false
+	}
+	return !f.auditOnly || e.Type == "audit_event" || e.Type == "audit_event_update" || e.Type == "audit_event_silenced"
+}
+
+type subscriber struct {
+	filter   streamFilter
+	live     chan Event
+	overflow chan struct{}
+	bytes    atomic.Int64
+	slow     bool // protected by Hub.mu
 }
 
 func (h *Hub) Latest(typ string) []Event {
@@ -84,56 +120,84 @@ func (h *Hub) Latest(typ string) []Event {
 }
 
 func (h *Hub) Subscribe(ctx context.Context) <-chan Event {
-	live := make(chan Event, 256)
-	h.mu.Lock()
-	if len(h.clients) >= maxClients {
-		h.mu.Unlock()
-		slog.Warn("sse_client_rejected", "component", "kvisior/hub", "max_clients", maxClients)
+	out, _ := h.subscribe(ctx, streamFilter{})
+	if out == nil {
 		closed := make(chan Event)
 		close(closed)
 		return closed
 	}
-	snap := make([]Event, 0, len(h.latest)+len(h.buf))
-	for _, e := range h.latest {
-		snap = append(snap, e)
+	return out
+}
+
+func (h *Hub) subscribe(ctx context.Context, filter streamFilter) (<-chan Event, <-chan struct{}) {
+	h.mu.Lock()
+	if len(h.clients) >= maxClients {
+		h.mu.Unlock()
+		slog.Warn("sse_client_rejected", "component", "kvisior/hub", "max_clients", maxClients)
+		return nil, nil
 	}
-	snap = append(snap, h.buf...)
-	h.clients[live] = struct{}{}
+	sub := &subscriber{filter: filter, live: make(chan Event, 256), overflow: make(chan struct{})}
+	var snap []Event
+	if !filter.skipReplay {
+		add := func(e Event) {
+			if filter.match(e) {
+				e.Replay = filter.markReplay
+				snap = append(snap, streamEvent(e, filter.refs))
+			}
+		}
+		for _, e := range h.latest {
+			add(e)
+		}
+		for _, e := range h.buf {
+			add(e)
+		}
+	}
+	h.clients[sub] = struct{}{}
 	nClients := len(h.clients)
 	h.mu.Unlock()
 	slog.Info("sse_client_connected", "component", "kvisior/hub", "clients", nClients, "replayed", len(snap), "summary", summarizeBuffer(snap))
 
-	out := make(chan Event, 256)
+	out := make(chan Event)
 	go func() {
 		defer close(out)
 		defer func() {
 			h.mu.Lock()
-			delete(h.clients, live)
+			delete(h.clients, sub)
 			n := len(h.clients)
 			h.mu.Unlock()
 			slog.Info("sse_client_disconnected", "component", "kvisior/hub", "clients", n)
 		}()
-		for _, e := range snap {
+		send := func(e Event) bool {
 			select {
 			case out <- e:
+				return true
+			case <-sub.overflow:
 			case <-ctx.Done():
+			}
+			return false
+		}
+		for i, e := range snap {
+			if !send(e) {
 				return
 			}
+			snap[i] = Event{}
 		}
+		snap = nil
 		for {
 			select {
-			case e := <-live:
-				select {
-				case out <- e:
-				case <-ctx.Done():
+			case e := <-sub.live:
+				sub.bytes.Add(-int64(len(e.Data)))
+				if !send(e) {
 					return
 				}
+			case <-sub.overflow:
+				return
 			case <-ctx.Done():
 				return
 			}
 		}
 	}()
-	return out
+	return out, sub.overflow
 }
 
 func summarizeBuffer(buf []Event) string {
@@ -153,9 +217,21 @@ func summarizeBuffer(buf []Event) string {
 }
 
 func (h *Hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	fl, ok := w.(http.Flusher)
-	if !ok {
+	if _, ok := w.(http.Flusher); !ok {
 		http.Error(w, "streaming unsupported", http.StatusInternalServerError)
+		return
+	}
+	q := r.URL.Query()
+	ctx, cancel := context.WithCancel(r.Context())
+	defer cancel()
+	ch, overflow := h.subscribe(ctx, streamFilter{
+		cluster: strings.TrimSpace(q.Get("cluster")), refs: q.Get("snapshot") == "ref",
+		auditOnly: q.Get("feed") == "audit", markReplay: q.Get("replay") == "mark",
+		skipReplay: q.Get("replay") == "none",
+	})
+	if ch == nil {
+		w.Header().Set("Retry-After", "10")
+		http.Error(w, "stream capacity exhausted", http.StatusServiceUnavailable)
 		return
 	}
 	w.Header().Set("Content-Type", "text/event-stream")
@@ -163,34 +239,42 @@ func (h *Hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Connection", "keep-alive")
 	w.Header().Set("X-Accel-Buffering", "no")
 
-	want := strings.TrimSpace(r.URL.Query().Get("cluster"))
-
-	ch := h.Subscribe(r.Context())
-	// Complete the SSE handshake even if the replay buffer is empty.
-	fl.Flush()
+	control := http.NewResponseController(w)
+	write := func(data string) error {
+		_ = control.SetWriteDeadline(time.Now().Add(15 * time.Second))
+		defer control.SetWriteDeadline(time.Time{})
+		if data != "" {
+			if _, err := io.WriteString(w, data); err != nil {
+				return err
+			}
+		}
+		return control.Flush()
+	}
+	if write("") != nil {
+		return
+	}
 	ping := time.NewTicker(25 * time.Second)
 	defer ping.Stop()
-
 	for {
 		select {
 		case e, ok := <-ch:
 			if !ok {
+				select {
+				case <-overflow:
+					_ = write("event: resync\ndata: {}\n\n")
+				default:
+				}
 				return
 			}
-			if want != "" && want != "*" && e.Cluster != "" && e.Cluster != want {
-				continue
-			}
-			b, _ := json.Marshal(streamEvent(e, r.URL.Query().Get("snapshot") == "ref"))
-			if _, err := io.WriteString(w, "data: "+string(b)+"\n\n"); err != nil {
+			b, err := json.Marshal(e)
+			if err != nil || write("data: "+string(b)+"\n\n") != nil {
 				return
 			}
-			fl.Flush()
 		case <-ping.C:
-			if _, err := io.WriteString(w, ": ping\n\n"); err != nil {
+			if write(": ping\n\n") != nil {
 				return
 			}
-			fl.Flush()
-		case <-r.Context().Done():
+		case <-ctx.Done():
 			return
 		}
 	}

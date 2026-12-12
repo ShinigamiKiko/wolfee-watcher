@@ -111,7 +111,7 @@ func TestAgentRetriesBeforeCommit(t *testing.T) {
 
 func TestAgentBadMemberIsolation(t *testing.T) {
 	key := bytes.Repeat([]byte{1}, 32)
-	for path, field := range map[string]string{"/internal/push/audit": "events", agentwire.AuditLogPath: "records", "/internal/alert-log": "alerts"} {
+	for path, field := range map[string]string{"/internal/push/audit": "events", agentwire.AuditLogPath: "records", "/internal/alert-log": "alerts", "/internal/push/histories": "histories"} {
 		body := []byte(fmt.Sprintf(`{"%s":[{"id":"one"},{"id":"bad"},{"id":"two"}]}`, field))
 		r := agentwire.Record(key, "demo", "agents", path, body)
 		r.Offset = 9
@@ -167,12 +167,12 @@ func TestAgentHealth(t *testing.T) {
 	p.failedFetch.Store(old)
 	p.failedCommit.Store(old)
 	p.lastFetch.Store(old)
-	p.recoverAgentIdle(now)
+	p.recoverIdle(now)
 	if p.failedFetch.Load() == 0 || p.failedCommit.Load() == 0 {
 		t.Fatal("poll timeout is not proof of recovery")
 	}
 	p.OnBrokerRead(kgo.BrokerMetadata{}, 1, 0, 0, 0, nil)
-	p.recoverAgentIdle(now)
+	p.recoverIdle(now)
 	if _, ready, _ := c.AgentHealth(); !ready {
 		t.Fatal("healthy idle partition did not recover")
 	}

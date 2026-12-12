@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/wolfee-watcher/anomaly-detector/engine"
 	"github.com/wolfee-watcher/kvisior/internal/clusterctx"
 	"github.com/wolfee-watcher/kvisior/internal/store"
 	alertspkg "github.com/wolfee-watcher/pkg/alerts"
@@ -66,11 +67,13 @@ func startDatabaseServices(ctx context.Context, st *store.Store, pool *pgxpool.P
 	regCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	if clusterctx.Hub() {
 		slog.Info("local_cluster_skipped", "component", "kvisior/main")
+		go engine.RunCleanup(ctx, pool)
 	} else if err := st.EnsureCluster(regCtx, clusterctx.Local()); err != nil {
 		slog.Error("local_cluster_register_failed", "component", "kvisior/main", "cluster", clusterctx.Local(), "error", err)
 	}
 	cancel()
 	go st.RunAuditRetentionSync(ctx)
+	go st.RunPartitions(ctx)
 	go st.RunRetention(ctx)
 	go alertspkg.RunCleanup(ctx, pool)
 	go alertspkg.RunWebhookDelivery(ctx, pool)

@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { sseUrl } from '../../data/cluster';
+import { subscribeEvents } from '../../data/eventStream.mjs';
+import { mergeAuditWindow } from './windowEvents.mjs';
 import { fetchEvents, fetchSummary } from './api';
 import { EventDetail, EventTable, isDanger, normalizeEvent, num, objText } from './shared';
 
@@ -26,6 +28,9 @@ export function Monitoring({
   const [lastHour, setLastHour] = useState(null);
   const [error, setError] = useState('');
   const [loaded, setLoaded] = useState(false);
+  const [connected, setConnected] = useState(false);
+  const [refresh, setRefresh] = useState(0);
+  const changes = useRef(null);
   const [fresh, setFresh] = useState(() => new Set());
 
   const boxRef = useRef(null);
@@ -41,30 +46,51 @@ export function Monitoring({
     bufferRef.current = [];
     setPending(0);
     setFresh(new Set(incoming.map(e => e.key)));
-    setEvents(prev => {
-      const seen = new Set(incoming.map(e => e.uid).filter(Boolean));
-      const rest = prev.filter(e => !e.uid || !seen.has(e.uid));
-      return [...incoming.slice().reverse(), ...rest].slice(0, sizeRef.current);
-    });
+    if (changes.current) for (const row of incoming) changes.current.set(row.uid, row);
+    setEvents(prev => mergeAuditWindow(incoming, prev, sizeRef.current));
   }, []);
 
   useEffect(() => {
-    let alive = true;
+    if (paused) return;
+    const controller = new AbortController();
+    const pending = new Map();
+    changes.current = pending;
     setLoaded(false);
-    fetchEvents({ hours: 24, limit: windowSize })
+    fetchEvents(
+      { hours: 24, limit: windowSize },
+      {
+        signal: AbortSignal.any([controller.signal, AbortSignal.timeout(15000)]),
+      },
+    )
       .then(data => {
-        if (!alive) return;
+        if (controller.signal.aborted) return;
         const rows = (data.events || []).map(r => normalizeEvent(r.data, r));
-        setEvents(rows);
-        setSelected(prev => prev || rows.find(isDanger) || rows[0] || null);
+        // Apply live updates and silences that arrived after this request began.
+        const current = rows.flatMap(row => {
+          const change = pending.get(row.uid);
+          if (typeof change === 'function') return [change(row)];
+          return change === undefined ? [row] : [];
+        });
+        const incoming = [...pending.values()].filter(row => row && typeof row !== 'function');
+        const latest = mergeAuditWindow(incoming, current, windowSize);
+        setEvents(latest);
+        setSelected(
+          prev => latest.find(row => row.uid && row.uid === prev?.uid) || latest.find(isDanger) || latest[0] || null,
+        );
         setError('');
       })
-      .catch(e => alive && setError(e.message))
-      .finally(() => alive && setLoaded(true));
+      .catch(e => !controller.signal.aborted && setError(e.message))
+      .finally(() => {
+        if (!controller.signal.aborted) {
+          changes.current = null;
+          setLoaded(true);
+        }
+      });
     return () => {
-      alive = false;
+      controller.abort();
+      changes.current = null;
     };
-  }, [windowSize]);
+  }, [windowSize, refresh, paused]);
 
   useEffect(() => {
     let alive = true;
@@ -81,50 +107,65 @@ export function Monitoring({
   }, []);
 
   useEffect(() => {
-    const es = new EventSource(sseUrl('/v1/stream'));
-    es.onmessage = msg => {
-      let parsed;
-      try {
-        parsed = JSON.parse(msg.data);
-      } catch {
-        return;
-      }
-      const { type, data } = parsed;
-      if (!data) return;
-      if (type === 'audit_event') {
-        if (pausedRef.current) return;
-        bufferRef.current.push(normalizeEvent(data));
-        if (bufferRef.current.length > sizeRef.current) bufferRef.current.shift();
-        if (boxRef.current && boxRef.current.scrollTop > SCROLL_HOLD) {
-          setPending(bufferRef.current.length);
+    if (paused) return;
+    return subscribeEvents(sseUrl('/v1/stream?snapshot=ref&feed=audit&replay=none'), {
+      onOpen() {
+        setConnected(true);
+        // Close the gap between the initial GET and the SSE handshake.
+        setRefresh(v => v + 1);
+      },
+      onError() {
+        setConnected(false);
+      },
+      onMessage(msg) {
+        let parsed;
+        try {
+          parsed = JSON.parse(msg.data);
+        } catch {
           return;
         }
-        flush();
-      } else if (type === 'audit_event_silenced') {
-        bufferRef.current = bufferRef.current.filter(ev => ev.uid !== data.id);
-        setPending(p => Math.min(p, bufferRef.current.length));
-        setEvents(prev => prev.filter(ev => ev.uid !== data.id));
-        setSelected(prev => (prev && prev.uid === data.id ? null : prev));
-      } else if (type === 'audit_event_update') {
-        const patch = ev => {
-          if (ev.uid !== data.id) return ev;
-          return normalizeEvent(
-            { ...ev.raw, ...data, id: ev.uid },
-            { id: undefined, ts: ev.ts, origin: 'both', ruleId: data.ruleId || ev.ruleId, sev: data.sev || ev.sev },
+        const { type, data } = parsed;
+        if (!data) return;
+        if (type === 'audit_event') {
+          if (pausedRef.current) return;
+          const row = normalizeEvent(data);
+          bufferRef.current.push(row);
+          if (bufferRef.current.length > sizeRef.current) bufferRef.current.shift();
+          if (boxRef.current && boxRef.current.scrollTop > SCROLL_HOLD) {
+            setPending(bufferRef.current.length);
+            return;
+          }
+          flush();
+        } else if (type === 'audit_event_silenced') {
+          changes.current?.set(data.id, null);
+          bufferRef.current = bufferRef.current.filter(ev => ev.uid !== data.id);
+          setPending(p => Math.min(p, bufferRef.current.length));
+          setEvents(prev => prev.filter(ev => ev.uid !== data.id));
+          setSelected(prev => (prev && prev.uid === data.id ? null : prev));
+        } else if (type === 'audit_event_update') {
+          const patch = ev => {
+            if (ev.uid !== data.id) return ev;
+            return normalizeEvent(
+              { ...ev.raw, ...data, id: ev.uid },
+              { id: undefined, ts: ev.ts, origin: 'both', ruleId: data.ruleId || ev.ruleId, sev: data.sev || ev.sev },
+            );
+          };
+          const pending = changes.current?.get(data.id);
+          if (changes.current && pending !== null) {
+            changes.current.set(data.id, pending && typeof pending !== 'function' ? patch(pending) : patch);
+          }
+          bufferRef.current = bufferRef.current.map(patch);
+          setEvents(prev =>
+            prev.map(ev => {
+              const next = patch(ev);
+              return next === ev ? ev : { ...next, key: ev.key };
+            }),
           );
-        };
-        bufferRef.current = bufferRef.current.map(patch);
-        setEvents(prev =>
-          prev.map(ev => {
-            const next = patch(ev);
-            return next === ev ? ev : { ...next, key: ev.key };
-          }),
-        );
-        setSelected(prev => (prev && prev.uid === data.id ? { ...patch(prev), key: prev.key } : prev));
-      }
-    };
-    return () => es.close();
-  }, [flush]);
+          setSelected(prev => (prev && prev.uid === data.id ? { ...patch(prev), key: prev.key } : prev));
+        }
+      },
+    });
+  }, [flush, paused]);
 
   const rows = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -155,6 +196,7 @@ export function Monitoring({
     flush();
   };
   const togglePause = () => {
+    setConnected(false);
     setPaused(p => {
       if (p) {
         bufferRef.current = [];
@@ -206,9 +248,9 @@ export function Monitoring({
         <button className="btn btn-outline aul-btn" onClick={togglePause}>
           {paused ? 'Resume' : 'Pause'}
         </button>
-        <span className={`aul-live${paused ? ' paused' : ''}`}>
+        <span className={`aul-live${paused || !connected ? ' paused' : ''}`}>
           <span className="aul-pulse" />
-          {paused ? 'Paused, new events are not shown' : 'Live'}
+          {paused ? 'Paused, new events are not shown' : connected ? 'Live' : 'Connecting…'}
         </span>
       </div>
       <div className="aul-stats">

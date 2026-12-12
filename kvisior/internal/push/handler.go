@@ -13,6 +13,7 @@ import (
 	"github.com/wolfee-watcher/kvisior/internal/podindex"
 	"github.com/wolfee-watcher/kvisior/internal/rules"
 	"github.com/wolfee-watcher/kvisior/internal/store"
+	"github.com/wolfee-watcher/pkg/alerts/runtimepolicy"
 )
 
 type sysViolSSE struct {
@@ -101,6 +102,13 @@ func (h *Handler) syncWrite(w http.ResponseWriter, r *http.Request, what string,
 	ctx, cancel := context.WithTimeout(r.Context(), writeRequestTimout)
 	defer cancel()
 	if err := fn(ctx); err != nil {
+		// The same payload cannot fix a PostgreSQL data exception on retry.
+		// Returning 400 lets the agent isolate the rejected member before ACK.
+		if ctx.Err() == nil && store.IsDataError(err) {
+			slog.Warn("push_payload_rejected", "component", "kvisior/push", "kind", what)
+			http.Error(w, "invalid payload value", http.StatusBadRequest)
+			return false
+		}
 		slog.Error("push_persist_failed",
 			"component", "kvisior/push",
 			"kind", what,
@@ -163,10 +171,16 @@ func (h *Handler) HandleEvents(w http.ResponseWriter, r *http.Request) {
 				fp := store.Fingerprint(clusterctx.ForPush(r), v.RuleID, ns, pod, node)
 				ruleID, ruleName, sev := v.RuleID, v.Rule, v.Sev
 				rawCopy := append(json.RawMessage(nil), raw...)
+				var publish bool
 				if !h.syncWrite(w, r, "syscall violation", func(ctx context.Context) error {
-					return h.cluster(r).WriteViolationChecked(ctx, "syscall", ruleID, ruleName, sev, ns, pod, fp, rawCopy)
+					var err error
+					publish, err = h.cluster(r).WriteViolationAt(ctx, "syscall", ruleID, ruleName, sev, ns, pod, fp, rawCopy, runtimepolicy.EventTime(ev, time.Time{}))
+					return err
 				}) {
 					return
+				}
+				if !publish {
+					continue
 				}
 				sseData, _ := json.Marshal(sysViolSSE{Violation: v, Fingerprint: fp})
 				h.hub.Publish(hub.Event{Cluster: clusterctx.ForPush(r), Type: "violation", Data: sseData})

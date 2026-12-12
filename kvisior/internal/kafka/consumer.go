@@ -3,8 +3,8 @@ package kafka
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
-	"github.com/wolfee-watcher/pkg/alerts/runtimewire"
 	"log/slog"
 	"os"
 	"sync"
@@ -17,6 +17,8 @@ import (
 	"github.com/wolfee-watcher/kvisior/internal/podwatch"
 	"github.com/wolfee-watcher/kvisior/internal/rules"
 	"github.com/wolfee-watcher/kvisior/internal/store"
+	"github.com/wolfee-watcher/pkg/alerts/runtimepolicy"
+	"github.com/wolfee-watcher/pkg/alerts/runtimewire"
 	"github.com/wolfee-watcher/pkg/env"
 )
 
@@ -189,7 +191,7 @@ func RunLive(ctx context.Context, brokers []string, topic string, h *hub.Hub, pw
 					podUID, _ = ev["podUID"].(string)
 				}
 				if watched {
-					pw.Add(ns, pod, podUID, kind, sc, json.RawMessage(raw), eventTime(ev))
+					pw.Add(ns, pod, podUID, kind, sc, json.RawMessage(raw), runtimepolicy.EventTime(ev, r.Timestamp))
 				}
 			}
 
@@ -251,7 +253,11 @@ func (c *Consumer) Run(ctx context.Context) {
 		if ctx.Err() != nil {
 			return
 		}
-		fetches := c.client.PollRecords(ctx, 256)
+		fetches, idle := c.progress.poll(ctx, c.client, 256)
+		if idle {
+			c.client.AllowRebalance()
+			continue
+		}
 		if ctx.Err() != nil || fetches.IsClientClosed() {
 			c.client.AllowRebalance()
 			return
@@ -318,19 +324,41 @@ func (c *Consumer) Run(ctx context.Context) {
 
 		if !fetches.Empty() {
 			c.progress.pending.Store(time.Now().UnixNano())
-			if err := c.client.CommitUncommittedOffsets(ctx); err != nil && ctx.Err() == nil {
-				c.progress.failedCommit.CompareAndSwap(0, time.Now().UnixNano())
-				c.delivery.commitErrors.Add(1)
-				slog.Warn("offset_commit_failed",
-					"component", "kvisior/kafka",
-					"error", err)
-			} else {
-				c.progress.failedCommit.Store(0)
+			if err := c.commitRuntime(ctx, c.client.CommitUncommittedOffsets); err != nil && !agentGenerationLost(err) {
+				c.client.AllowRebalance()
+				return
 			}
 			c.progress.pending.Store(0)
 		}
 		c.client.AllowRebalance()
 	}
+}
+
+// Keep a failed commit pending even when this was the last record on an
+// otherwise idle partition. An expired generation instead needs a rejoin.
+func (c *Consumer) commitRuntime(ctx context.Context, commit func(context.Context) error) error {
+	for ctx.Err() == nil {
+		attempt, stop := context.WithTimeout(ctx, writeTimeout)
+		err := commit(attempt)
+		stop()
+		if err == nil {
+			c.progress.failedCommit.Store(0)
+			return nil
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		c.progress.failedCommit.CompareAndSwap(0, time.Now().UnixNano())
+		c.delivery.commitErrors.Add(1)
+		slog.Warn("offset_commit_failed", "component", "kvisior/kafka", "cluster", c.cluster, "error", err)
+		if agentGenerationLost(err) || errors.Is(err, kgo.ErrClientClosed) {
+			return err
+		}
+		if !agentRetry(ctx) {
+			return ctx.Err()
+		}
+	}
+	return ctx.Err()
 }
 
 type sysViolSSE struct {
@@ -347,6 +375,7 @@ func (c *Consumer) processRecordAt(ctx context.Context, raw []byte, stamp time.T
 	if err := json.Unmarshal(raw, &ev); err != nil || stringField(ev, "syscall") == "" {
 		return errMalformed
 	}
+	stamp = runtimepolicy.EventTime(ev, stamp)
 	sc := stringField(ev, "syscall")
 	ns := stringField(ev, "namespace")
 	pod := stringField(ev, "pod")
@@ -358,10 +387,10 @@ func (c *Consumer) processRecordAt(ctx context.Context, raw []byte, stamp time.T
 			if uid == "" {
 				uid = stringField(ev, "podUID")
 			}
-			c.watch.Add(ns, pod, uid, kind, sc, json.RawMessage(raw), eventTime(ev))
+			c.watch.Add(ns, pod, uid, kind, sc, json.RawMessage(raw), stamp)
 		}
 	}
-	matches := c.matcher.Match(ev)
+	matches := c.matcher.MatchAt(ev, stamp)
 	selected := shouldPersistRuntimeEvent(sc, len(matches) > 0)
 	if selected {
 		c.delivery.selected.Add(1)
@@ -396,8 +425,12 @@ func (c *Consumer) processRecordAt(ctx context.Context, raw []byte, stamp time.T
 		ruleID, ruleName, sev := v.RuleID, v.Rule, v.Sev
 		rawCopy := append(json.RawMessage(nil), raw...)
 		if c.store != nil {
-			if err := c.writeViolation(ctx, ruleID, ruleName, sev, ns, pod, fp, rawCopy); err != nil {
+			publish, err := c.writeViolation(ctx, ruleID, ruleName, sev, ns, pod, fp, rawCopy, stamp)
+			if err != nil {
 				return err
+			}
+			if !publish {
+				continue
 			}
 		}
 
@@ -417,10 +450,14 @@ func stringField(ev map[string]any, key string) string {
 	return value
 }
 
-func (c *Consumer) writeViolation(ctx context.Context, ruleID, ruleName, sev, ns, pod, fp string, raw json.RawMessage) error {
-	return c.retryWrite(ctx, "violation_write_failed", []any{"rule", ruleID, "namespace", ns, "pod", pod}, func(wCtx context.Context) error {
-		return c.store.Cluster(c.cluster).WriteViolationChecked(wCtx, "syscall", ruleID, ruleName, sev, ns, pod, fp, raw)
+func (c *Consumer) writeViolation(ctx context.Context, ruleID, ruleName, sev, ns, pod, fp string, raw json.RawMessage, stamp time.Time) (bool, error) {
+	var publish bool
+	err := c.retryWrite(ctx, "violation_write_failed", []any{"rule", ruleID, "namespace", ns, "pod", pod}, func(wCtx context.Context) error {
+		var err error
+		publish, err = c.store.Cluster(c.cluster).WriteViolationAt(wCtx, "syscall", ruleID, ruleName, sev, ns, pod, fp, raw, stamp)
+		return err
 	})
+	return publish, err
 }
 
 func (c *Consumer) retryWrite(ctx context.Context, what string, attrs []any, write func(context.Context) error) error {
@@ -493,24 +530,6 @@ func (c *Consumer) refreshRules(ctx context.Context) bool {
 	return true
 }
 
-func eventTime(ev map[string]any) time.Time {
-	if t := sourceTime(ev); !t.IsZero() {
-		return t
-	}
-	return time.Now()
-}
-
 func sourceTime(ev map[string]any) time.Time {
-	switch v := ev["ts"].(type) {
-	case string:
-		if t, err := time.Parse(time.RFC3339Nano, v); err == nil {
-			return t
-		}
-		if t, err := time.Parse(time.RFC3339, v); err == nil {
-			return t
-		}
-	case float64:
-		return time.Unix(int64(v), 0)
-	}
-	return time.Time{}
+	return runtimepolicy.EventTime(ev, time.Time{})
 }

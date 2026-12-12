@@ -7,9 +7,19 @@ import (
 	"log/slog"
 	"net/http"
 	"time"
+
+	"github.com/wolfee-watcher/kvisior/internal/store"
 )
 
 var pullableIntegrations = map[string]bool{"harbor": true}
+
+type scanTimestamp struct{}
+
+// WithScanTimestamp supplies a stable observation time when a legacy report
+// has no scannedAt. Replaying a Kafka record must not make it newer.
+func WithScanTimestamp(ctx context.Context, at time.Time) context.Context {
+	return context.WithValue(ctx, scanTimestamp{}, at)
+}
 
 func (h *Handler) HandleScan(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
@@ -22,28 +32,16 @@ func (h *Handler) HandleScan(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
-	var meta struct {
-		Image     string    `json:"image"`
-		ScannedAt time.Time `json:"scannedAt"`
-	}
-	if err := json.Unmarshal(raw, &meta); err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
+	scan, err := store.DecodeImageScan(raw)
+	if err != nil {
+		http.Error(w, "invalid image scan", http.StatusBadRequest)
 		return
 	}
-	if meta.Image == "" {
-		http.Error(w, `{"error":"image required"}`, http.StatusBadRequest)
-		return
+	if scan.ScannedAt.IsZero() {
+		scan.ScannedAt, _ = r.Context().Value(scanTimestamp{}).(time.Time)
 	}
-	scannedAt := meta.ScannedAt
-	if scannedAt.IsZero() {
-		scannedAt = time.Now()
-	}
-	data := append(json.RawMessage(nil), raw...)
 	if !h.syncWrite(w, r, "image scan", func(ctx context.Context) error {
-		if err := h.cluster(r).UpsertImageScan(ctx, meta.Image, scannedAt, data); err != nil {
-			return err
-		}
-		return h.cluster(r).InsertImageScanWorkloads(ctx, meta.Image, scannedAt, data)
+		return h.cluster(r).SaveImageScan(ctx, scan)
 	}) {
 		return
 	}
@@ -91,27 +89,18 @@ func (h *Handler) HandleHistories(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, maxSnapshotBody)
-	var body struct {
-		Histories []json.RawMessage `json:"histories"`
-	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
+	raw, err := io.ReadAll(r.Body)
+	if err != nil {
+		http.Error(w, "invalid history request", http.StatusBadRequest)
 		return
 	}
-	items := body.Histories
+	items, err := store.DecodeImageHistories(raw)
+	if err != nil {
+		http.Error(w, "invalid image history", http.StatusBadRequest)
+		return
+	}
 	if !h.syncWrite(w, r, "image history", func(ctx context.Context) error {
-		for _, raw := range items {
-			var meta struct {
-				Image string `json:"image"`
-			}
-			if json.Unmarshal(raw, &meta) != nil || meta.Image == "" {
-				continue
-			}
-			if err := h.cluster(r).UpsertImageHistory(ctx, meta.Image, raw); err != nil {
-				return err
-			}
-		}
-		return nil
+		return h.cluster(r).SaveImageHistories(ctx, items)
 	}) {
 		return
 	}

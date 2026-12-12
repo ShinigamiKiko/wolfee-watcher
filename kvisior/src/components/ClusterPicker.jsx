@@ -7,7 +7,7 @@ export const DROPDOWN_LIMIT = 30;
 function status(c, local) {
   if (!c.enabled) return { key: 'off', label: 'disabled' };
   if (c.id === local) return { key: 'live', label: 'this kvisior' };
-  if (c.endpoint) return { key: 'live', label: 'connected' };
+  if (c.endpoint) return { key: 'live', label: 'configured' };
   return { key: 'history', label: 'history only' };
 }
 

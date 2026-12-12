@@ -112,6 +112,7 @@ type memfdState struct {
 
 type Consumer struct {
 	delivery     deliveryState
+	recovery     contextRecovery
 	dlqTopic     string
 	liveReceipts occurrenceCache
 	cluster      string
@@ -168,6 +169,7 @@ func NewForCluster(ctx context.Context, brokers []string, topic string, pool *pg
 		debugLogs: env.Bool("ANOMALY_DEBUG_LOGS", false),
 		ctx:       ctx,
 	}
+	c.recovery.clientOptions = []kgo.Opt{kgo.SeedBrokers(brokers...)}
 	opts := []kgo.Opt{
 		kgo.WithHooks(&c.delivery),
 		kgo.ProducerBatchMaxBytes(10_000_000),
@@ -185,6 +187,7 @@ func NewForCluster(ctx context.Context, brokers []string, topic string, pool *pg
 		kgo.BlockRebalanceOnPoll(),
 
 		kgo.OnPartitionsAssigned(func(_ context.Context, _ *kgo.Client, assigned map[string][]int32) {
+			c.recovery.assign(assigned[topic])
 			c.delivery.assigned.Add(int64(len(assigned[topic])))
 
 			slog.Info("kafka_partitions_assigned",
@@ -204,6 +207,7 @@ func NewForCluster(ctx context.Context, brokers []string, topic string, pool *pg
 	}
 	if dial != nil {
 		opts = append(opts, kgo.Dialer(dial))
+		c.recovery.clientOptions = append(c.recovery.clientOptions, kgo.Dialer(dial))
 	}
 	kafkaClient, err := kgo.NewClient(opts...)
 	if err != nil {
@@ -273,6 +277,7 @@ func (c *Consumer) Run(ctx context.Context) error {
 		if len(errs) == 0 {
 			c.delivery.fetchFailedSince.Store(0)
 		}
+		c.restoreContext(ctx, fetches)
 		err := c.deliverBatch(ctx, fetches, c.base.Flush, c.kafka.CommitUncommittedOffsets, confirmedProducer(c.kafka.Produce))
 		c.kafka.AllowRebalance()
 		if err != nil {

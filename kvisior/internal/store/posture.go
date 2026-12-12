@@ -5,8 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"time"
-
-	"github.com/jackc/pgx/v5"
 )
 
 const PostureFindingsMax = 5000
@@ -17,6 +15,8 @@ type PostureState struct {
 	Findings    json.RawMessage `json:"findings"`
 	Count       int             `json:"count"`
 	EvaluatedAt *time.Time      `json:"evaluatedAt"`
+	Stale       bool            `json:"stale,omitempty"`
+	Disabled    bool            `json:"disabled,omitempty"`
 }
 
 func (s *Store) postureReady(ctx context.Context) (bool, error) {
@@ -29,7 +29,11 @@ func (c *Scoped) SavePosture(ctx context.Context, vtype string, evaluatedAt time
 	}
 	_, err := c.s.pool.Exec(ctx,
 		`INSERT INTO posture_findings (cluster_id, vtype, evaluated_at, count, findings)
-		 VALUES ($1, $2, $3, $4, $5)
+		 SELECT $1, $2, $3, $4, $5
+         WHERE EXISTS (SELECT 1 FROM runtime_policies WHERE enabled AND lower(det_type)=$2)
+           AND NOT EXISTS (SELECT 1 FROM jsonb_array_elements($5::jsonb) f
+                 WHERE NOT EXISTS (SELECT 1 FROM runtime_policies p
+                    WHERE p.enabled AND lower(p.det_type)=$2 AND p.id=f->>'_policyId'))
 		 ON CONFLICT (cluster_id, vtype) DO UPDATE
 		   SET evaluated_at = EXCLUDED.evaluated_at, count = EXCLUDED.count,
 		       findings = CASE WHEN posture_findings.findings IS DISTINCT FROM EXCLUDED.findings
@@ -46,17 +50,22 @@ func (c *Scoped) Posture(ctx context.Context, vtype string) (PostureState, error
 	} else if !ready {
 		return out, ErrPostureUnavailable
 	}
-	var at time.Time
-	err := c.s.pool.QueryRow(ctx,
-		`SELECT findings, count, evaluated_at FROM posture_findings WHERE cluster_id = $1 AND vtype = $2`,
-		c.id, vtype).Scan(&out.Findings, &out.Count, &at)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return out, nil
-	}
+	// Never serve findings belonging to a removed policy while the next
+	// evaluation is pending. A disabled type has no active result to fetch.
+	err := c.s.pool.QueryRow(ctx, `WITH enabled AS (
+        SELECT id,updated_at FROM runtime_policies WHERE enabled AND lower(det_type)=$2
+     ), status AS (
+        SELECT count(*)=0 AS disabled,max(updated_at) AS changed FROM enabled
+     )
+     SELECT s.disabled, COALESCE(p.findings,'[]'::jsonb),COALESCE(p.count,0),p.evaluated_at,
+       NOT s.disabled AND (p.evaluated_at IS NULL OR p.evaluated_at<s.changed OR EXISTS (
+        SELECT 1 FROM jsonb_array_elements(p.findings) f
+        WHERE NOT EXISTS (SELECT 1 FROM enabled e WHERE e.id=f->>'_policyId')))
+     FROM status s LEFT JOIN posture_findings p ON NOT s.disabled AND p.cluster_id=$1 AND p.vtype=$2`,
+		c.id, vtype).Scan(&out.Disabled, &out.Findings, &out.Count, &out.EvaluatedAt, &out.Stale)
 	if err != nil {
 		return out, err
 	}
-	out.EvaluatedAt = &at
 	return out, nil
 }
 

@@ -17,6 +17,7 @@ type deliveryState struct {
 	fetchErrors, flushErrors, commitErrors, commits      atomic.Int64
 	malformed, rejected, quarantined, quarantineFailures atomic.Int64
 	selected, persisted, duplicates, liveOnly            atomic.Int64
+	recoveryPartitions, recoveryIncomplete               atomic.Int64
 }
 
 // A successful Fetch response (Kafka API key 1) includes empty fetches. Idle
@@ -60,6 +61,7 @@ func (c *Consumer) DeliveryHealth() (bool, map[string]any) {
 	}
 	ready := running && assigned > 0 && !stalled
 	return ready, map[string]any{
+		"context_restored": s.recoveryPartitions.Load(), "context_incomplete": s.recoveryIncomplete.Load(),
 		"running": running, "assigned": assigned, "stalled": stalled && assigned > 0,
 		"pending_seconds": int64(age(pending) / time.Second),
 		"last_fetch_at":   stamp(broker), "last_record_at": stamp(c.lastRecordAt.Load()), "last_commit_at": stamp(s.lastCommitAt.Load()),

@@ -1,6 +1,8 @@
 package kafka
 
 import (
+	"context"
+	"errors"
 	"sync/atomic"
 	"time"
 
@@ -44,4 +46,30 @@ func (p *runtimeProgress) ready(now time.Time) bool {
 
 func (c *Consumer) RuntimeReady() bool {
 	return c != nil && c.rulesLoaded.Load() && c.RulesStaleFor() < rulesStaleWarnAfter && c.progress.ready(time.Now())
+}
+
+// PollRecords waits indefinitely on an idle topic. After a transient error,
+// return periodically to clear the error only if fresh empty Fetch replies
+// actually arrived. Group heartbeat traffic is never treated as a fetch.
+func (p *runtimeProgress) poll(ctx context.Context, c *kgo.Client, limit int) (kgo.Fetches, bool) {
+	if p.failedFetch.Load() == 0 && p.failedCommit.Load() == 0 {
+		return c.PollRecords(ctx, limit), false
+	}
+	poll, stop := context.WithTimeout(ctx, idleCheck)
+	defer stop()
+	batch := c.PollRecords(poll, limit)
+	if batch.Empty() && errors.Is(batch.Err(), context.DeadlineExceeded) && errors.Is(poll.Err(), context.DeadlineExceeded) {
+		p.recoverIdle(time.Now())
+		return nil, true
+	}
+	return batch, false
+}
+
+const idleCheck = 10 * time.Second
+
+func (p *runtimeProgress) recoverIdle(now time.Time) {
+	if p.partitions.Load() > 0 && p.lastFetch.Load() > now.Add(-idleCheck).UnixNano() {
+		p.failedFetch.Store(0)
+		p.failedCommit.Store(0)
+	}
 }

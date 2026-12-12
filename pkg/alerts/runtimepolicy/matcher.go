@@ -89,22 +89,46 @@ func (m *Matcher) AllowsLiveStream(syscall string) bool {
 	return m.AllowsSyscall(syscall)
 }
 
+// EventTime uses the sensor clock first, then the legacy timestamp field,
+// then the Kafka timestamp. Never substitute replay time for event time.
+func EventTime(ev map[string]any, fallback time.Time) time.Time {
+	for _, name := range []string{"ts", "timestamp"} {
+		switch v := ev[name].(type) {
+		case string:
+			if t, err := time.Parse(time.RFC3339Nano, v); err == nil && !t.IsZero() {
+				return t
+			}
+		case time.Time:
+			if !v.IsZero() {
+				return v
+			}
+		case float64:
+			// The numeric schema is Unix seconds, optionally fractional.
+			if v >= 0 && v < 253402300800 {
+				sec := int64(v)
+				return time.Unix(sec, int64((v-float64(sec))*1e9)).UTC()
+			}
+		}
+	}
+	return fallback
+}
+
 func (m *Matcher) Match(ev map[string]any) []Violation {
+	return m.MatchAt(ev, time.Time{})
+}
+
+func (m *Matcher) MatchAt(ev map[string]any, fallback time.Time) []Violation {
 	m.mu.RLock()
 	rules := m.rules
 	m.mu.RUnlock()
 
-	var at time.Time
-	switch v := ev["ts"].(type) {
-	case string:
-		at, _ = time.Parse(time.RFC3339Nano, v)
-	case float64:
-		at = time.Unix(int64(v), int64((v-float64(int64(v)))*1e9))
-	}
+	at := EventTime(ev, fallback)
 	raw, _ := json.Marshal(ev)
 	var hits []Violation
 	for _, r := range rules {
-		if !r.isEnabled() || (!at.IsZero() && at.Before(r.ActiveFrom)) {
+		// Missing event time cannot establish that the policy was active.
+		// Legacy rules with no activation boundary remain compatible.
+		if !r.isEnabled() || (!r.ActiveFrom.IsZero() && (at.IsZero() || at.Before(r.ActiveFrom))) {
 			continue
 		}
 		if matches(ev, r) {

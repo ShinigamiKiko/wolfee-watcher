@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/wolfee-watcher/pkg/alerts/runtimepolicy"
 )
 
 type BinaryExecQuery struct {
@@ -149,34 +150,18 @@ func (c *Scoped) PersistSelectedRuntimeEventAt(ctx context.Context, raw json.Raw
 		}
 		return ""
 	}
-	parseTime := func(data json.RawMessage) time.Time {
-		var text string
-		if json.Unmarshal(data, &text) == nil {
-			if ts, err := time.Parse(time.RFC3339Nano, text); err == nil {
-				return ts
-			}
-			if ts, err := time.Parse(time.RFC3339, text); err == nil {
-				return ts
-			}
-		}
-		var seconds float64
-		if json.Unmarshal(data, &seconds) == nil && seconds > 0 {
-			return time.Unix(int64(seconds), 0)
-		}
-		return time.Time{}
-	}
-
 	ns := get("namespace", "ns")
 	pod := get("pod")
-	var ts time.Time
-	if data, ok := ev["ts"]; ok {
-		ts = parseTime(data)
-	} else if data, ok := ev["timestamp"]; ok {
-		ts = parseTime(data)
+	timeFields := make(map[string]any, 2)
+	for _, key := range []string{"ts", "timestamp"} {
+		if raw, ok := ev[key]; ok {
+			var value any
+			if json.Unmarshal(raw, &value) == nil {
+				timeFields[key] = value
+			}
+		}
 	}
-	if ts.IsZero() {
-		ts = fallbackTs
-	}
+	ts := runtimepolicy.EventTime(timeFields, fallbackTs)
 	hasEventTime := !ts.IsZero()
 	if !hasEventTime {
 		ts = time.Now()

@@ -56,13 +56,21 @@ func registerViolationRoutes(mux *http.ServeMux, st *store.Store, authed func(ht
 			stateFilter := r.URL.Query().Get("state")
 			sinceID, _ := strconv.ParseInt(r.URL.Query().Get("since"), 10, 64)
 			limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
-			rows, err := st.Cluster(clusterctx.ForRead(r)).QueryViolations(r.Context(), vtype, stateFilter, sinceID, limit)
+			scope := st.Cluster(clusterctx.ForRead(r))
+			latest := r.URL.Query().Get("latest") == "1" && vtype != ""
+			var rows []store.ViolationRow
+			var err error
+			if latest {
+				rows, err = scope.LatestViolations(r.Context(), vtype, stateFilter, limit)
+			} else {
+				rows, err = scope.QueryViolations(r.Context(), vtype, stateFilter, sinceID, limit)
+			}
 			if err != nil {
 				http.Error(w, `{"error":"query failed"}`, http.StatusInternalServerError)
 				return
 			}
 			w.Header().Set("Content-Type", "application/json")
-			json.NewEncoder(w).Encode(map[string]any{"violations": rows})
+			json.NewEncoder(w).Encode(map[string]any{"violations": rows, "latest": latest})
 		default:
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		}
@@ -95,7 +103,10 @@ func registerViolationRoutes(mux *http.ServeMux, st *store.Store, authed func(ht
 		if len(body.Data) == 0 {
 			body.Data = json.RawMessage(`{}`)
 		}
-		st.Cluster(clusterctx.ForRead(r)).WriteViolation(r.Context(), body.VType, body.RuleID, body.RuleName, body.Sev, body.NS, body.Pod, body.Fingerprint, body.Data)
+		if err := st.Cluster(clusterctx.ForRead(r)).WriteViolations(r.Context(), []store.ViolationWrite{{VType: body.VType, RuleID: body.RuleID, RuleName: body.RuleName, Sev: body.Sev, NS: body.NS, Pod: body.Pod, Fingerprint: body.Fingerprint, Data: body.Data}}); err != nil {
+			writeAPIError(w, http.StatusInternalServerError, "violation write failed")
+			return
+		}
 		w.WriteHeader(http.StatusNoContent)
 	}))))
 }

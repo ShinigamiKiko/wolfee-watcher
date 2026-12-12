@@ -26,24 +26,32 @@ func (c *Consumer) evaluateRaw(ctx context.Context, data []byte) []*AnomalyEvent
 }
 
 func (c *Consumer) evaluateEventAt(ctx context.Context, ev map[string]any, timestamp time.Time) []*AnomalyEvent {
+	base, labels := c.eventIdentity(ctx, ev, timestamp)
+	if base == nil {
+		return nil
+	}
+	return c.evaluate(ctx, ev, base, labels)
+}
+
+func (c *Consumer) eventIdentity(ctx context.Context, ev map[string]any, timestamp time.Time) (*AnomalyEvent, map[string]string) {
 	srcNS := strVal(ev, "namespace")
 	srcPod := strVal(ev, "pod")
 	syscall := strVal(ev, "syscall")
 	if srcNS == "" || srcPod == "" || syscall == "" || ignoredNamespaces[srcNS] {
-		return nil
+		return nil, nil
 	}
 
 	uid := cmp.Or(strVal(ev, "podUID"), strVal(ev, "pod_uid"))
 	podInfo := c.enrich.PodByUID(ctx, srcNS, srcPod, uid)
 	if c.isTrapPod(ctx, srcNS, podInfo.Labels) {
-		return nil
+		return nil, nil
 	}
 	srcNode := podInfo.Node
 	if srcNode == "" {
 		srcNode = strVal(ev, "node")
 	}
 	base := &AnomalyEvent{
-		Ts:                sourceTime(strVal(ev, "ts"), timestamp),
+		Ts:                sourceTime(ev, timestamp),
 		SrcNamespace:      srcNS,
 		SrcDeployment:     podInfo.Deployment,
 		SrcPod:            srcPod,
@@ -61,9 +69,13 @@ func (c *Consumer) evaluateEventAt(ctx context.Context, ev map[string]any, times
 		EventKind:         strVal(ev, "event_kind"),
 	}
 
-	switch syscall {
+	return base, podInfo.Labels
+}
+
+func (c *Consumer) evaluate(ctx context.Context, ev map[string]any, base *AnomalyEvent, labels map[string]string) []*AnomalyEvent {
+	switch base.Syscall {
 	case "connect":
-		return c.evalConnect(ctx, ev, base, podInfo.Labels)
+		return c.evalConnect(ctx, ev, base, labels)
 	case "socket":
 		return c.evalSocket(ev, base)
 	case "sendto":

@@ -251,30 +251,43 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 		close(ch)
 	}()
 
+	// A slow or disconnected reader must never hold up result commits.
+	// Copy values, not just pointers: the digest watcher updates fields in place.
 	s.mu.RLock()
+	snapshot := make([]internal.ScanResult, 0, len(s.results))
 	for _, res := range s.results {
-		b, _ := json.Marshal(internal.ScanEvent{Type: "result", Image: res.Image, Result: res})
+		snapshot = append(snapshot, *res)
+	}
+	s.mu.RUnlock()
+
+	control := http.NewResponseController(w)
+	write := func(ev internal.ScanEvent) error {
+		b, err := json.Marshal(ev)
+		if err != nil {
+			return err
+		}
+		_ = control.SetWriteDeadline(time.Now().Add(15 * time.Second))
+		defer control.SetWriteDeadline(time.Time{})
 		if _, err := io.WriteString(w, "data: "+string(b)+"\n\n"); err != nil {
+			return err
+		}
+		return control.Flush()
+	}
+	if len(snapshot) == 0 && control.Flush() != nil {
+		return
+	}
+	for i := range snapshot {
+		res := &snapshot[i]
+		if err := write(internal.ScanEvent{Type: "result", Image: res.Image, Result: res}); err != nil {
 			return
 		}
 	}
-	s.mu.RUnlock()
-	if f, ok := w.(http.Flusher); ok {
-		f.Flush()
-	}
-
+	snapshot = nil
 	for {
 		select {
 		case ev, ok := <-ch:
-			if !ok {
+			if !ok || write(ev) != nil {
 				return
-			}
-			b, _ := json.Marshal(ev)
-			if _, err := io.WriteString(w, "data: "+string(b)+"\n\n"); err != nil {
-				return
-			}
-			if f, ok := w.(http.Flusher); ok {
-				f.Flush()
 			}
 		case <-r.Context().Done():
 			return

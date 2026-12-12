@@ -15,8 +15,9 @@ export function ClusterProvider({ children }) {
       setClusters(rows);
       setLocal(localID);
       setError(null);
-      if (!rows.some(c => c.id === getCluster())) {
-        const fallback = rows.find(c => c.id === localID) || rows[0];
+      if (!rows.some(c => c.id === getCluster() && c.enabled !== false)) {
+        const enabled = rows.filter(c => c.enabled !== false);
+        const fallback = enabled.find(c => c.id === localID) || enabled.find(c => c.endpoint) || enabled[0] || rows[0];
         if (fallback) {
           setCluster(fallback.id);
           setCurrent(fallback.id);

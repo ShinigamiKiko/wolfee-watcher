@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"github.com/wolfee-watcher/kvisior/internal/clusterctx"
+	"net/http/httptest"
 	"os"
 	"testing"
 	"time"
@@ -64,8 +66,55 @@ func TestPostureRunnerStoresCurrentFindings(t *testing.T) {
 	  {"metadata": {"name": "app", "namespace": "net"}, "spec": {"template": {"spec": {"containers": [{"name": "c", "image": "a:1"}]}}}}
 	]}`)})
 
-	r := &postureRunner{st: st, hub: h, seen: map[string]map[string]int64{}, saved: map[string]postureSave{}}
+	checks := &sensorChecks{changed: make(chan struct{}, 1)}
+	r := &postureRunner{st: st, hub: h, checks: checks, seen: map[string]map[string]int64{}, saved: map[string]postureSave{}}
+	read := func() store.PostureState {
+		t.Helper()
+		w := httptest.NewRecorder()
+		req := httptest.NewRequest("GET", "/v1/posture?type=deploy", nil)
+		req.Header.Set(clusterctx.Header, cluster)
+		postureHandler(st, checks)(w, req)
+		var v store.PostureState
+		if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &v) != nil {
+			t.Fatalf("posture response %d", w.Code)
+		}
+		return v
+	}
 	r.tick(ctx)
+	if v := read(); !v.Stale || v.EvaluatedAt != nil || v.Disabled {
+		t.Fatalf("expected no evaluation before edge readiness: %+v", v)
+	}
+	checks.confirm(cluster, true)
+	r.tick(ctx)
+	if v := read(); v.Stale || v.Count != 1 {
+		t.Fatalf("missing edge result: %+v", v)
+	}
+	checks.last.Store(cluster, time.Now().Add(-4*time.Minute))
+	if v := read(); !v.Stale || v.Count != 0 || v.EvaluatedAt == nil {
+		t.Fatalf("presented stale edge result: %+v", v)
+	}
+	checks.confirm(cluster, false)
+	if v := read(); v.Stale || v.Count != 1 {
+		t.Fatal("304 must renew freshness")
+	}
+	if _, err := pool.Exec(ctx, `UPDATE runtime_policies SET data=data||'{"enabled":false}'::jsonb,updated_at=now() WHERE id=$1`, policyID); err != nil {
+		t.Fatal(err)
+	}
+	r.tick(ctx)
+	if v := read(); !v.Disabled || v.Count != 0 {
+		t.Fatal("disabled policy still visible")
+	}
+	if _, err := pool.Exec(ctx, `UPDATE runtime_policies SET data=data-'enabled',updated_at=now() WHERE id=$1`, policyID); err != nil {
+		t.Fatal(err)
+	}
+	if v := read(); !v.Stale || v.Count != 0 {
+		t.Fatal("stale policy was reused")
+	}
+	r.tick(ctx)
+	if v := read(); v.Stale || v.Count != 1 {
+		t.Fatal("unchanged snapshot did not re-evaluate after a policy update")
+	}
+
 	first, err := st.Cluster(cluster).Posture(ctx, "deploy")
 	if err != nil || first.EvaluatedAt == nil || first.Count != 1 {
 		t.Fatalf("posture %+v err=%v", first, err)

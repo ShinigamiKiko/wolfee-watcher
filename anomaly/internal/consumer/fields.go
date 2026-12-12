@@ -5,6 +5,8 @@ import (
 	"net/netip"
 	"strconv"
 	"time"
+
+	"github.com/wolfee-watcher/pkg/alerts/runtimepolicy"
 )
 
 func clone(base *AnomalyEvent) *AnomalyEvent {
@@ -46,10 +48,10 @@ func numericID(value any, positive bool) string {
 }
 
 // Delayed delivery is normal after a restart. Bound future clock skew only.
-func sourceTime(raw string, fallback time.Time) time.Time {
+func sourceTime(ev map[string]any, fallback time.Time) time.Time {
 	now := time.Now().UTC()
 	latest := now.Add(probeClockSkew)
-	if ts, err := time.Parse(time.RFC3339Nano, raw); err == nil && ts.After(time.Unix(0, 0)) && !ts.After(latest) {
+	if ts := runtimepolicy.EventTime(ev, fallback); ts.After(time.Unix(0, 0)) && !ts.After(latest) {
 		return ts.UTC()
 	}
 	if fallback.After(time.Unix(0, 0)) && !fallback.After(latest) {

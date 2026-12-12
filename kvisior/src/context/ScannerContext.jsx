@@ -33,6 +33,16 @@ export function ScannerProvider({ children }) {
   const sawBackendScanRef = useRef(false);
   const finalizeScanRef = useRef(null);
   const adoptScanRef = useRef(null);
+  const mounted = useRef(false);
+
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+      unsubRef.current?.();
+      unsubRef.current = null;
+    };
+  }, []);
 
   useEffect(() => {
     let cancelled = false;
@@ -191,6 +201,7 @@ export function ScannerProvider({ children }) {
       let resp;
       try {
         resp = await triggerScan(images);
+        if (!mounted.current) return { ok: false, reason: 'cluster changed' };
       } catch (e) {
         const message = e?.message || 'Scanner request failed';
         setProgress([line('fail', message)]);
@@ -223,6 +234,7 @@ export function ScannerProvider({ children }) {
     if (!scanningRef.current) return { ok: false, message: 'No scan is running' };
     try {
       const resp = await apiStopScan();
+      if (!mounted.current) return { ok: false, reason: 'cluster changed' };
       setProgress(prev => [...prev.slice(-99), line('info', 'Stop requested…')]);
       if (resp && resp.stopped === false) {
         setProgress(prev => [...prev.slice(-99), line('info', 'Backend was already idle - clearing UI state.')]);
@@ -230,10 +242,11 @@ export function ScannerProvider({ children }) {
       }
       return { ok: true };
     } catch (e) {
+      if (!mounted.current) return { ok: false, reason: 'cluster changed' };
       const message = e?.message || 'Stop request failed';
       setProgress(prev => [...prev.slice(-99), line('fail', `Error stopping: ${message}`)]);
       const h = await scannerHealth().catch(() => null);
-      if (h && h.scanning === false) finalizeScan();
+      if (mounted.current && h && h.scanning === false) finalizeScan();
       return { ok: false, message };
     }
   }, [finalizeScan]);

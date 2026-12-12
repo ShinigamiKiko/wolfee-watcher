@@ -1,4 +1,5 @@
 import { apiFetch, sseUrl } from '../data/cluster';
+import { subscribeEvents } from './eventStream.mjs';
 
 const BASE = '/scanner';
 
@@ -45,17 +46,16 @@ export async function scannerHealth() {
 }
 
 export function subscribeScanStream(onEvent, onError) {
-  const es = new EventSource(sseUrl(`${BASE}/stream`));
-  es.onmessage = e => {
-    try {
-      onEvent(JSON.parse(e.data));
-    } catch {}
-  };
-  es.onerror = () => {
-    onError?.(new Error('Scanner event stream disconnected'));
-    es.close();
-  };
-  return () => es.close();
+  return subscribeEvents(sseUrl(`${BASE}/stream`), {
+    onMessage(e) {
+      try {
+        onEvent(JSON.parse(e.data));
+      } catch {}
+    },
+    onError(failures) {
+      if (failures === 1) onError?.(new Error('Scanner stream interrupted. Reconnecting…'));
+    },
+  });
 }
 
 export function epssLabel(score) {

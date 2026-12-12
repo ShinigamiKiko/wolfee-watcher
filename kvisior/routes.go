@@ -48,7 +48,7 @@ func registerAccountRoutes(mux *http.ServeMux, authMgr *auth.Manager, st *store.
 	mux.Handle("/api/tokens/", adminMut(authMgr.HandleTokenItem))
 }
 
-func registerStoreRoutes(mux *http.ServeMux, st *store.Store, auditEng *auditengine.Engine, authed func(http.Handler) http.Handler) {
+func registerStoreRoutes(mux *http.ServeMux, st *store.Store, auditEng *auditengine.Engine, authed func(http.Handler) http.Handler, checks *sensorChecks) {
 	adminMut := func(h http.Handler) http.Handler {
 		return authed(mutationsRequireAdmin(h))
 	}
@@ -71,7 +71,7 @@ func registerStoreRoutes(mux *http.ServeMux, st *store.Store, auditEng *auditeng
 	mux.Handle("/v1/audit/sources", authed(auditSourcesHandler(st)))
 	mux.Handle("/api/audit/log-source", adminMut(auditLogSourceHandler(st)))
 	mux.Handle("/api/audit/retention", adminMut(auditRetentionHandler(st)))
-	mux.Handle("/v1/posture", authed(postureHandler(st)))
+	mux.Handle("/v1/posture", authed(postureHandler(st, checks)))
 	mux.Handle("/api/audit/log-source/test", adminMut(auditLogTestHandler(st)))
 	mux.Handle("/api/audit/log-source/proxies", adminMut(auditTrustedProxiesHandler(st)))
 	mux.Handle("/sensor/api/forensic/diff/", authed(forensicDiffHandler(st)))

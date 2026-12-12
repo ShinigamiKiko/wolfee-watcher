@@ -15,31 +15,37 @@ func memfdKey(a *AnomalyEvent) string {
 }
 
 func (c *Consumer) recordMemfd(a *AnomalyEvent) {
-	key := memfdKey(a)
+	c.recordMemfdAt(memfdKey(a), a.SrcPID, a.Ts)
+}
+
+func (c *Consumer) recordMemfdAt(key, pid string, ts time.Time) {
 	if key == "" {
 		return
 	}
 	c.memfdMu.Lock()
 	defer c.memfdMu.Unlock()
-	if old, ok := c.memfdSeen[key]; ok && old.ts.After(a.Ts) {
+	if old, ok := c.memfdSeen[key]; ok && old.ts.After(ts) {
 		return
 	}
-	c.memfdSeen[key] = memfdState{ts: a.Ts, observedAt: time.Now(), pid: a.SrcPID}
+	c.memfdSeen[key] = memfdState{ts: ts, observedAt: time.Now(), pid: pid}
 }
 
 func (c *Consumer) consumeRecentMemfd(a *AnomalyEvent) bool {
-	key := memfdKey(a)
+	return c.consumeMemfdAt(memfdKey(a), a.Ts)
+}
+
+func (c *Consumer) consumeMemfdAt(key string, ts time.Time) bool {
 	if key == "" {
 		return false
 	}
 	c.memfdMu.Lock()
 	defer c.memfdMu.Unlock()
 	state, found := c.memfdSeen[key]
-	if !found || a.Ts.Before(state.ts) {
+	if !found || ts.Before(state.ts) {
 		return false
 	}
 	delete(c.memfdSeen, key)
-	return a.Ts.Sub(state.ts) <= filelessWindow
+	return ts.Sub(state.ts) <= filelessWindow
 }
 
 func (c *Consumer) cleanupMemfd() {

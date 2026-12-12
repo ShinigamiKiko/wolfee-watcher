@@ -31,6 +31,12 @@ func (d *detector) DeliveryHealth() (bool, map[string]any) {
 	return d.consumer.DeliveryHealth()
 }
 
+// RunCleanup belongs to the owner of the shared database, not to an individual
+// Kubernetes connection. This also covers retired and unreachable clusters.
+func RunCleanup(ctx context.Context, pool *pgxpool.Pool) {
+	baseline.RunGlobalCleanup(ctx, pool)
+}
+
 func Start(ctx context.Context, cluster string, brokers []string, topic string, dial func(context.Context, string, string) (net.Conn, error), metadata *rest.Config, pool *pgxpool.Pool, publish func(string, []byte)) (http.Handler, error) {
 	k8s, err := kubernetes.NewForConfig(metadata)
 	if err != nil {
@@ -63,7 +69,6 @@ func Start(ctx context.Context, cluster string, brokers []string, topic string, 
 			}
 		}
 		enr.StartBackgroundRefresh(ctx)
-		go baseline.RunClusterCleanup(ctx, pool, cluster)
 		slog.Info("hub_anomaly_consumer_ready", "cluster", cluster)
 		if err := cons.Run(ctx); err != nil && ctx.Err() == nil {
 			slog.Error("hub_anomaly_consumer_stopped", "cluster", cluster, "error", err)

@@ -12,6 +12,7 @@ import (
 	"github.com/twmb/franz-go/pkg/kgo"
 	"github.com/wolfee-watcher/kvisior/internal/events"
 	"github.com/wolfee-watcher/kvisior/internal/podwatch"
+	"github.com/wolfee-watcher/pkg/alerts/runtimepolicy"
 	"github.com/wolfee-watcher/pkg/alerts/runtimewire"
 	"github.com/wolfee-watcher/pkg/env"
 )
@@ -134,10 +135,7 @@ func replay(ctx context.Context, brokers []string, topic string, mgr *podwatch.M
 				if uid == "" {
 					uid = stringField(ev, "podUID")
 				}
-				ts := rec.Timestamp
-				if ev["ts"] != nil {
-					ts = eventTime(ev)
-				}
+				ts := runtimepolicy.EventTime(ev, rec.Timestamp)
 				mgr.Add(ns, pod, uid, kind, sc, json.RawMessage(rec.Value), ts)
 				return nil
 			})

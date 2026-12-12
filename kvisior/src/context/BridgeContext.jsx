@@ -1,4 +1,6 @@
 import { apiFetch, sseUrl } from '../data/cluster';
+import { subscribeEvents } from '../data/eventStream.mjs';
+import { appendViolation, readViolationHistory, reconcileHistory, honeypotIdentity } from './violationHistory.mjs';
 import { createContext, useContext, useState, useEffect, useRef, useCallback, useMemo } from 'react';
 import { fetchStats, fetchComponents, fetchK8sMetrics, fetchKafkaStats } from '../data/bridge';
 import { reconcileRules } from '../data/syscalls';
@@ -10,23 +12,49 @@ const BridgeCtx = createContext(null);
 export const useBridge = () => useContext(BridgeCtx);
 
 const MAX_EVENTS = 10_000;
-const PAGE_SIZE = 1_000;
-const HISTORY_CAP = 20_000;
+function normalizeViolation(row) {
+  const raw = row.data && typeof row.data === 'object' ? row.data : {};
+  return {
+    ...raw,
+    ts: row.lastSeen || raw.ts || row.ts,
+    sev: (row.sev || 'medium').toUpperCase(),
+    _matchedRule: { id: row.ruleId, name: row.ruleName, sev: row.sev },
+    _ruleId: row.ruleId,
+    _ruleName: row.ruleName,
+    _fp: row.fingerprint || '',
+  };
+}
 
-async function fetchPaged(url, pick) {
-  const out = [];
-  let since = 0;
-  while (out.length < HISTORY_CAP) {
-    const r = await apiFetch(url(since, PAGE_SIZE), { credentials: 'same-origin' });
-    if (!r.ok) break;
-    const rows = pick(await r.json()) || [];
-    if (!rows.length) break;
-    out.push(...rows);
-    const last = rows.reduce((m, x) => Math.max(m, Number(x.id) || 0), 0);
-    if (rows.length < PAGE_SIZE || last <= since) break;
-    since = last;
-  }
-  return out;
+function normalizeAuditViolation(row) {
+  const raw = row.data && typeof row.data === 'object' ? row.data : {};
+  return {
+    _eventId: raw.id,
+    policy: row.ruleName,
+    ruleId: row.ruleId,
+    sev: (row.sev || 'HIGH').toUpperCase(),
+    kind: raw.kind,
+    resource: raw.resource,
+    webhookType: raw.webhookType,
+    ns: row.ns || raw.namespace,
+    name: row.pod || raw.name,
+    user: raw.user,
+    serviceAccount: raw.serviceAccount,
+    timestamp: row.lastSeen || raw.timestamp || row.ts,
+    uid: raw.uid,
+    resourceVersion: raw.resourceVersion,
+    source: raw.source,
+    groups: raw.groups,
+    sourceIPs: raw.sourceIPs,
+    userAgent: raw.userAgent,
+    commands: raw.commands,
+    container: raw.container,
+    ports: raw.ports,
+    hits: row.hits,
+    _matchedRule: { id: row.ruleId, name: row.ruleName, sev: row.sev },
+    _ruleId: row.ruleId,
+    _ruleName: row.ruleName,
+    _fp: row.fingerprint || '',
+  };
 }
 
 function normalizeTraceeEvent(data) {
@@ -61,6 +89,8 @@ export function BridgeProvider({ children }) {
   const { events: anomalyEvents, publish: publishAnomaly } = anomalyFeed;
   const [honeypotEvents, setHoneypotEvents] = useState([]);
   const [snapshot, setSnapshot] = useState(null);
+  const [sensorOnline, setSensorOnline] = useState(false);
+  const [lastUpdated, setLastUpdated] = useState(null);
   const [stats, setStats] = useState(null);
   const [components, setComponents] = useState([]);
   const [rulesVersion, setRulesVersion] = useState(0);
@@ -110,11 +140,56 @@ export function BridgeProvider({ children }) {
   );
 
   useEffect(() => {
-    let es = null;
-    let retryTimer = null;
-    let delay = 2_000;
     let alive = true;
-    let errorCount = 0;
+    let arrival = 0;
+    const restored = new Set();
+    const seenHits = new Set();
+    let historyRequest, historyRetry;
+    let historyAgain = false;
+    const loadHistory = async () => {
+      if (!alive) return;
+      if (historyRequest) {
+        historyAgain = true;
+        return;
+      }
+      clearTimeout(historyRetry);
+      const controller = new AbortController();
+      historyRequest = controller;
+      const since = arrival;
+      const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(30000)]);
+      const request = async url => {
+        signal.throwIfAborted();
+        const response = await apiFetch(url, { signal, cache: 'no-store' });
+        if (!response.ok) throw new Error('History unavailable');
+        return response.json();
+      };
+      const restore = async (type, normalize, apply) => {
+        const rows = await readViolationHistory(type, request);
+        if (!alive || signal.aborted) return;
+        const loaded = rows.map(normalize);
+        restored.add(type);
+        apply(previous => reconcileHistory(loaded, previous, since));
+      };
+      const results = await Promise.allSettled([
+        restore('syscall', normalizeViolation, setViolations),
+        restore('audit', normalizeAuditViolation, setAuditViolations),
+        request('/v1/selected-runtime-events?limit=' + MAX_EVENTS).then(data => {
+          if (alive && !signal.aborted) (data.events || []).forEach(e => queueTraceeEvent(normalizeTraceeEvent(e)));
+        }),
+      ]);
+      historyRequest = null;
+      if (!alive) return;
+      if (historyAgain) {
+        historyAgain = false;
+        void loadHistory();
+      } else if (results.some(r => r.status === 'rejected')) {
+        historyRetry = setTimeout(loadHistory, 30000);
+      }
+    };
+    const sensorResponded = () => {
+      setSensorOnline(true);
+      setLastUpdated(new Date());
+    };
 
     let snapshotRequest;
     let snapshotTag;
@@ -136,17 +211,22 @@ export function BridgeProvider({ children }) {
           signal: request.signal,
           headers: snapshotTag ? { 'If-None-Match': snapshotTag } : {},
         });
-        if (response.status === 304) return;
+        if (!alive || request.signal.aborted) return;
+        if (response.status === 304) return sensorResponded();
         if (!response.ok) throw new Error(String(response.status));
         const tag = response.headers.get('etag');
-        if (tag && tag === snapshotTag) return;
+        if (tag && tag === snapshotTag) return sensorResponded();
         const data = await response.json();
         if (alive && !request.signal.aborted) {
+          sensorResponded();
           snapshotTag = tag;
           setSnapshot(data);
         }
       } catch {
-        if (alive) snapshotRetry = setTimeout(loadSnapshot, 10000);
+        if (alive) {
+          setSensorOnline(false);
+          snapshotRetry = setTimeout(loadSnapshot, 10000);
+        }
       } finally {
         clearTimeout(timeout);
         snapshotRequest = null;
@@ -156,156 +236,139 @@ export function BridgeProvider({ children }) {
         }
       }
     };
-    const connect = () => {
-      if (!alive) return;
-      es = new EventSource(sseUrl('/v1/stream?snapshot=ref'));
-
-      es.onopen = () => {
-        if (errorCount > 0) void loadSnapshot();
-        setConnected(true);
-        delay = 2_000;
-        errorCount = 0;
-        apiFetch(`/v1/selected-runtime-events?limit=${MAX_EVENTS}`, { credentials: 'same-origin' })
-          .then(r => (r.ok ? r.json() : Promise.reject(new Error('runtime history unavailable'))))
-          .then(data => {
-            if (alive) (data.events || []).forEach(e => queueTraceeEvent(normalizeTraceeEvent(e)));
-          })
-          .catch(() => {});
-      };
-
-      es.onerror = () => {
-        setConnected(false);
-        es.close();
-        errorCount++;
-        if (errorCount % 3 === 0) {
-          apiFetch('/auth/me', { credentials: 'same-origin' })
-            .then(r => {
-              if (r.status === 401) window.dispatchEvent(new Event('sw-auth-failed'));
-            })
-            .catch(() => {});
-        }
-        if (!alive) return;
-        retryTimer = setTimeout(connect, delay);
-        delay = Math.min(delay * 2, 30_000);
-      };
-
-      es.onmessage = ev => {
-        let msg;
-        try {
-          msg = JSON.parse(ev.data);
-        } catch {
-          return;
-        }
-        const { type, data } = msg;
-        if (!data) return;
-
-        if (localStorage.getItem('swSseDebug') === '1') {
-          console.debug('[sse]', type, type === 'sensor_snapshot' ? `${ev.data.length}b` : data.rule || data.id || '');
-        }
-
-        switch (type) {
-          case 'tracee_event': {
-            queueTraceeEvent(normalizeTraceeEvent(data));
-            break;
-          }
-
-          case 'violation': {
-            const raw = typeof data.event === 'object' ? data.event : {};
-            const v = {
-              ...raw,
-              sev: (data.sev || 'medium').toUpperCase(),
-              _matchedRule: { id: data.ruleId, name: data.rule, sev: data.sev },
-              _ruleId: data.ruleId,
-              _ruleName: data.rule,
-              _fp: data.fingerprint || '',
-            };
-            setViolations(prev => {
-              if (v._fp) {
-                if (prev.some(x => x._fp === v._fp)) return prev;
-              } else if (v.id != null || v.ts != null) {
-                const key = `${v.id ?? v.ts}_${v._ruleId ?? ''}`;
-                if (prev.some(x => `${x.id ?? x.ts}_${x._ruleId ?? ''}` === key)) return prev;
-              }
-              return [...prev, v].slice(-HISTORY_CAP);
-            });
-            break;
-          }
-
-          case 'audit_event': {
-            if (!data.id) return;
-            setAuditEvents(prev => {
-              const byId = new Map(prev.map(e => [e.id, e]));
-              byId.set(data.id, data);
-              return [...byId.values()].slice(-5_000);
-            });
-            break;
-          }
-
-          case 'audit_violation': {
-            const v = {
-              ...data,
-              sev: (data.sev || 'HIGH').toUpperCase(),
-              _matchedRule: { id: data.ruleId, name: data.policy, sev: data.sev },
-              _ruleId: data.ruleId,
-              _ruleName: data.policy,
-              _fp: data.fingerprint || '',
-              _eventId: data.eventId,
-            };
-            setAuditViolations(prev => {
-              if (v._fp) {
-                if (prev.some(x => x._fp === v._fp)) return prev;
-              }
-              return [...prev, v].slice(-HISTORY_CAP);
-            });
-            break;
-          }
-
-          case 'sensor_snapshot_ref':
+    const connect = () =>
+      subscribeEvents(sseUrl('/v1/stream?snapshot=ref&replay=mark'), {
+        onOpen(reconnected) {
+          setConnected(true);
+          if (reconnected) {
             void loadSnapshot();
-            break;
-          case 'sensor_snapshot':
-            setSnapshot(data);
-            break;
+            void loadHistory();
+          }
+        },
+        onError(failures) {
+          setConnected(false);
+          if (failures % 3 === 0) {
+            apiFetch('/auth/me', { credentials: 'same-origin' })
+              .then(r => {
+                if (alive && r.status === 401) window.dispatchEvent(new Event('sw-auth-failed'));
+              })
+              .catch(() => {});
+          }
+        },
+        onMessage(ev) {
+          let msg;
+          try {
+            msg = JSON.parse(ev.data);
+          } catch {
+            return;
+          }
+          const { type, data } = msg;
+          if (!data) return;
 
-          case 'anomaly_event':
-            publishAnomaly(data);
-            break;
-          case 'anomaly_silenced':
-            publishAnomaly(data, true);
-            break;
-
-          case 'honeypot_event': {
-            setHoneypotEvents(prev => {
-              const exists = prev.some(
-                e => e.honeypotName === data.honeypotName && e.timestamp === data.timestamp && e.src_ip === data.src_ip,
-              );
-              if (exists) return prev;
-              return [...prev, data].slice(-1_000);
-            });
-            const svc = data.server || data.dest_port || '?';
-            const src = data.src_ip || '?';
-            toast('error', `Honeypot hit: ${data.honeypotName}`, `${src} → ${svc}`);
-            break;
+          if (localStorage.getItem('swSseDebug') === '1') {
+            console.debug(
+              '[sse]',
+              type,
+              type === 'sensor_snapshot' ? `${ev.data.length}b` : data.rule || data.id || '',
+            );
           }
 
-          default:
-            break;
-        }
-      };
-    };
+          switch (type) {
+            case 'tracee_event': {
+              queueTraceeEvent(normalizeTraceeEvent(data));
+              break;
+            }
+
+            case 'violation': {
+              if (msg.replay && restored.has('syscall')) return;
+              const raw = typeof data.event === 'object' ? data.event : {};
+              const v = {
+                ...raw,
+                sev: (data.sev || 'medium').toUpperCase(),
+                _matchedRule: { id: data.ruleId, name: data.rule, sev: data.sev },
+                _ruleId: data.ruleId,
+                _ruleName: data.rule,
+                _fp: data.fingerprint || '',
+                _arrival: msg.replay ? 0 : ++arrival,
+              };
+              setViolations(prev => appendViolation(prev, v));
+              break;
+            }
+
+            case 'audit_event': {
+              if (!data.id) return;
+              setAuditEvents(prev => {
+                const byId = new Map(prev.map(e => [e.id, e]));
+                byId.set(data.id, data);
+                return [...byId.values()].slice(-5_000);
+              });
+              break;
+            }
+
+            case 'audit_violation': {
+              if (msg.replay && restored.has('audit')) return;
+              const v = {
+                ...data,
+                sev: (data.sev || 'HIGH').toUpperCase(),
+                _matchedRule: { id: data.ruleId, name: data.policy, sev: data.sev },
+                _ruleId: data.ruleId,
+                _ruleName: data.policy,
+                _fp: data.fingerprint || '',
+                _arrival: msg.replay ? 0 : ++arrival,
+                _eventId: data.eventId,
+              };
+              setAuditViolations(prev => appendViolation(prev, v));
+              break;
+            }
+
+            case 'sensor_snapshot_ref':
+              void loadSnapshot();
+              break;
+            case 'sensor_snapshot':
+              setSnapshot(data);
+              sensorResponded();
+              break;
+
+            case 'anomaly_event':
+              publishAnomaly(data);
+              break;
+            case 'anomaly_silenced':
+              publishAnomaly(data, true);
+              break;
+
+            case 'honeypot_event': {
+              const id = honeypotIdentity(data);
+              if (seenHits.has(id)) return;
+              seenHits.add(id);
+              if (seenHits.size > 5000) seenHits.delete(seenHits.values().next().value);
+              setHoneypotEvents(prev => [...prev, data].slice(-1000));
+              if (msg.replay) return;
+              const svc = data.server || data.dest_port || '?';
+              const src = data.src_ip || '?';
+              toast('error', `Honeypot hit: ${data.honeypotName}`, `${src} → ${svc}`);
+              break;
+            }
+
+            default:
+              break;
+          }
+        },
+      });
 
     // SSE can be idle or reconnecting. Fetch immediately and reconcile
     // missed notifications with a conditional request.
     void loadSnapshot();
     const snapshotPoll = setInterval(loadSnapshot, 90000);
-    connect();
+    void loadHistory();
+    const disconnect = connect();
     return () => {
       clearInterval(snapshotPoll);
       clearTimeout(snapshotRetry);
       snapshotRequest?.abort();
       alive = false;
-      clearTimeout(retryTimer);
-      es?.close();
+      clearTimeout(historyRetry);
+      historyRequest?.abort();
+      disconnect();
       clearTimeout(flushTimerRef.current);
       flushTimerRef.current = null;
     };
@@ -315,98 +378,6 @@ export function BridgeProvider({ children }) {
     const handler = () => setRulesVersion(v => v + 1);
     window.addEventListener('sw-rules-changed', handler);
     return () => window.removeEventListener('sw-rules-changed', handler);
-  }, []);
-
-  useEffect(() => {
-    let alive = true;
-    fetchPaged(
-      (since, limit) => `/v1/violations?type=syscall&limit=${limit}&since=${since}`,
-      d => d?.violations,
-    )
-      .then(rows => {
-        if (!alive) return;
-        const loaded = rows.map(row => {
-          const raw = row.data && typeof row.data === 'object' ? row.data : {};
-          return {
-            ...raw,
-            sev: (row.sev || 'medium').toUpperCase(),
-            _matchedRule: { id: row.ruleId, name: row.ruleName, sev: row.sev },
-            _ruleId: row.ruleId,
-            _ruleName: row.ruleName,
-            _fp: row.fingerprint || '',
-          };
-        });
-        setViolations(prev => {
-          const seen = new Set(prev.map(x => x._fp).filter(Boolean));
-          const merged = [...prev];
-          for (const v of loaded) {
-            if (v._fp && seen.has(v._fp)) continue;
-            if (v._fp) seen.add(v._fp);
-            merged.push(v);
-          }
-          return merged.slice(-HISTORY_CAP);
-        });
-      })
-      .catch(() => {});
-    return () => {
-      alive = false;
-    };
-  }, []);
-
-  useEffect(() => {
-    let alive = true;
-    fetchPaged(
-      (since, limit) => `/v1/violations?type=audit&limit=${limit}&since=${since}`,
-      d => d?.violations,
-    )
-      .then(rows => {
-        if (!alive) return;
-        const loaded = rows.map(row => {
-          const raw = row.data && typeof row.data === 'object' ? row.data : {};
-          return {
-            _eventId: raw.id,
-            policy: row.ruleName,
-            ruleId: row.ruleId,
-            sev: (row.sev || 'HIGH').toUpperCase(),
-            kind: raw.kind,
-            resource: raw.resource,
-            webhookType: raw.webhookType,
-            ns: row.ns || raw.namespace,
-            name: row.pod || raw.name,
-            user: raw.user,
-            serviceAccount: raw.serviceAccount,
-            timestamp: raw.timestamp || row.ts,
-            uid: raw.uid,
-            resourceVersion: raw.resourceVersion,
-            source: raw.source,
-            groups: raw.groups,
-            sourceIPs: raw.sourceIPs,
-            userAgent: raw.userAgent,
-            commands: raw.commands,
-            container: raw.container,
-            ports: raw.ports,
-            hits: row.hits,
-            _matchedRule: { id: row.ruleId, name: row.ruleName, sev: row.sev },
-            _ruleId: row.ruleId,
-            _ruleName: row.ruleName,
-            _fp: row.fingerprint || '',
-          };
-        });
-        setAuditViolations(prev => {
-          const seen = new Set(prev.map(x => x._fp).filter(Boolean));
-          const merged = [...prev];
-          for (const v of loaded) {
-            if (v._fp && seen.has(v._fp)) continue;
-            if (v._fp) seen.add(v._fp);
-            merged.push(v);
-          }
-          return merged.slice(-HISTORY_CAP);
-        });
-      })
-      .catch(() => {});
-    return () => {
-      alive = false;
-    };
   }, []);
 
   useEffect(() => {
@@ -653,6 +624,8 @@ export function BridgeProvider({ children }) {
       removeViolation,
       removeAuditViolation,
       snapshot,
+      sensorOnline,
+      lastUpdated,
     }),
     [
       connected,
@@ -685,6 +658,8 @@ export function BridgeProvider({ children }) {
       removeViolation,
       removeAuditViolation,
       snapshot,
+      sensorOnline,
+      lastUpdated,
     ],
   );
 

@@ -163,10 +163,20 @@ func (s *Store) UpdateAuditRetention(ctx context.Context, hours int, by string) 
 	} else if !ready {
 		return AuditRetentionSetting{}, fmt.Errorf("%w: the database schema predates shared settings", ErrAuditRetentionReadOnly)
 	}
-	if _, err := s.pool.Exec(ctx,
-		`INSERT INTO platform_settings (key, value, updated_by, updated_at) VALUES ($1, jsonb_build_object('hours', $2::int), $3, NOW())
-		 ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_by = EXCLUDED.updated_by, updated_at = EXCLUDED.updated_at`,
-		auditRetentionKey, hours, by); err != nil {
+	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		if err := partitionLock(ctx, tx); err != nil {
+			return err
+		}
+		// Backfill the window before announcing it. Dropping data still belongs
+		// exclusively to the scheduled maintenance worker.
+		if _, err := tx.Exec(ctx, `SELECT ww_maintain_partitions($1,$2,$3,false)`, int(ContainerLogTTL.Hours())+2, partitionsAheadHours, hours+2); err != nil {
+			return err
+		}
+		_, err := tx.Exec(ctx, `INSERT INTO platform_settings (key,value,updated_by,updated_at) VALUES ($1,jsonb_build_object('hours',$2::int),$3,NOW())
+ ON CONFLICT (key) DO UPDATE SET value=EXCLUDED.value,updated_by=EXCLUDED.updated_by,updated_at=EXCLUDED.updated_at`, auditRetentionKey, hours, by)
+		return err
+	})
+	if err != nil {
 		return AuditRetentionSetting{}, err
 	}
 	SetAuditRetention(time.Duration(hours) * time.Hour)

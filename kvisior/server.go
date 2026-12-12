@@ -17,12 +17,19 @@ import (
 func healthHandler(st *store.Store, consumer *kafkaconsumer.Consumer, detectors map[string]http.Handler, runtimeConsumers map[string]*kafkaconsumer.Consumer) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		if os.Getenv("POSTGRES_DSN") != "" && st == nil {
-			w.WriteHeader(http.StatusServiceUnavailable)
-			w.Write([]byte(`{"status":"degraded","service":"kvisior","reason":"postgres unavailable"}`))
-			return
-		}
 		body := map[string]any{"status": "ok", "service": "kvisior"}
+		degraded := false
+		if st != nil || os.Getenv("POSTGRES_DSN") != "" {
+			probe, cancel := context.WithTimeout(r.Context(), time.Second)
+			ready := st != nil && st.DatabaseReady(probe)
+			cancel()
+			body["postgres_ready"] = ready
+			if !ready {
+				degraded = true
+				body["status"] = "degraded"
+				body["reason"] = "postgres unavailable"
+			}
+		}
 		if consumer != nil {
 			malformed, dlqDelivered, dlqFailed := consumer.MalformedStats()
 			body["malformed_events"] = malformed
@@ -41,7 +48,6 @@ func healthHandler(st *store.Store, consumer *kafkaconsumer.Consumer, detectors 
 				}
 			}
 		}
-		degraded := false
 		if total > 0 {
 			body["anomaly_ready"], body["anomaly_total"] = ready, total
 			if ready < total {

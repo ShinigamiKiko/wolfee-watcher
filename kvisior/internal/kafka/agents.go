@@ -17,6 +17,7 @@ import (
 	"github.com/twmb/franz-go/pkg/kgo"
 	"github.com/wolfee-watcher/kvisior/internal/agentwire"
 	"github.com/wolfee-watcher/kvisior/internal/clusterctx"
+	"github.com/wolfee-watcher/kvisior/internal/push"
 )
 
 const agentGroup = "wolfee-hub-agent-v1"
@@ -107,21 +108,10 @@ func consumeAgents(ctx context.Context, c *kgo.Client, cluster string, key, audi
 	go s.heartbeat(ctx, cluster)
 	receiver := agentReceiver{cluster: cluster, key: key, auditKey: auditKey, routes: routes, stats: s, produce: c.Produce, commit: c.CommitRecords}
 	for ctx.Err() == nil {
-		// PollRecords otherwise waits indefinitely for the next nonempty fetch.
-		// After a single error, healthy idle partitions must be able to recover.
-		var batch kgo.Fetches
-		if p.failedFetch.Load() != 0 || p.failedCommit.Load() != 0 {
-			poll, stop := context.WithTimeout(ctx, 10*time.Second)
-			batch = c.PollRecords(poll, 1)
-			idle := batch.Empty() && errors.Is(batch.Err(), context.DeadlineExceeded) && errors.Is(poll.Err(), context.DeadlineExceeded)
-			stop()
-			if idle {
-				p.recoverAgentIdle(time.Now())
-				c.AllowRebalance()
-				continue
-			}
-		} else {
-			batch = c.PollRecords(ctx, 1)
+		batch, idle := p.poll(ctx, c, 1)
+		if idle {
+			c.AllowRebalance()
+			continue
 		}
 		if ctx.Err() != nil || batch.IsClientClosed() {
 			return
@@ -152,14 +142,6 @@ func consumeAgents(ctx context.Context, c *kgo.Client, cluster string, key, audi
 		if len(errs) > 0 && batch.Empty() && !agentRetry(ctx) {
 			return
 		}
-	}
-}
-
-// A quiet poll only counts as recovery when the broker has actually replied.
-func (p *runtimeProgress) recoverAgentIdle(now time.Time) {
-	if p.partitions.Load() > 0 && p.lastFetch.Load() > now.Add(-10*time.Second).UnixNano() {
-		p.failedFetch.Store(0)
-		p.failedCommit.Store(0)
 	}
 }
 
@@ -226,6 +208,8 @@ func agentMembers(path string, body []byte) (string, []json.RawMessage) {
 		field = "records"
 	case "/internal/alert-log":
 		field = "alerts"
+	case "/internal/push/histories":
+		field = "histories"
 	default:
 		return "", nil
 	}
@@ -239,6 +223,9 @@ func agentMembers(path string, body []byte) (string, []json.RawMessage) {
 
 func (a *agentReceiver) deliver(ctx context.Context, r *kgo.Record, body []byte, member int) error {
 	path := string(r.Key)
+	if path == "/internal/push/scan" && !r.Timestamp.IsZero() {
+		ctx = push.WithScanTimestamp(ctx, r.Timestamp)
+	}
 	for ctx.Err() == nil {
 		attempt, cancel := context.WithTimeout(clusterctx.WithAuthenticatedAgent(ctx, a.cluster), agentAttempt)
 		req, err := http.NewRequestWithContext(attempt, http.MethodPost, path, bytes.NewReader(body))

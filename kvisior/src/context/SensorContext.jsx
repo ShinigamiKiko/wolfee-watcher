@@ -1,18 +1,11 @@
-import { createContext, useContext, useState, useEffect, useMemo } from 'react';
+import { createContext, useContext, useMemo } from 'react';
 import { useBridge } from './BridgeContext';
 
 const SensorCtx = createContext(null);
 export const useSensor = () => useContext(SensorCtx);
 
 export function SensorProvider({ children }) {
-  const { snapshot, connected } = useBridge();
-  const [lastUpdated, setLastUpdated] = useState(null);
-
-  useEffect(() => {
-    if (snapshot) setLastUpdated(new Date());
-  }, [snapshot]);
-
-  const sensorOnline = connected && snapshot !== null;
+  const { snapshot, sensorOnline, lastUpdated } = useBridge();
 
   const nodes = snapshot?.nodes || [];
   const pods = snapshot?.pods || [];

@@ -28,7 +28,7 @@ function send(method, url, body) {
   }).then(parse);
 }
 
-export const fetchEvents = params => apiFetch(`/v1/audit/events${query(params)}`).then(parse);
+export const fetchEvents = (params, options) => apiFetch(`/v1/audit/events${query(params)}`, options).then(parse);
 export const fetchSummary = params => apiFetch(`/v1/audit/summary${query(params)}`).then(parse);
 export const fetchGroups = params => apiFetch(`/v1/audit/groups${query(params)}`).then(parse);
 export const fetchSources = () => apiFetch('/v1/audit/sources').then(parse);

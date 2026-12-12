@@ -95,6 +95,7 @@ const writeViolationSQL = `INSERT INTO kvisior_violations(cluster_id,vtype,rule_
 		 SELECT $1,$2,$3,$4,$5,$6,$7,$8,$9,NOW() WHERE $2 NOT IN ('build','deploy') OR EXISTS (SELECT 1 FROM runtime_policies WHERE enabled AND id=$3 AND lower(det_type)=lower($2))
 		 ON CONFLICT (cluster_id,fingerprint) WHERE fingerprint != '' DO UPDATE SET
 		    data      = EXCLUDED.data,
+		    rule_name = EXCLUDED.rule_name, sev = EXCLUDED.sev,
 		    last_seen = NOW(),
 		    state = CASE
 		              WHEN kvisior_violations.state IN ('FP','ACK','DISMISSED')
@@ -315,107 +316,64 @@ func (s *Store) withRetentionLock(ctx context.Context, fn func(pgx.Tx) error) er
 }
 
 func (s *Store) sweepOnce(ctx context.Context) {
-	err := s.withRetentionLock(ctx, func(tx pgx.Tx) error {
-		if n, err := sweepExpiredStates(ctx, tx); err != nil {
-			return fmt.Errorf("violation states: %w", err)
-		} else if n > 0 {
-			slog.Info("retention_swept", "component", "kvisior/store", "dropped", n)
+	// Timeouts and rollbacks are local to the failing job. Report only
+	// committed counts, never rows from a subsequently rolled-back sweep.
+	for _, job := range []struct {
+		name string
+		run  func(context.Context, execer) (int64, error)
+	}{
+		{"violation states", sweepExpiredStates},
+		{"audit runs", sweepOldAuditRuns},
+		{"honeypot events", sweepOldHoneypotEvents},
+	} {
+		if ctx.Err() != nil {
+			return
 		}
-		if n, err := sweepOldAuditRuns(ctx, tx); err != nil {
-			return fmt.Errorf("audit runs: %w", err)
+		task, cancel := context.WithTimeout(ctx, 30*time.Second)
+		var n int64
+		err := s.withRetentionLock(task, func(tx pgx.Tx) error {
+			var e error
+			n, e = job.run(task, tx)
+			return e
+		})
+		cancel()
+		if err != nil {
+			slog.Error("retention_sweep_failed", "job", job.name, "error", err)
 		} else if n > 0 {
-			slog.Info("audit_runs_swept", "component", "kvisior/store", "dropped", n)
+			slog.Info("retention_swept", "job", job.name, "dropped", n)
 		}
-		if n, err := sweepOldHoneypotEvents(ctx, tx); err != nil {
-			return fmt.Errorf("honeypot events: %w", err)
-		} else if n > 0 {
-			slog.Info("honeypot_events_swept", "component", "kvisior/store", "dropped", n)
-		}
+	}
+	task, cancel := context.WithTimeout(ctx, 45*time.Second)
+	err := s.withRetentionLock(task, func(tx pgx.Tx) error {
 		if retention, known := auditRetentionInterval(); known {
-			if _, err := tx.Exec(ctx, `DELETE FROM audit_ingest_state WHERE created_at < NOW() - $1::interval`, retention); err != nil {
+			if _, err := tx.Exec(task, `DELETE FROM audit_ingest_state WHERE created_at < NOW() - $1::interval`, retention); err != nil {
 				return err
 			}
 		}
-		if _, err := tx.Exec(ctx, `DELETE FROM audit_thresholds WHERE updated_at < NOW() - INTERVAL '2 days'`); err != nil {
+		if _, err := tx.Exec(task, `DELETE FROM audit_thresholds WHERE updated_at < NOW() - INTERVAL '2 days'`); err != nil {
 			return err
 		}
-		if err := s.sweepAuditSilences(ctx, tx); err != nil {
-			return fmt.Errorf("audit silences: %w", err)
+		if err := s.sweepAuditSilences(task, tx); err != nil {
+			return err
 		}
-		if err := s.sweepAuditRollups(ctx, tx); err != nil {
-			return fmt.Errorf("audit rollups: %w", err)
+		if err := s.sweepAuditRollups(task, tx); err != nil {
+			return err
 		}
-		return sweepIngested(ctx, tx)
+		_, err := tx.Exec(task, `DELETE FROM log_cursors WHERE updated_at < NOW() - INTERVAL '48 hours'`)
+		return err
 	})
+	cancel()
 	if err != nil {
-		slog.Error("retention_sweep_failed", "component", "kvisior/store", "error", err)
+		slog.Error("retention_sweep_failed", "job", "audit metadata", "error", err)
 	}
-	s.sweepUnpartitioned(ctx)
-}
-
-func (c *Scoped) UpsertImageScan(ctx context.Context, image string, scannedAt time.Time, data json.RawMessage) error {
-	_, err := c.s.pool.Exec(ctx,
-		`INSERT INTO image_scans(cluster_id, image, scanned_at, data, updated_at)
-		 VALUES ($1, $2, $3, $4, NOW())
-		 ON CONFLICT (cluster_id, image) DO UPDATE SET
-		    scanned_at = EXCLUDED.scanned_at,
-		    data       = EXCLUDED.data,
-		    updated_at = NOW()
-		 WHERE (EXCLUDED.scanned_at >= image_scans.scanned_at
-		        OR (image_scans.data->>'status' = 'error' AND EXCLUDED.data->>'status' = 'done'))
-		   AND (COALESCE(image_scans.data->>'status','done') <> 'done'
-		        OR COALESCE(EXCLUDED.data->>'status','done') = 'done')
-		   AND (EXCLUDED.scanned_at, EXCLUDED.data) IS DISTINCT FROM (image_scans.scanned_at, image_scans.data)`,
-		c.id, image, scannedAt, data)
-	return err
+	cleanup, stop := context.WithTimeout(ctx, 5*time.Minute)
+	defer stop()
+	s.sweepUnpartitioned(cleanup)
 }
 
 func (c *Scoped) ListImageScans(ctx context.Context) ([]json.RawMessage, error) {
 	return c.listJSONBlobs(ctx,
 		`SELECT data FROM image_scans WHERE cluster_id = $1 ORDER BY scanned_at DESC`, c.id)
-}
-
-func (c *Scoped) InsertImageScanWorkloads(ctx context.Context, image string, scannedAt time.Time, data json.RawMessage) error {
-	var payload struct {
-		Workloads []struct {
-			Image      string    `json:"image"`
-			Pod        string    `json:"pod"`
-			Namespace  string    `json:"namespace"`
-			PodUID     string    `json:"podUID"`
-			PodIP      string    `json:"podIP"`
-			Node       string    `json:"node"`
-			ObservedAt time.Time `json:"observedAt"`
-		} `json:"workloads"`
-	}
-	if err := json.Unmarshal(data, &payload); err != nil {
-		return fmt.Errorf("decode image workloads: %w", err)
-	}
-	for _, workload := range payload.Workloads {
-		observedAt := workload.ObservedAt
-		if observedAt.IsZero() {
-			observedAt = scannedAt
-		}
-		workloadImage := workload.Image
-		if workloadImage == "" {
-			workloadImage = image
-		}
-		workloadData, err := json.Marshal(workload)
-		if err != nil {
-			return fmt.Errorf("encode image workload: %w", err)
-		}
-		if _, err := c.s.pool.Exec(ctx, `
-			INSERT INTO image_scan_workloads
-			  (cluster_id, image, namespace, pod, pod_uid, pod_ip, node, observed_at, data)
-			VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
-			ON CONFLICT (cluster_id, image, namespace, pod_uid, observed_at) DO UPDATE SET
-			  pod = EXCLUDED.pod, pod_ip = EXCLUDED.pod_ip,
-			  node = EXCLUDED.node, data = EXCLUDED.data`,
-			c.id, workloadImage, workload.Namespace, workload.Pod, workload.PodUID,
-			workload.PodIP, workload.Node, observedAt, workloadData); err != nil {
-			return err
-		}
-	}
-	return nil
 }
 
 func (c *Scoped) ListImageScanWorkloads(ctx context.Context, image string) ([]json.RawMessage, error) {
@@ -436,15 +394,6 @@ func (c *Scoped) ListImageScanWorkloads(ctx context.Context, image string) ([]js
 		out = append(out, data)
 	}
 	return out, rows.Err()
-}
-
-func (c *Scoped) UpsertImageHistory(ctx context.Context, image string, data json.RawMessage) error {
-	_, err := c.s.pool.Exec(ctx,
-		`INSERT INTO image_histories(cluster_id, image, data, updated_at)
-		 VALUES ($1, $2, $3, NOW())
-		 ON CONFLICT (cluster_id, image) DO UPDATE SET data = EXCLUDED.data, updated_at = NOW()`,
-		c.id, image, data)
-	return err
 }
 
 func (c *Scoped) ListImageHistories(ctx context.Context) ([]json.RawMessage, error) {

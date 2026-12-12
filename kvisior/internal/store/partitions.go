@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"log/slog"
 	"time"
+
+	"github.com/jackc/pgx/v5"
 )
 
 const (
@@ -12,8 +14,8 @@ const (
 	BinaryEventTTL   = 24 * time.Hour
 	ContainerLogTTL  = 24 * time.Hour
 
-	partitionsAheadHours    = 48
-	schemaPartitionedTables = "container_logs, audit_events"
+	partitionsAheadHours           = 48
+	partitionMaintenanceLock int64 = 0x77770009
 )
 
 const (
@@ -47,41 +49,76 @@ func (s *Store) sweepExpiredRows(ctx context.Context, table string, ttl time.Dur
 	return total, nil
 }
 
-func (s *Store) MaintainPartitions(ctx context.Context) error {
-	return maintainPartitions(ctx, s.pool)
+// Keep DDL off the retention transaction. Even if old partitions are in
+// use, committing the next 48 hours must not depend on dropping old ones.
+func (s *Store) RunPartitions(ctx context.Context) {
+	for ctx.Err() == nil {
+		delay := time.Hour
+		// The initial settings refresh runs concurrently. Retry promptly if
+		// this pass could only maintain future partitions.
+		if _, known := auditSweepRetention(); !known {
+			delay = auditRetentionReload
+		}
+		if err := s.MaintainPartitions(ctx); err != nil && ctx.Err() == nil {
+			slog.Error("partition_maintenance_failed", "error", err)
+			delay = time.Minute
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(delay):
+		}
+	}
 }
 
-func maintainPartitions(ctx context.Context, db execer) error {
-	retentionHours := int(ContainerLogTTL.Hours()) + 2
-	keep, known := auditSweepRetention()
-	auditHours := int(keep.Hours()) + 2
-	var auditArg *int
-	if known {
-		auditArg = &auditHours
-	}
-	var created, dropped int
-	if err := db.QueryRow(ctx,
-		`SELECT created, dropped FROM ww_maintain_partitions($1, $2, $3)`,
-		retentionHours, partitionsAheadHours, auditArg).Scan(&created, &dropped); err != nil {
+func partitionLock(ctx context.Context, tx pgx.Tx) error {
+	if _, err := tx.Exec(ctx, `SET LOCAL lock_timeout='3s'`); err != nil {
 		return err
 	}
-	if created > 0 || dropped > 0 {
-		slog.Info("partitions_maintained", "component", "kvisior/store", "created", created, "dropped", dropped, "log_retention_h", retentionHours, "audit_retention_h", auditHours)
-	}
-	return nil
+	_, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1)`, partitionMaintenanceLock)
+	return err
 }
 
-func sweepIngested(ctx context.Context, db execer) error {
-	if err := maintainPartitions(ctx, db); err != nil {
-		return fmt.Errorf("partition maintenance (%s ingestion stalls once pre-created "+
-			"partitions run out): %w", schemaPartitionedTables, err)
-	}
-
-	if tag, err := db.Exec(ctx,
-		`DELETE FROM log_cursors WHERE updated_at < NOW() - INTERVAL '48 hours'`); err != nil {
-		return fmt.Errorf("log_cursors: %w", err)
-	} else if n := tag.RowsAffected(); n > 0 {
-		slog.Info("log_cursors_swept", "component", "kvisior/store", "dropped", n)
+func (s *Store) MaintainPartitions(ctx context.Context) error {
+	for _, drop := range []bool{false, true} {
+		task, cancel := context.WithTimeout(ctx, 60*time.Second)
+		var created, dropped int
+		err := pgx.BeginFunc(task, s.pool, func(tx pgx.Tx) error {
+			if err := partitionLock(task, tx); err != nil {
+				return err
+			}
+			// Re-read the authoritative window while serialised with settings
+			// changes. Never expire audit data during an unknown retention period.
+			keep, known := auditSweepRetention()
+			var hours *int
+			if known {
+				h := int(keep.Hours())
+				ready, err := s.tableReady(task, tx, "platform_settings")
+				if err != nil {
+					return err
+				}
+				if ready {
+					err = tx.QueryRow(task, `SELECT (value->>'hours')::int FROM platform_settings WHERE key=$1`, auditRetentionKey).Scan(&h)
+					if err != nil && err != pgx.ErrNoRows {
+						return err
+					}
+					if err == pgx.ErrNoRows && drop {
+						return nil
+					}
+				}
+				n := clampRetentionHours(h) + 2
+				hours = &n
+			}
+			return tx.QueryRow(task, `SELECT created,dropped FROM ww_maintain_partitions($1,$2,$3,$4)`,
+				int(ContainerLogTTL.Hours())+2, partitionsAheadHours, hours, drop).Scan(&created, &dropped)
+		})
+		cancel()
+		if err != nil {
+			return err
+		}
+		if created+dropped > 0 {
+			slog.Info("partitions_maintained", "component", "kvisior/store", "created", created, "dropped", dropped, "ahead_hours", partitionsAheadHours)
+		}
 	}
 	return nil
 }

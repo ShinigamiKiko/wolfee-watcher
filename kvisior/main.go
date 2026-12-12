@@ -115,9 +115,6 @@ func main() {
 	auditEng := auditengine.NewPolicyEngine(st, uiBus)
 	if st != nil {
 		go auditEng.Run(ctx)
-		if !clusterctx.Hub() {
-			go runPosture(ctx, st, evHub)
-		}
 		if os.Getenv("KVISIOR_AUDIT_INGEST_URL") == "" {
 			go auditdelivery.Run(ctx, st, auditEng, auditWorkersForPool(pgPool))
 		}
@@ -200,10 +197,17 @@ func main() {
 		registerAnomalyReader(mux, fed, detectors, readerKeys)
 	}
 	registerVersionRoute(mux, authed)
+	var checks *sensorChecks
+	if clusterctx.Hub() {
+		checks = &sensorChecks{changed: make(chan struct{}, 1)}
+	}
+	if st != nil && (checks == nil || len(edgeWatches) > 0) {
+		go runPosture(ctx, st, evHub, checks)
+	}
 	queueClusters := map[string]bool{}
 	for id := range edgeWatches {
 		queueClusters[id] = true
-		go fed.watchSensor(ctx, id, evHub)
+		go fed.watchSensor(ctx, id, evHub, checks)
 	}
 	mux.Handle("/v1/stream", authed(fed.queueRoute(queueClusters, evHub)))
 	registerForensicRoutes(mux, st, podWatchMgr, authed, fed, queueClusters, edgeWatches)
@@ -214,7 +218,7 @@ func main() {
 	drainTerminals := registerPodTerminal(ctx, mux, authMgr, fed)
 	defer drainTerminals()
 	if st != nil {
-		registerStoreRoutes(mux, st, auditEng, authed)
+		registerStoreRoutes(mux, st, auditEng, authed, checks)
 	}
 	registerBackendProxies(mux, scheme, baseTransport, authed, fed, detectors)
 	mux.HandleFunc("/health", healthHandler(st, policyConsumer, detectors, runtimeConsumers))
