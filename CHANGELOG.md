@@ -1,5 +1,25 @@
 # Changelog
 
+## 3.4.0 - 2026-12-12
+
+### Event delivery and recovery
+
+- Tracee now journals in-flight batches. The bridge tracks Kafka acknowledgements per record and retries failed deliveries. Records rejected permanently go to quarantine. New readiness checks cover the relay, bridge, hub database and consumers.
+- Sensor queues deployment alerts on disk. Sentry Audit recovers across log rotations, reports gaps and links admission decisions to API server events. The Kubernetes Audit Log tab still reads the source files directly.
+- The hub saves scanner batches atomically and keeps full reports when a digest update arrives. Alert and anomaly views reconcile recent history when the live connection returns.
+
+### Forensics and anomalies
+
+- Repeated executions and connections retain accurate counts across retries. PostgreSQL records each delivery separately, so a busy group no longer rewrites a growing list of IDs on every event.
+- Clearing history applies to the selected pod instance. Older deliveries for that instance stay cleared. Watch can rebuild recent activity from Kafka within the configured replay limits.
+- Anomaly detection restores recent context after a restart. Enabled policies determine which detections enter history. Live detections outside those policies remain visible in the stream.
+
+### Upgrading from 3.3.0
+
+1. Run the new central migrator against the external PostgreSQL database before switching runtime writers. Root Helm chart `1.3.0` expects schema `0033-runtime-receipts`. Update any explicit `centralMigrate.schemaVersion` override. Deployments with column-level grants need UPDATE on `binary_exec_events.local_receipt_count` and SELECT and INSERT on `binary_exec_receipts`.
+2. Upgrade the hub, check PostgreSQL and agent, runtime and anomaly readiness at `/health`, then update the cluster components with their matching templates. Keep the delivery volumes and audit reader cursor. Single-replica replacements can briefly interrupt delivery.
+3. Before rolling back to an older hub, stop runtime writers and run `deploy/hub/rollback-runtime-receipts.sql` as the database owner. The previous writer needs the restored receipt sets.
+
 ## 3.3.0 - 2026-12-11
 
 ### Kubernetes audit journal

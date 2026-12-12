@@ -108,7 +108,7 @@ centralMigrate:
     repository: localhost/wolfee-watcher/central-migrate
     tag: latest
     pullPolicy: Never
-  schemaVersion: "0030-forensic-container-summary"
+  schemaVersion: "0033-runtime-receipts"
   adminBootstrapPassword: ""
   resources:
     requests:
