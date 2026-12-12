@@ -1,5 +1,13 @@
 # kvisior Helm chart — upgrade 0.2.x → 0.3.0
 
+## Доставка через edge на k8s-test
+
+В этом профиле используются внешний хаб из `kvisior/`, Sensor из `sensor/` и оба процесса Sentry из `deploy/standalone/sentry-audit/`. Сначала обновите хаб. Убедитесь, что `/health` показывает готовность обработчиков agent, runtime и anomaly, а в журнале хаба появился `edge_sensor_snapshot_ready`. Затем по очереди обновите webhook, читатель журнала и Sensor. Файл `deploy/standalone/deploy/federation/k8s-test-intake.values.yaml` предполагает, что образы уже загружены на узел.
+
+Сохраните PVC `delivery-sensor`, `delivery-sentry-audit` и каталог состояния читателя. Для одной реплики применяется `Recreate`. При замене webhook возможен короткий перерыв. Проверьте endpoint, увеличение смещения в `audit-cursor.json`, счётчик `lastIssue.count` и отставание группы `wolfee-hub-agent-v1`. При потере архива читатель отмечает разрыв и продолжает с доступных данных.
+
+Сырой журнал по-прежнему читается из файлов API server. Внешний хаб связывает запись журнала с admission по аннотации webhook `event-id`. Если аннотации нет, стадии объединяются по `auditID` без попытки угадать совпадение по имени объекта. Проверяйте историю срабатываний отдельно с учётом включённых политик.
+
 ## Подготовка к обновлению sentry-audit
 
 Обновите образы cert-server, Kvisior и sentry-audit вместе с чартом. Kvisior принимает события, алерты и запросы правил на HTTPS-порту 8443. Сертификат Kvisior должен включать DNS-имя `kvisior-ui`. Новый cert-server выдаёт такой сертификат. При статическом TLS проверьте SAN сертификата и соответствие публичного CA ключу `ca.crt` в Secret из `certServer.caSecretName`.

@@ -61,3 +61,28 @@ func TestSourcePolicyDeliveryWaitsForHubAcknowledgement(t *testing.T) {
 		t.Fatal("unexpected spool", files, err)
 	}
 }
+
+func TestAuditSourceRequiresOriginalCompleteResponse(t *testing.T) {
+	for _, scenario := range []string{"redirect", "short-body", "fallback"} {
+		t.Run(scenario, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/other" || scenario == "fallback" {
+					w.WriteHeader(http.StatusOK)
+					return
+				}
+				if scenario == "redirect" {
+					http.Redirect(w, r, "/other", http.StatusFound)
+					return
+				}
+				w.Header().Set("Content-Length", "10")
+				w.WriteHeader(http.StatusAccepted)
+				w.Write([]byte("ok"))
+			}))
+			defer server.Close()
+			f := NewAuditLogForwarder(context.Background(), server.URL, "", nil, true)
+			if err := f.Forward([]json.RawMessage{json.RawMessage(`{"id":"test"}`)}); err == nil {
+				t.Fatal("accepted invalid acknowledgement")
+			}
+		})
+	}
+}

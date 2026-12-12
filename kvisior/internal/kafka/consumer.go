@@ -31,6 +31,7 @@ const (
 )
 
 type Consumer struct {
+	agent            *agentDelivery
 	delivery         deliveryStats
 	progress         runtimeProgress
 	captureEdgeWatch bool

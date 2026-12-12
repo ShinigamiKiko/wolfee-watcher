@@ -20,6 +20,10 @@ import (
 
 func (s *Server) SnapshotChanges() <-chan struct{} { return s.snapshotChanged }
 
+// The intake edge keeps its snapshot only in memory. Refresh the lease even
+// when no object has changed, reusing the existing compressed representation.
+const snapshotCacheRefresh = time.Minute
+
 func (s *Server) SetSnapshot(snap *collector.Snapshot) {
 	raw, err := json.Marshal(snap)
 	if err != nil {
@@ -36,7 +40,7 @@ func (s *Server) SetSnapshot(snap *collector.Snapshot) {
 	s.mu.RLock()
 	same := s.snapStruct != nil && s.snapETag == etag
 	cached := s.snapGzip
-	retry := s.persistedETag != etag
+	retry := s.persistedETag != etag || time.Since(s.persistedAt) >= snapshotCacheRefresh
 	s.mu.RUnlock()
 	if same {
 		if retry {
@@ -203,6 +207,7 @@ func (s *Server) storeSnapshotInPG(gz []byte, etag string) {
 	}
 	s.mu.Lock()
 	s.persistedETag = etag
+	s.persistedAt = time.Now()
 	s.mu.Unlock()
 }
 

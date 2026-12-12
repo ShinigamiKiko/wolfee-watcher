@@ -12,10 +12,28 @@ ui:
     certServer: https://cert-server.wolfee-watcher.svc.cluster.local:8092
   image:
     repository: localhost/wolfee-watcher/kvisior-agent-edge
-    tag: agent-pull-v2
+    tag: audit-policy-e39b34b
     pullPolicy: Never
   ingress:
     enabled: false
+sensor:
+  replicaCount: 1
+  image:
+    repository: localhost/wolfee-watcher/sensor
+    tag: sentry-uutmacwi
+    pullPolicy: Never
+sentryAudit:
+  replicaCount: 1
+  image:
+    repository: localhost/wolfee-watcher/sentry-audit
+    tag: sentry-uutmacwi
+    pullPolicy: Never
+  auditLog:
+    enabled: true
+    image:
+      repository: localhost/wolfee-watcher/sentry-audit
+      tag: sentry-uutmacwi
+      pullPolicy: Never
 tracee:
   podmanInventory: true
   relayImage:

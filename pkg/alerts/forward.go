@@ -16,6 +16,7 @@ import (
 
 type AlertLog struct {
 	ID          int64     `json:"id,omitempty"`
+	DeliveryID  string    `json:"deliveryId,omitempty"`
 	ClusterID   string    `json:"clusterId,omitempty"`
 	ClusterName string    `json:"clusterName,omitempty"`
 	Timestamp   time.Time `json:"timestamp,omitempty"`
@@ -49,7 +50,9 @@ type Forwarder struct {
 	hc      *http.Client
 	timeout time.Duration
 
-	q *PushQueue[AlertLog]
+	q          *PushQueue[AlertLog]
+	spool      *DiskSpool
+	require2xx bool
 }
 
 func NewForwarder() *Forwarder {
@@ -93,11 +96,21 @@ func (f *Forwarder) Send(a AlertLog) {
 	if f == nil || f.url == "" {
 		return
 	}
+	if f.spool != nil {
+		if err := f.Enqueue(a); err != nil {
+			f.q.LogErrOnce("alert spool enqueue failed: %v", err)
+		}
+		return
+	}
+	f.q.Push(withCluster(a))
+}
+
+func withCluster(a AlertLog) AlertLog {
 	a.ClusterID = clusterID()
 	if a.ClusterName == "" {
 		a.ClusterName = firstNonEmpty(os.Getenv("CLUSTER_NAME"), a.ClusterID)
 	}
-	f.q.Push(a)
+	return a
 }
 
 func (f *Forwarder) OnDeliveryFailed(fn func(batch []AlertLog)) {
@@ -115,7 +128,7 @@ func (f *Forwarder) SpillWhenFull() {
 }
 
 func (f *Forwarder) QueueStats() (buffered, capacity int, dropped, lost int64) {
-	if f == nil || f.q == nil {
+	if f == nil || f.q == nil || f.spool != nil {
 		return 0, 0, 0, 0
 	}
 	return f.q.Len(), f.q.Cap(), f.q.Dropped(), f.q.Lost()
@@ -123,6 +136,10 @@ func (f *Forwarder) QueueStats() (buffered, capacity int, dropped, lost int64) {
 
 func (f *Forwarder) Close() {
 	if f == nil || f.url == "" {
+		return
+	}
+	if f.spool != nil {
+		f.spool.Close()
 		return
 	}
 	f.q.Close()
@@ -155,6 +172,9 @@ func (f *Forwarder) deliverBatch(ctx context.Context, batch []AlertLog) Delivery
 	_, _ = io.Copy(io.Discard, resp.Body)
 	resp.Body.Close()
 	result := ClassifyHTTPStatus(resp.StatusCode)
+	if f.require2xx && result == DeliveryOK && resp.StatusCode/100 != 2 {
+		result = DeliveryRetry
+	}
 	if result != DeliveryOK {
 		f.q.LogErrOnce("kvisior responded %d (%s)", resp.StatusCode, result)
 	}

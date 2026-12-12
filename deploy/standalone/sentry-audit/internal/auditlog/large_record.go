@@ -19,6 +19,8 @@ var identityFields = auditFields{
 	"auditID": nil, "stage": nil, "verb": nil, "requestReceivedTimestamp": nil, "stageTimestamp": nil,
 	"user": {"username": nil}, "objectRef": {"resource": nil, "namespace": nil, "name": nil, "subresource": nil},
 	"responseStatus": {"code": nil},
+	"annotations":    {policyAnnotation: nil, connectAnnotation: nil},
+	"requestURI":     nil, "requestObject": {"dryRun": nil},
 }
 
 type auditProjection struct {

@@ -8,7 +8,9 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"sync/atomic"
 	"syscall"
+	"time"
 
 	"github.com/wolfee-watcher/pkg/logging"
 	"github.com/wolfee-watcher/sentry-audit/internal/alerter"
@@ -85,6 +87,26 @@ func main() {
 			"reason", "KVISIOR_PUSH_URL unset or invalid")
 	}
 
+	// A busy spool must not make the kubelet health request walk the PVC.
+	var delivery atomic.Value
+	if fwd != nil {
+		go func() {
+			tick := time.NewTicker(15 * time.Second)
+			defer tick.Stop()
+			for {
+				st := fwd.Stats()
+				if st.Error != "" {
+					st.Error = "queue stats unavailable"
+				}
+				delivery.Store(st)
+				select {
+				case <-ctx.Done():
+					return
+				case <-tick.C:
+				}
+			}
+		}()
+	}
 	webhookMux := http.NewServeMux()
 	webhookMux.HandleFunc("/validate", h.HandlePolicy)
 	webhookMux.HandleFunc("/events", h.HandleEvents)
@@ -93,10 +115,11 @@ func main() {
 	apiMux.HandleFunc("/health", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(map[string]any{
-			"status":  "ok",
-			"service": "sentry-audit",
-			"pg":      false,
-			"events":  st.Len(),
+			"status":   "ok",
+			"service":  "sentry-audit",
+			"pg":       false,
+			"events":   st.Len(),
+			"delivery": delivery.Load(),
 		})
 	})
 	apiMux.HandleFunc("/api/events", h.HandleGetEvents)

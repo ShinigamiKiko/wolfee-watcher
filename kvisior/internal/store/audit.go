@@ -297,7 +297,10 @@ func (c *Scoped) InsertAuditEvents(ctx context.Context, items []AuditEventInsert
 }
 
 type AuditEnrichment struct {
-	PolicySelected     bool `json:",omitempty"`
+	// Resolve a policy log event whose first stage had no outcome.
+	ResolveUnknown     bool       `json:",omitempty"`
+	CompletedAt        *time.Time `json:",omitempty"`
+	PolicySelected     bool       `json:",omitempty"`
 	EventUID           string
 	SourceIPs          []string
 	ClientIP           string
@@ -409,6 +412,9 @@ func (c *Scoped) EnrichAuditEvent(ctx context.Context, en AuditEnrichment) (Audi
 		"statusCode": en.StatusCode,
 		"allowed":    en.Allowed,
 	}
+	if en.CompletedAt != nil {
+		fields["completedAt"] = en.CompletedAt
+	}
 	if en.User != "" {
 		fields["user"] = en.User
 		fields["groups"] = en.Groups
@@ -430,21 +436,22 @@ func (c *Scoped) EnrichAuditEvent(ctx context.Context, en AuditEnrichment) (Audi
 	var ruleID, sev *string
 	err = c.db().QueryRow(ctx,
 		`UPDATE audit_events
-		    SET source_ip = $3, allowed = $4, origin = $5, data = data || $6::jsonb,
+		    SET source_ip = $3, allowed = $4,
+                origin = CASE WHEN origin=$9 THEN $5 ELSE origin END, data = data || $6::jsonb,
 		        "user" = CASE WHEN $10 <> '' THEN $10 ELSE "user" END
-		  WHERE cluster_id = $1 AND event_uid = $2 AND ts >= $7 AND ts <= $8 AND origin = $9
-		 RETURNING id, ts, rule_id, sev, data`,
+		  WHERE cluster_id = $1 AND event_uid = $2 AND ts >= $7 AND ts <= $8
+            AND (origin = $9 OR ($11 AND allowed IS NULL AND origin IN ($5,$12)))
+		 RETURNING id, ts, rule_id, sev, data, origin`,
 		pgx.QueryExecModeExec,
 		c.id, en.EventUID, nullable(ip), en.Allowed, AuditOriginBoth, string(patch),
-		from, to, AuditOriginAdmission, en.User,
-	).Scan(&row.ID, &row.Ts, &ruleID, &sev, &row.Data)
+		from, to, AuditOriginAdmission, en.User, en.ResolveUnknown, AuditOriginAPILog,
+	).Scan(&row.ID, &row.Ts, &ruleID, &sev, &row.Data, &row.Origin)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return row, false, nil
 	}
 	if err != nil {
 		return row, false, err
 	}
-	row.Origin = AuditOriginBoth
 	if ruleID != nil {
 		row.RuleID = *ruleID
 	}

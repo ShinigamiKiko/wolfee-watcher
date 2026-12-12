@@ -166,6 +166,8 @@ func (h *Hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	want := strings.TrimSpace(r.URL.Query().Get("cluster"))
 
 	ch := h.Subscribe(r.Context())
+	// Complete the SSE handshake even if the replay buffer is empty.
+	fl.Flush()
 	ping := time.NewTicker(25 * time.Second)
 	defer ping.Stop()
 

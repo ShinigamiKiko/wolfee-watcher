@@ -60,6 +60,7 @@ type DiskSpool struct {
 	rejected               uint64
 	late                   uint64
 	compacted              uint64
+	compacting             chan struct{}
 	probe                  func(context.Context) error
 }
 type spoolFile struct {
@@ -251,6 +252,16 @@ func (q *DiskSpool) persist(raws []json.RawMessage) error {
 	}
 	size := blocks(int64(len(data)))
 	q.mu.Lock()
+	if done := q.compacting; done != nil && q.bytes+q.deadBytes+size > q.limit {
+		// The file set still includes blocks about to be reclaimed. Give
+		// local compaction a bounded chance to finish, never await delivery.
+		q.mu.Unlock()
+		select {
+		case <-done:
+		case <-time.After(250 * time.Millisecond):
+		}
+		q.mu.Lock()
+	}
 	if q.bytes+q.deadBytes+size > q.limit {
 		q.mu.Unlock()
 		return ErrSpoolFull
@@ -336,7 +347,9 @@ func (q *DiskSpool) sendLoop() {
 			continue
 		}
 		if q.pending() >= compactEagerFiles {
-			q.compact(compactMinFiles)
+			q.compact(compactMinFiles, true)
+			// Compaction may have replaced the old head with a .gz file.
+			name = q.head()
 		}
 		err := q.send(name)
 		if err == nil {
@@ -346,7 +359,7 @@ func (q *DiskSpool) sendLoop() {
 		q.mu.Lock()
 		q.lastError = err.Error()
 		q.mu.Unlock()
-		q.compact(compactMinFiles)
+		q.compact(compactMinFiles, false)
 		for deadline := time.Now().Add(retry); time.Now().Before(deadline); {
 			wait := time.Until(deadline)
 			probe := q.prober()
@@ -361,7 +374,7 @@ func (q *DiskSpool) sendLoop() {
 					deadline = time.Now()
 				}
 			case <-q.pressure:
-				q.compact(2)
+				q.compact(compactMinFiles, true)
 			}
 		}
 		retry = min(2*retry, 30*time.Second)
@@ -517,13 +530,32 @@ func (q *DiskSpool) quarantineFile(name string, cause error) error {
 	slog.Error("audit_spool_file_quarantined", "component", "alerts/spool", "file", name, "error", cause)
 	return syncSpoolDir(q.dir)
 }
-func (q *DiskSpool) compact(minFiles int) {
+func (q *DiskSpool) compact(minFiles int, tailOnly bool) {
 	q.mu.Lock()
-	snapshot := append([]spoolFile(nil), q.files...)
-	q.mu.Unlock()
-	if len(snapshot) < minFiles {
+	files := q.files
+	if tailOnly {
+		// During a burst, repeatedly unzipping and recompressing the entire
+		// backlog is quadratic. Pack only the newly admitted suffix. The
+		// slower retry pass can still combine small compressed segments.
+		i := len(files)
+		for i > 0 && !strings.HasSuffix(files[i-1].name, ".gz") {
+			i--
+		}
+		files = files[i:]
+	}
+	if len(files) < minFiles {
+		q.mu.Unlock()
 		return
 	}
+	snapshot := append([]spoolFile(nil), files...)
+	q.compacting = make(chan struct{})
+	q.mu.Unlock()
+	defer func() {
+		q.mu.Lock()
+		close(q.compacting)
+		q.compacting = nil
+		q.mu.Unlock()
+	}()
 	for i := 0; i < len(snapshot) && q.ctx.Err() == nil; {
 		run, records := q.collectRun(snapshot[i:])
 		if len(run) < 2 {

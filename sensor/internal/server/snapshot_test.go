@@ -141,3 +141,32 @@ func TestIdenticalSnapshotRetriesFailedPersistence(t *testing.T) {
 		t.Fatalf("attempts=%d local=%s persisted=%s", attempts.Load(), server.snapETag, server.persistedETag)
 	}
 }
+
+func TestIdenticalSnapshotRepopulatesRestartedEdge(t *testing.T) {
+	var cached atomic.Bool
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/internal/push/snapshot-cache" || r.URL.Query().Get("etag") == "" {
+			t.Errorf("unexpected request %v", r.URL)
+		}
+		cached.Store(true)
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer upstream.Close()
+	t.Setenv("KVISIOR_URL", upstream.URL)
+	server := New(context.Background(), "", nil, logstore.New(central.New(), nil), nil)
+	server.SetSnapshot(&collector.Snapshot{CollectedAt: time.Now()})
+	if !cached.Swap(false) {
+		t.Fatal("initial snapshot missing")
+	}
+	<-server.SnapshotChanges()
+	server.persistedAt = time.Now().Add(-snapshotCacheRefresh)
+	server.SetSnapshot(&collector.Snapshot{CollectedAt: time.Now()})
+	if !cached.Load() {
+		t.Fatal("edge cache did not recover")
+	}
+	select {
+	case <-server.SnapshotChanges():
+		t.Fatal("cache refresh triggered a second evaluation of unchanged data")
+	default:
+	}
+}

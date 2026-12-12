@@ -28,11 +28,29 @@ func (e *Engine) evaluateRaw(ctx context.Context, cluster, kind string, raws []j
 	records := make([]LogRecord, len(raws))
 	for i, raw := range raws {
 		rec := &records[i]
-		var dst any = rec
 		if kind == "events" {
-			dst = &rec.Event
-		}
-		if err := json.Unmarshal(raw, dst); err != nil {
+			// The edge sends a flat event for both admission and the log reader.
+			// Only a log record can reference an earlier admission decision.
+			var flat struct {
+				auditrules.Event
+				UIDRef       string `json:"eventUid"`
+				OutcomeKnown *bool  `json:"outcomeKnown"`
+			}
+			if err := json.Unmarshal(raw, &flat); err != nil {
+				return err
+			}
+			rec.Event = flat.Event
+			if flat.Source == "audit-log" {
+				rec.EventUID = flat.UIDRef
+				if flat.OutcomeKnown != nil && !*flat.OutcomeKnown {
+					rec.Event.Allowed = nil
+				}
+				if flat.StatusCode == 101 {
+					upgraded := true
+					rec.Event.Allowed = &upgraded
+				}
+			}
+		} else if err := json.Unmarshal(raw, rec); err != nil {
 			return err
 		}
 		if rec.Event.ID == "" && rec.Event.AuditID == "" && rec.EventUID == "" {
@@ -127,9 +145,19 @@ func (e *Engine) evaluateFindings(ctx context.Context, cluster string, records [
 					return err
 				}
 				state.Admitted = true
-				state.Enriched = fromLog
-			} else if fromLog && !state.Enriched && rec.EventUID != "" {
-				ok, err := e.enrich(ctx, tx, cluster, key, store.AuditEnrichment{EventUID: ev.ID, At: ev.Timestamp, AuditID: ev.AuditID, SourceIPs: ev.SourceIPs, ClientIP: ev.ClientIP, UserAgent: ev.UserAgent, Allowed: ev.IsAllowed(), StatusCode: ev.StatusCode}, &events)
+				state.Enriched = fromLog && ev.Allowed != nil
+			} else if !fromLog {
+				// Kafka admission may arrive after the direct log batch. Keep the
+				// known outcome and add the admission metadata once.
+				if err := e.mergeAdmission(ctx, tx, cluster, key, &ev, ev.Timestamp, &events); err != nil {
+					return err
+				}
+			} else if !state.Enriched && ev.Allowed != nil {
+				ok, err := e.enrich(ctx, tx, cluster, key, store.AuditEnrichment{
+					EventUID: ev.ID, At: ev.Timestamp, AuditID: ev.AuditID, SourceIPs: ev.SourceIPs,
+					ClientIP: ev.ClientIP, UserAgent: ev.UserAgent, Allowed: *ev.Allowed, StatusCode: ev.StatusCode,
+					ResolveUnknown: true, CompletedAt: ev.CompletedAt,
+				}, &events)
 				if err != nil {
 					return err
 				}

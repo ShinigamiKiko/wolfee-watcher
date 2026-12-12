@@ -1,16 +1,20 @@
 package alerter
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"log/slog"
 	"strings"
+	"time"
 
 	alertspkg "github.com/wolfee-watcher/pkg/alerts"
 )
 
 func (a *Alerter) emit(r deployRule, namespace, workload, checkID, detail string) {
 	fp := strings.Join([]string{"dep", r.ID, namespace, workload, checkID}, "|")
-	if !a.markFresh(fp) {
+	now := time.Now().UTC()
+	if !a.reserve(fp, now) {
 		return
 	}
 	name := r.Name
@@ -28,7 +32,11 @@ func (a *Alerter) emit(r deployRule, namespace, workload, checkID, detail string
 		"check":     checkID,
 	})
 
-	a.fwd.Send(alertspkg.AlertLog{
+	var id [32]byte
+	rand.Read(id[:])
+	alert := alertspkg.AlertLog{
+		DeliveryID:  hex.EncodeToString(id[:]),
+		Timestamp:   now,
 		DetType:     "Deploy",
 		Source:      sourceTag,
 		RuleID:      r.ID,
@@ -40,5 +48,9 @@ func (a *Alerter) emit(r deployRule, namespace, workload, checkID, detail string
 		Persist:     true,
 		Fingerprint: fp,
 		Data:        payload,
-	})
+	}
+	if err := a.fwd.Enqueue(alert); err != nil {
+		slog.Error("deploy_alert_admission_failed", "component", "sensor/alerter", "delivery_id", alert.DeliveryID, "error", err)
+		a.reportUndelivered([]alertspkg.AlertLog{alert})
+	}
 }

@@ -55,6 +55,21 @@ func testAdmissionReview(dryRun *bool) *admissionv1.AdmissionReview {
 	}
 }
 
+func TestAdmissionAnnotationMatchesForwardedID(t *testing.T) {
+	effects := &recordingAdmissionEffects{}
+	h := NewHandler(effects, nil)
+	h.SetForwarder(effects)
+	w := httptest.NewRecorder()
+	h.HandlePolicy(w, httptest.NewRequest(http.MethodPost, "/validate", bytes.NewReader(marshalAdmissionReview(t, testAdmissionReview(nil)))))
+	var result admissionv1.AdmissionReview
+	if err := json.Unmarshal(w.Body.Bytes(), &result); err != nil || result.Response == nil || len(effects.stored) != 1 || effects.forwarded != 1 {
+		t.Fatalf("admission failed: %v %d", err, w.Code)
+	}
+	if id := result.Response.AuditAnnotations["event-id"]; id == "" || id != effects.stored[0].ID || effects.stored[0].Allowed != nil {
+		t.Fatalf("incorrect correlation or premature admission outcome: %+v", result.Response)
+	}
+}
+
 func marshalAdmissionReview(t *testing.T, review *admissionv1.AdmissionReview) []byte {
 	t.Helper()
 	body, err := json.Marshal(review)

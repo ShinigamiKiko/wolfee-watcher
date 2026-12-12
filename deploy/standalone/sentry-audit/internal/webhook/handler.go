@@ -123,6 +123,9 @@ func writeAdmissionResponse(w http.ResponseWriter, req *admissionv1.AdmissionReq
 		TypeMeta: metav1.TypeMeta{APIVersion: "admission.k8s.io/v1", Kind: "AdmissionReview"},
 		Response: &admissionv1.AdmissionResponse{UID: req.UID, Allowed: true},
 	}
+	if req.DryRun == nil || !*req.DryRun {
+		resp.Response.AuditAnnotations = map[string]string{EventIDAnnotation: string(req.UID)}
+	}
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(resp)
 }

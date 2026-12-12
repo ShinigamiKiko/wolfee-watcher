@@ -126,7 +126,8 @@ func RunEdges(ctx context.Context, path string, pub hub.Publisher, st *store.Sto
 				break
 			}
 			var client *kgo.Client
-			client, err = newAgentConsumer(seeds, edge.AgentTopic, kgo.Dialer(dial))
+			c.agent = &agentDelivery{}
+			client, err = newAgentConsumer(seeds, edge.AgentTopic, kgo.Dialer(dial), c.agent)
 			if err != nil {
 				break
 			}
@@ -141,7 +142,7 @@ func RunEdges(ctx context.Context, path string, pub hub.Publisher, st *store.Sto
 				}
 				auditKeys[edge.Cluster] = string(auditKey)
 			}
-			go consumeAgents(ctx, client, edge.Cluster, key, auditKey, agentRoutes)
+			go consumeAgents(ctx, client, edge.Cluster, key, auditKey, agentRoutes, c.agent)
 		}
 		if edge.MetadataURL != "" {
 			u, e := url.Parse(edge.MetadataURL)

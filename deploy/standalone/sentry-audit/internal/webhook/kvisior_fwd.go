@@ -22,9 +22,10 @@ const (
 )
 
 type KvisiorForwarder struct {
-	pushURL string
-	secret  string
-	client  *http.Client
+	pushURL     string
+	secret      string
+	client      *http.Client
+	policyRelay bool
 
 	deliveryLog alertspkg.DeliveryLogger
 	q           *alertspkg.PushQueue[[]json.RawMessage]
@@ -41,6 +42,13 @@ type AuditLogForwarder struct {
 	sender KvisiorForwarder
 }
 
+// A redirect to a page that returns 200 is not an acknowledgement of this POST.
+func deliveryClient(transport http.RoundTripper) *http.Client {
+	return &http.Client{Transport: transport, Timeout: fwdTimeout, CheckRedirect: func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}}
+}
+
 func NewAuditLogForwarder(ctx context.Context, pushURL, secret string, transport http.RoundTripper, federated bool) *AuditLogForwarder {
 	if pushURL == "" {
 		return nil
@@ -49,7 +57,7 @@ func NewAuditLogForwarder(ctx context.Context, pushURL, secret string, transport
 	if federated {
 		path = "/internal/push/audit-policy-input"
 	}
-	return &AuditLogForwarder{ctx: ctx, sender: KvisiorForwarder{pushURL: pushURL + path, secret: secret, client: &http.Client{Transport: transport, Timeout: fwdTimeout}}}
+	return &AuditLogForwarder{ctx: ctx, sender: KvisiorForwarder{pushURL: pushURL + path, secret: secret, client: deliveryClient(transport), policyRelay: federated}}
 }
 
 func (f *AuditLogForwarder) Forward(events []json.RawMessage) error {
@@ -66,7 +74,7 @@ func newKvisiorForwarder(pushURL, secret string, transport http.RoundTripper, ma
 	f := &KvisiorForwarder{
 		pushURL: pushURL + "/internal/push/audit",
 		secret:  secret,
-		client:  &http.Client{Transport: transport, Timeout: fwdTimeout},
+		client:  deliveryClient(transport),
 	}
 	f.q = alertspkg.NewPushQueue("kvisior-fwd/audit", fwdQueueCap, maxBatch,
 		fwdAttempts, fwdBackoff, fwdDrainBudg, f.deliverBatch)
@@ -121,8 +129,18 @@ func (f *KvisiorForwarder) deliverBatch(ctx context.Context, batches [][]json.Ra
 		return false
 	}
 
-	io.Copy(io.Discard, resp.Body)
-	resp.Body.Close()
+	_, readErr := io.Copy(io.Discard, resp.Body)
+	closeErr := resp.Body.Close()
+	if readErr != nil || closeErr != nil {
+		f.deliveryLog.LogErrOnce("incomplete audit acknowledgement: read=%v close=%v", readErr, closeErr)
+		return false
+	}
+	// The hub returns 202 for evaluated events or 204 if no policy selected
+	// this input. A generic 200 (for example an HTML fallback) is not an ACK.
+	if f.policyRelay && resp.StatusCode != http.StatusAccepted && resp.StatusCode != http.StatusNoContent {
+		f.deliveryLog.LogErrOnce("unexpected policy relay acknowledgement %d", resp.StatusCode)
+		return false
+	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		f.deliveryLog.LogErrOnce("kvisior responded %d", resp.StatusCode)
 

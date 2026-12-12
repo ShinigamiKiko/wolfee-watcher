@@ -37,11 +37,13 @@ type dropHandler[T any] struct {
 type PushQueue[T any] struct {
 	name string
 
-	ch       chan T
-	dropCh   chan T
-	done     chan struct{}
-	dropDone chan struct{}
-	once     sync.Once
+	ch        chan T
+	dropCh    chan T
+	done      chan struct{}
+	dropDone  chan struct{}
+	once      sync.Once
+	closing   chan struct{}
+	closeOnce sync.Once
 
 	stopCtx context.Context
 	stop    context.CancelFunc
@@ -77,6 +79,7 @@ func NewPushQueue[T any](name string, capacity, maxBatch, attempts int, backoff,
 		dropCh:   make(chan T, fallbackCap),
 		done:     make(chan struct{}),
 		dropDone: make(chan struct{}),
+		closing:  make(chan struct{}),
 		stopCtx:  stopCtx,
 		stop:     stop,
 		deliver:  deliver,
@@ -137,7 +140,7 @@ func (q *PushQueue[T]) Push(item T) {
 	case spill <- item:
 		q.dropped.Add(1)
 		q.LogErrOnce("queue full, handing items to fallback")
-	case <-q.stopCtx.Done():
+	case <-q.closing:
 		q.dropped.Add(1)
 		q.LogErrOnce("queue stopped, handing item to fallback")
 		q.handoffLocked(item)
@@ -188,6 +191,9 @@ func (q *PushQueue[T]) Close() {
 		return
 	}
 	q.once.Do(q.start)
+	// A producer may be holding mu while backpressured on a full channel.
+	// Wake it before acquiring mu, without cancelling the in-flight delivery.
+	q.closeOnce.Do(func() { close(q.closing) })
 	q.mu.Lock()
 	alreadyClosed := q.closed
 	if !alreadyClosed {

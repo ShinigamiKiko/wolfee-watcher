@@ -16,6 +16,20 @@ type cursor struct {
 	Offset int64  `json:"offset"`
 	Start  int64  `json:"sampleStart,omitempty"`
 	Digest string `json:"digest,omitempty"`
+	// At offset zero there is no previous record to distinguish a copytruncate.
+	// In that case Digest identifies the first pending line, without ACKing it.
+	PendingLength int64        `json:"pendingLength,omitempty"`
+	LastIssue     *readerIssue `json:"lastIssue,omitempty"`
+}
+
+// Keep only a counter and the most recent source location, never rejected data.
+type readerIssue struct {
+	Count  uint64 `json:"count"`
+	Device uint64 `json:"device"`
+	Inode  uint64 `json:"inode"`
+	Offset int64  `json:"offset"`
+	Length int64  `json:"length,omitempty"`
+	Reason string `json:"reason"`
 }
 
 func fingerprint(head, tail []byte) string {

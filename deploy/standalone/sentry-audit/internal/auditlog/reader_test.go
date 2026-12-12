@@ -85,12 +85,12 @@ func TestAuditReaderRetriesAndResumesAcrossRotation(t *testing.T) {
 	if err := json.Unmarshal(f.events[1], &e); err != nil {
 		t.Fatal(err)
 	}
-	if e.ID != "auditlog:b:ResponseComplete" || e.Kind != "list" || len(e.SourceIPs) != 1 || e.UserAgent != "kubectl" {
+	if e.ID != "auditlog:b" || e.Kind != "list" || len(e.SourceIPs) != 1 || e.UserAgent != "kubectl" {
 		t.Fatalf("unexpected audit event %+v", e)
 	}
 }
 
-func TestPartialLineAndMissingRotationAreNotAcknowledged(t *testing.T) {
+func TestPartialLineWaitsAndMissingRotationIsReported(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "audit.log")
 	data := sample("x", "get")
@@ -114,8 +114,8 @@ func TestPartialLineAndMissingRotationAreNotAcknowledged(t *testing.T) {
 	if err := os.WriteFile(path, []byte(sample("new", "get")), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if err := r.poll(); err == nil {
-		t.Fatal("missing rotated file was silently skipped")
+	if err := r.poll(); err != nil || len(f.events) != 1 || r.state.LastIssue == nil || r.state.LastIssue.Reason != "saved generation missing" {
+		t.Fatalf("expected gap report and resumption: %+v %v", r.state, err)
 	}
 }
 
@@ -192,14 +192,14 @@ func TestReaderResumesThroughTwoRotations(t *testing.T) {
 		}
 		for i, want := range []string{"a", "b", "c"} {
 			var ev struct{ ID string }
-			if err := json.Unmarshal(f.events[i], &ev); err != nil || ev.ID != "auditlog:"+want+":ResponseComplete" {
+			if err := json.Unmarshal(f.events[i], &ev); err != nil || ev.ID != "auditlog:"+want {
 				t.Fatalf("%v: unexpected event %d: %s", names, i, f.events[i])
 			}
 		}
 	}
 }
 
-func TestRotationGapKeepsSavedInode(t *testing.T) {
+func TestRotationGapReportsMissingGeneration(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "audit.log")
 	f := &fakeForwarder{}
@@ -220,8 +220,11 @@ func TestRotationGapKeepsSavedInode(t *testing.T) {
 	if err := os.WriteFile(path, []byte(sample("c", "get")), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if err := r.poll(); err == nil || r.state != saved {
-		t.Fatalf("advanced across missing .1 backup: cursor %+v, error %v", r.state, err)
+	if err := r.poll(); err != nil || r.state.LastIssue == nil || r.state.LastIssue.Inode != saved.Inode || r.state.LastIssue.Reason != "missing numbered audit backup" {
+		t.Fatalf("missing .1 backup not reported: cursor %+v, error %v", r.state, err)
+	}
+	if err := r.poll(); err != nil || len(f.events) != 2 {
+		t.Fatalf("did not resume current log: %d %v", len(f.events), err)
 	}
 }
 
@@ -250,7 +253,7 @@ func TestRewrittenAuditAndLargeRecord(t *testing.T) {
 	write(large)
 	poll()
 	poll()
-	if len(f.events) != 2 || !strings.Contains(string(f.events[1]), "auditlog:after:ResponseComplete") || r.state.Offset != int64(len(large)) {
+	if len(f.events) != 2 || !strings.Contains(string(f.events[1]), "auditlog:after") || r.state.Offset != int64(len(large)) {
 		t.Fatalf("events=%d offset=%d", len(f.events), r.state.Offset)
 	}
 }

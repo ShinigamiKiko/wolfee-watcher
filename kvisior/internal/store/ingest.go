@@ -11,6 +11,7 @@ import (
 )
 
 type IncomingAlert struct {
+	DeliveryID  string
 	Timestamp   time.Time
 	Source      string
 	DetType     string
@@ -27,27 +28,46 @@ type IncomingAlert struct {
 
 // Push alerts carry the policy identifier assigned by the detecting service.
 func (c *Scoped) InsertPolicyAlerts(ctx context.Context, alerts []IncomingAlert) error {
-	tx, err := c.s.pool.Begin(ctx)
+	_, err := c.InsertPolicyAlertsOnce(ctx, alerts)
+	return err
+}
+
+// InsertPolicyAlertsOnce returns a per-input insert mask after commit. Legacy
+// producers use NULL and continue to support repeated, identical alerts.
+// Keep selection and idempotency in the same statement so no alert is stored
+// if its policy is absent, inactive or newer than the sensor observation.
+func (c *Scoped) InsertPolicyAlertsOnce(ctx context.Context, alerts []IncomingAlert) ([]bool, error) {
+	written := make([]bool, len(alerts))
+	if len(alerts) == 0 {
+		return written, nil
+	}
+	err := pgx.BeginFunc(ctx, c.s.pool, func(tx pgx.Tx) error {
+		for i, a := range alerts {
+			data := a.Data
+			if len(data) == 0 {
+				data = json.RawMessage(`{}`)
+			}
+			var delivery any
+			if a.Source == "sensor" && a.DeliveryID != "" {
+				delivery = "sensor:" + a.DeliveryID
+			}
+			tag, err := tx.Exec(ctx, `INSERT INTO alerts
+ (cluster_id,ts,source,det_type,rule_id,rule_name,severity,namespace,target,syscall,detail,fingerprint,data,source_delivery_id)
+ SELECT $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14
+ WHERE EXISTS(SELECT 1 FROM runtime_policies WHERE enabled AND id=$5 AND COALESCE(active_from,updated_at) <= $2)
+ ON CONFLICT(cluster_id,source_delivery_id) WHERE source_delivery_id IS NOT NULL DO NOTHING`,
+				c.id, a.Timestamp, a.Source, a.DetType, a.RuleID, a.RuleName, a.Severity, a.Namespace, a.Target, a.Syscall, a.Detail, a.Fingerprint, data, delivery)
+			if err != nil {
+				return err
+			}
+			written[i] = tag.RowsAffected() > 0
+		}
+		return nil
+	})
 	if err != nil {
-		return err
+		return nil, err
 	}
-	defer tx.Rollback(ctx)
-	scope := *c
-	scope.tx = tx
-	selected := make([]IncomingAlert, 0, len(alerts))
-	for _, alert := range alerts {
-		var active bool
-		if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM runtime_policies WHERE enabled AND id=$1 AND COALESCE(active_from,updated_at) <= $2)`, alert.RuleID, alert.Timestamp).Scan(&active); err != nil {
-			return err
-		}
-		if active {
-			selected = append(selected, alert)
-		}
-	}
-	if err := scope.InsertAlerts(ctx, selected); err != nil {
-		return err
-	}
-	return tx.Commit(ctx)
+	return written, nil
 }
 
 func (c *Scoped) InsertAlerts(ctx context.Context, alerts []IncomingAlert) error {

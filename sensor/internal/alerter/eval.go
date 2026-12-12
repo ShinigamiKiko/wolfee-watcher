@@ -278,7 +278,7 @@ func evalClusterChecks(a *Alerter, r deployRule, snap *collector.Snapshot, nsFil
 		return
 	}
 
-	if hasAny(r.DeployChecks, "ns-no-netpol-rt") {
+	if snap.NetworkPolicies != nil && hasAny(r.DeployChecks, "ns-no-netpol-rt") {
 		covered := make(map[string]bool, len(snap.NetworkPolicies))
 		for _, np := range snap.NetworkPolicies {
 			covered[np.Namespace] = true

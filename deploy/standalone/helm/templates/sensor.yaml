@@ -9,6 +9,11 @@ metadata:
     app.kubernetes.io/name: sensor
 spec:
   replicas: {{ .Values.sensor.replicaCount }}
+  {{- if eq (int .Values.sensor.replicaCount) 1 }}
+  # The single-writer queue is held for the life of the Sensor process.
+  strategy:
+    type: Recreate
+  {{- end }}
   selector:
     matchLabels:
       app.kubernetes.io/name: sensor
@@ -39,6 +44,12 @@ spec:
             - name: delivery
               mountPath: /var/lib/wolfee-delivery
           env:
+            {{- if ((.Values.ui.agentEdge | default dict).enabled | default false) }}
+            - name: SENSOR_KUBELET_LOGS_ONLY
+              value: "true"
+            - name: CLUSTER_ID
+              value: {{ .Values.ui.agentEdge.cluster | quote }}
+            {{- end }}
             - name: DELIVERY_SPOOL_DIR
               value: /var/lib/wolfee-delivery
             - name: CERT_SERVER_ADDR

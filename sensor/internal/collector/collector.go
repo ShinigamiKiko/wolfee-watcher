@@ -146,6 +146,10 @@ func Collect(ctx context.Context, client kubernetes.Interface, cfg *rest.Config)
 
 	if list, err := client.NetworkingV1().NetworkPolicies("").List(ctx, metav1.ListOptions{}); err == nil {
 		s.NetworkPolicies = list.Items
+		// nil means LIST failed; [] means LIST succeeded and found no policies.
+		if s.NetworkPolicies == nil {
+			s.NetworkPolicies = []netv1.NetworkPolicy{}
+		}
 	} else {
 		slog.Error("list_failed", "component", "sensor/collector", "error", err)
 	}

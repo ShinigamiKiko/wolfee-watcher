@@ -13,6 +13,7 @@ import (
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/tools/cache"
 
+	alertspkg "github.com/wolfee-watcher/pkg/alerts"
 	"github.com/wolfee-watcher/pkg/env"
 	"github.com/wolfee-watcher/pkg/httputil"
 	"github.com/wolfee-watcher/pkg/mtls"
@@ -35,6 +36,7 @@ type Server struct {
 	snapGzip        []byte
 	snapETag        string
 	persistedETag   string
+	persistedAt     time.Time
 	snapStruct      *collector.Snapshot
 	podNode         map[string]string
 	snapshotAt      time.Time
@@ -177,6 +179,10 @@ func (s *Server) handleStats(w http.ResponseWriter, _ *http.Request) {
 		stats["alert_queue_dropped"] = dropped
 		stats["alert_queue_lost"] = lost
 		stats["alerts_unrecovered"] = unrecovered
+		if source, ok := a.(interface{ AlertSpoolStatus() alertspkg.SpoolStatus }); ok {
+			// Spool pending counts files, not individual alerts or RAM slots.
+			stats["alert_spool"] = source.AlertSpoolStatus()
+		}
 	}
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(stats)

@@ -10,6 +10,9 @@ import (
 
 type EventKind string
 
+// Kubernetes prefixes each audit annotation with the registered webhook name.
+const EventIDAnnotation = "event-id"
+
 const (
 	EventKindCreate      EventKind = "create"
 	EventKindUpdate      EventKind = "update"
@@ -40,11 +43,14 @@ type AuditEvent struct {
 	Commands  []string `json:"commands,omitempty"`
 	Ports     []int32  `json:"ports,omitempty"`
 
-	Allowed      bool   `json:"allowed"`
-	StatusCode   int32  `json:"statusCode,omitempty"`
-	Stage        string `json:"stage"`
-	OutcomeKnown bool   `json:"outcomeKnown"`
-	DryRun       bool   `json:"dryRun"`
+	AuditID      string     `json:"auditID,omitempty"`
+	EventUID     string     `json:"eventUid,omitempty"`
+	CompletedAt  *time.Time `json:"completedAt,omitempty"`
+	Allowed      *bool      `json:"allowed,omitempty"`
+	StatusCode   int32      `json:"statusCode,omitempty"`
+	Stage        string     `json:"stage"`
+	OutcomeKnown bool       `json:"outcomeKnown"`
+	DryRun       bool       `json:"dryRun"`
 }
 
 func decodeKind(op admissionv1.Operation, resourceKind, subResource string) EventKind {
@@ -94,7 +100,6 @@ func fromAdmissionRequest(req *admissionv1.AdmissionRequest) AuditEvent {
 		Resource:     req.Resource.Resource,
 		Namespace:    req.Namespace,
 		Name:         req.Name,
-		Allowed:      true,
 		Stage:        "admission",
 		Source:       "admission",
 		OutcomeKnown: false,

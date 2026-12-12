@@ -18,6 +18,32 @@ class SentryAuditChartTest(unittest.TestCase):
             if doc["kind"] in {"ClusterRoleBinding", "RoleBinding"}:
                 self.assertFalse(any(s.get("name") == "sentry-audit" for s in doc.get("subjects", [])))
 
+    def test_single_writer_on_federated_edge(self):
+        docs = render(
+            "ui.agentEdge.enabled=true", "ui.agentEdge.cluster=unit",
+            "ui.agentEdge.hubURL=https://example.invalid", "ui.agentEdge.keySecret=edge",
+            "ui.agentEdge.caConfigMap=edge-ca", "ui.agentEdge.topic=agents",
+            "ui.agentEdge.certServer=https://cert-server:8092", "postgres.enabled=false",
+            "sensor.replicaCount=1", "sentryAudit.replicaCount=1", "sentryAudit.auditLog.enabled=true",
+        )
+        for name in ("sensor", "sentry-audit"):
+            spec = named(docs, "Deployment", name)[0]["spec"]
+            self.assertEqual(spec["strategy"], {"type": "Recreate"})
+            pod = spec["template"]["spec"]
+            container = pod["containers"][0]
+            env = {e["name"]: e.get("value") for e in container["env"]}
+            mount = next(v for v in container["volumeMounts"] if v["name"] == "delivery")
+            self.assertEqual(mount["mountPath"], env["DELIVERY_SPOOL_DIR"])
+            volume = next(v for v in pod["volumes"] if v["name"] == "delivery")
+            self.assertEqual(volume["persistentVolumeClaim"]["claimName"], "delivery-" + name)
+            if name == "sensor":
+                self.assertEqual(env["CLUSTER_ID"], "unit")
+                self.assertEqual(env["SENSOR_KUBELET_LOGS_ONLY"], "true")
+        reader = named(docs, "DaemonSet", "sentry-audit-log")[0]["spec"]["template"]["spec"]
+        env = {e["name"]: e.get("value") for e in reader["containers"][0]["env"]}
+        self.assertEqual(env["AUDIT_POLICY_RELAY"], "true")
+        self.assertEqual(env["KVISIOR_PUSH_URL"], "https://kvisior:8443")
+
     def test_authentication_and_https_delivery(self):
         for overrides, credential in [((), "WEBHOOK_CLIENT_CA_FILE"), (("sentryAudit.webhookClientCIDRs={192.0.2.1/32}",), "WEBHOOK_CLIENT_CIDRS")]:
             docs = render("sentryAudit.auditLog.enabled=true", *overrides)

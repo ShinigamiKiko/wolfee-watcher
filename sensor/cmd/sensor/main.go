@@ -88,7 +88,11 @@ func main() {
 	}
 	srv := server.New(ctx, *addr, client, ls, httpClient)
 
-	al := alerter.New(ctx, srv)
+	al, err := alerter.New(ctx, srv)
+	if err != nil {
+		slog.Error("alert_delivery_init_failed", "component", "sensor/main", "error", err)
+		os.Exit(1)
+	}
 	srv.SetAlerterStats(al)
 
 	switch role {

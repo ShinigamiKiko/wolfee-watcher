@@ -25,6 +25,44 @@ func TestPushQueue_OnDropAfterRetriesExhausted(t *testing.T) {
 	}
 }
 
+func TestPushQueue_CloseUnblocksFullProducer(t *testing.T) {
+	started := make(chan struct{})
+	q := NewPushQueue("test", 1, 1, 1, time.Millisecond, 20*time.Millisecond,
+		func(ctx context.Context, batch []int) DeliveryResult {
+			if batch[0] == 1 {
+				close(started)
+			}
+			<-ctx.Done()
+			return DeliveryRetry
+		})
+	q.Push(1)
+	<-started
+	q.Push(2)
+	pushed := make(chan struct{})
+	go func() { q.Push(3); close(pushed) }()
+	deadline := time.Now().Add(time.Second)
+	for q.mu.TryLock() {
+		q.mu.Unlock()
+		if time.Now().After(deadline) {
+			q.stop()
+			t.Fatal("producer not waiting")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	done := make(chan struct{})
+	go func() { q.Close(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		q.stop()
+		t.Fatal("Close blocked before starting its drain timer")
+	}
+	<-pushed
+	if q.Dropped() != 3 || q.Lost() != 3 {
+		t.Fatalf("dropped=%d lost=%d", q.Dropped(), q.Lost())
+	}
+}
+
 func TestPushQueue_OnDropOnPermanentFailure(t *testing.T) {
 	got := make(chan []int, 4)
 	attempts := make(chan struct{}, 8)

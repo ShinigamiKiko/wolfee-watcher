@@ -203,6 +203,7 @@ func main() {
 	queueClusters := map[string]bool{}
 	for id := range edgeWatches {
 		queueClusters[id] = true
+		go fed.watchSensor(ctx, id, evHub)
 	}
 	mux.Handle("/v1/stream", authed(fed.queueRoute(queueClusters, evHub)))
 	registerForensicRoutes(mux, st, podWatchMgr, authed, fed, queueClusters, edgeWatches)

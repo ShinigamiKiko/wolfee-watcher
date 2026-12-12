@@ -129,6 +129,7 @@ export function BridgeProvider({ children }) {
       clearTimeout(snapshotRetry);
       const request = new AbortController();
       snapshotRequest = request;
+      const timeout = setTimeout(() => request.abort(), 15000);
       try {
         const response = await apiFetch('/sensor/api/snapshot', {
           credentials: 'same-origin',
@@ -147,6 +148,7 @@ export function BridgeProvider({ children }) {
       } catch {
         if (alive) snapshotRetry = setTimeout(loadSnapshot, 10000);
       } finally {
+        clearTimeout(timeout);
         snapshotRequest = null;
         if (alive && snapshotChanged) {
           snapshotChanged = false;
@@ -159,7 +161,7 @@ export function BridgeProvider({ children }) {
       es = new EventSource(sseUrl('/v1/stream?snapshot=ref'));
 
       es.onopen = () => {
-        void loadSnapshot();
+        if (errorCount > 0) void loadSnapshot();
         setConnected(true);
         delay = 2_000;
         errorCount = 0;
@@ -292,8 +294,13 @@ export function BridgeProvider({ children }) {
       };
     };
 
+    // SSE can be idle or reconnecting. Fetch immediately and reconcile
+    // missed notifications with a conditional request.
+    void loadSnapshot();
+    const snapshotPoll = setInterval(loadSnapshot, 90000);
     connect();
     return () => {
+      clearInterval(snapshotPoll);
       clearTimeout(snapshotRetry);
       snapshotRequest?.abort();
       alive = false;

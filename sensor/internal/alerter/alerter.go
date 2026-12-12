@@ -4,12 +4,16 @@ import (
 	"context"
 	"encoding/json"
 	"log/slog"
+	"os"
+	"path/filepath"
 	"reflect"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	alertspkg "github.com/wolfee-watcher/pkg/alerts"
+	"github.com/wolfee-watcher/pkg/env"
 
 	"github.com/wolfee-watcher/sensor/internal/collector"
 )
@@ -50,6 +54,7 @@ type deployRule struct {
 
 type Alerter struct {
 	ruleChanges chan struct{}
+	recheck     chan struct{}
 	fetcher     *alertspkg.RuleFetcher
 	snap        SnapshotProvider
 	fwd         *alertspkg.Forwarder
@@ -58,24 +63,37 @@ type Alerter struct {
 	rules []deployRule
 
 	lastRefreshOK atomic.Int64
+	started       time.Time
 	alertsLost    atomic.Int64
 
 	dedupMu sync.Mutex
 	dedup   map[string]time.Time
 }
 
-func New(ctx context.Context, snap SnapshotProvider) *Alerter {
+func New(ctx context.Context, snap SnapshotProvider) (*Alerter, error) {
 	a := &Alerter{
 		ruleChanges: make(chan struct{}, 1),
+		recheck:     make(chan struct{}, 1),
 		fetcher:     alertspkg.NewRuleFetcher("Deploy"),
 		snap:        snap,
-		fwd:         alertspkg.NewForwarder(),
+		started:     time.Now(),
 		dedup:       make(map[string]time.Time),
 	}
-	a.fwd.OnDeliveryFailed(a.reportUndelivered)
 	if a.fetcher == nil || snap == nil {
 		slog.Warn("alerting_disabled", "component", "sensor/alerter", "reason", "KVISIOR_URL not set")
-		return a
+		return a, nil
+	}
+	if dir := strings.TrimSpace(os.Getenv("DELIVERY_SPOOL_DIR")); dir != "" {
+		limit := env.Int("SENSOR_ALERT_SPOOL_MAX_BYTES", 256<<20)
+		fwd, err := alertspkg.NewDurableForwarder(ctx, filepath.Join(dir, "sensor-alerts"), int64(limit))
+		if err != nil {
+			return nil, err
+		}
+		a.fwd = fwd
+	} else {
+		slog.Warn("sensor_alerts_volatile", "reason", "DELIVERY_SPOOL_DIR unset")
+		a.fwd = alertspkg.NewForwarder()
+		a.fwd.OnDeliveryFailed(a.reportUndelivered)
 	}
 	if err := a.refresh(ctx); err != nil {
 		slog.Error("rules_load_failed", "component", "sensor/alerter", "error", err)
@@ -85,7 +103,7 @@ func New(ctx context.Context, snap SnapshotProvider) *Alerter {
 	go a.refreshLoop(ctx)
 	go a.evalLoop(ctx)
 	go a.dedupSweepLoop(ctx)
-	return a
+	return a, nil
 }
 
 func (a *Alerter) RuleCount() int {
@@ -110,6 +128,7 @@ func (a *Alerter) evalLoop(ctx context.Context) {
 	}
 	t := time.NewTicker(period)
 	defer t.Stop()
+	var retry <-chan time.Time
 	a.runOnce()
 	for {
 		select {
@@ -118,15 +137,25 @@ func (a *Alerter) evalLoop(ctx context.Context) {
 		case <-t.C:
 		case <-changes:
 		case <-a.ruleChanges:
+		case <-a.recheck:
+			// A full disk or failed RAM delivery should not require a new
+			// Kubernetes change to reconsider a still-present finding.
+			if retry == nil {
+				retry = time.After(15 * time.Second)
+			}
+			continue
+		case <-retry:
+			retry = nil
 		}
 		a.runOnce()
 	}
 }
 
-func (a *Alerter) markFresh(fp string) bool {
+// Reserve during local admission. Failure releases this exact reservation
+// without disturbing a newer detection of the same fingerprint.
+func (a *Alerter) reserve(fp string, now time.Time) bool {
 	a.dedupMu.Lock()
 	defer a.dedupMu.Unlock()
-	now := time.Now()
 	if last, ok := a.dedup[fp]; ok && now.Sub(last) < dedupTTL {
 		return false
 	}
@@ -188,6 +217,9 @@ func (a *Alerter) StaleFor() time.Duration {
 	}
 	last := a.lastRefreshOK.Load()
 	if last == 0 {
+		if !a.started.IsZero() && a.fetcher != nil {
+			return time.Since(a.started)
+		}
 		return 0
 	}
 	return time.Since(time.Unix(0, last))
@@ -210,10 +242,16 @@ func (a *Alerter) reportStaleRules(err error) {
 func (a *Alerter) reportUndelivered(batch []alertspkg.AlertLog) {
 	for i := range batch {
 		al := batch[i]
+		a.dedupMu.Lock()
+		if a.dedup[al.Fingerprint].Equal(al.Timestamp) {
+			delete(a.dedup, al.Fingerprint)
+		}
+		a.dedupMu.Unlock()
 		a.alertsLost.Add(1)
 		slog.Error("alert_delivery_failed_no_fallback",
 			"component", "sensor/alerter",
 			"rule_id", al.RuleID,
+			"delivery_id", al.DeliveryID,
 			"rule", al.RuleName,
 			"severity", al.Severity,
 			"namespace", al.Namespace,
@@ -222,6 +260,14 @@ func (a *Alerter) reportUndelivered(batch []alertspkg.AlertLog) {
 			"timestamp", al.Timestamp,
 			"lost_total", a.alertsLost.Load())
 	}
+	select {
+	case a.recheck <- struct{}{}:
+	default:
+	}
+}
+
+func (a *Alerter) AlertSpoolStatus() alertspkg.SpoolStatus {
+	return a.fwd.SpoolStatus()
 }
 
 func (a *Alerter) Stats() (rules int, staleSec float64, buffered, capacity int, dropped, lost, unrecovered int64) {

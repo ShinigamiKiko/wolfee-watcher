@@ -51,7 +51,16 @@ func healthHandler(st *store.Store, consumer *kafkaconsumer.Consumer, detectors 
 			}
 		}
 		active, expected := 0, len(runtimeConsumers)
-		for _, c := range runtimeConsumers {
+		agentReady, agentTotal := 0, 0
+		agentStats := map[string]any{}
+		for cluster, c := range runtimeConsumers {
+			if configured, ok, stats := c.AgentHealth(); configured {
+				agentTotal++
+				if ok {
+					agentReady++
+				}
+				agentStats[cluster] = stats
+			}
 			if c.RuntimeReady() {
 				active++
 			}
@@ -67,6 +76,14 @@ func healthHandler(st *store.Store, consumer *kafkaconsumer.Consumer, detectors 
 			if active < expected {
 				body["status"] = "degraded"
 				body["reason"] = "runtime consumer unavailable"
+				degraded = true
+			}
+		}
+		if agentTotal > 0 {
+			body["agent_ready"], body["agent_total"], body["agent_delivery"] = agentReady, agentTotal, agentStats
+			if agentReady < agentTotal {
+				body["status"] = "degraded"
+				body["reason"] = "agent consumer unavailable"
 				degraded = true
 			}
 		}
