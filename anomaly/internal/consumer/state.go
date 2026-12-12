@@ -2,28 +2,44 @@ package consumer
 
 import "time"
 
-func (c *Consumer) recordMemfd(namespace, pod, pid string) {
-	if pid == "" {
-		pid = "unknown"
+func memfdKey(a *AnomalyEvent) string {
+	if a.SrcPID == "" || a.SrcPod == "" || a.SrcNamespace == "" {
+		return ""
 	}
-	key := namespace + "/" + pod + "/" + pid
-	c.memfdMu.Lock()
-	c.memfdSeen[key] = memfdState{ts: time.Now(), pid: pid}
-	c.memfdMu.Unlock()
+	// Keep legacy name-only events separate from identified incarnations.
+	container := "id:" + a.ContainerID
+	if a.ContainerID == "" {
+		container = "name:" + a.SrcContainer
+	}
+	return a.SrcNamespace + "/" + a.SrcPod + "\x00" + a.PodUID + "\x00" + a.SrcNode + "\x00" + container + "\x00" + a.SrcPID
 }
 
-func (c *Consumer) consumeRecentMemfd(namespace, pod, pid string) bool {
-	if pid == "" {
-		pid = "unknown"
+func (c *Consumer) recordMemfd(a *AnomalyEvent) {
+	key := memfdKey(a)
+	if key == "" {
+		return
 	}
-	key := namespace + "/" + pod + "/" + pid
 	c.memfdMu.Lock()
-	state, found := c.memfdSeen[key]
-	if found {
-		delete(c.memfdSeen, key)
+	defer c.memfdMu.Unlock()
+	if old, ok := c.memfdSeen[key]; ok && old.ts.After(a.Ts) {
+		return
 	}
-	c.memfdMu.Unlock()
-	return found && time.Since(state.ts) <= filelessWindow
+	c.memfdSeen[key] = memfdState{ts: a.Ts, observedAt: time.Now(), pid: a.SrcPID}
+}
+
+func (c *Consumer) consumeRecentMemfd(a *AnomalyEvent) bool {
+	key := memfdKey(a)
+	if key == "" {
+		return false
+	}
+	c.memfdMu.Lock()
+	defer c.memfdMu.Unlock()
+	state, found := c.memfdSeen[key]
+	if !found || a.Ts.Before(state.ts) {
+		return false
+	}
+	delete(c.memfdSeen, key)
+	return a.Ts.Sub(state.ts) <= filelessWindow
 }
 
 func (c *Consumer) cleanupMemfd() {
@@ -37,7 +53,7 @@ func (c *Consumer) cleanupMemfd() {
 			cutoff := time.Now().Add(-filelessWindow * 2)
 			c.memfdMu.Lock()
 			for k, s := range c.memfdSeen {
-				if s.ts.Before(cutoff) {
+				if s.observedAt.Before(cutoff) {
 					delete(c.memfdSeen, k)
 				}
 			}

@@ -19,8 +19,9 @@ type subscriber struct {
 }
 
 type Hub struct {
-	mu   sync.RWMutex
-	subs map[chan []byte]*subscriber
+	publish func(string, []byte)
+	mu      sync.RWMutex
+	subs    map[chan []byte]*subscriber
 
 	dropped  atomic.Int64
 	evicted  atomic.Int64
@@ -29,6 +30,20 @@ type Hub struct {
 
 func New() *Hub {
 	return &Hub{subs: make(map[chan []byte]*subscriber)}
+}
+
+// NewWithPublisher forwards detections to the external UI bus, independently
+// of legacy detector SSE subscribers. The callback does not perform I/O.
+func NewWithPublisher(publish func(string, []byte)) *Hub {
+	h := New()
+	h.publish = publish
+	return h
+}
+
+func (h *Hub) Silenced(data []byte) {
+	if h.publish != nil {
+		h.publish("anomaly_silenced", data)
+	}
 }
 
 func (h *Hub) Subscribe() chan []byte {
@@ -50,6 +65,9 @@ func (h *Hub) Unsubscribe(ch chan []byte) {
 }
 
 func (h *Hub) Broadcast(data []byte) {
+	if h.publish != nil {
+		h.publish("anomaly_event", data)
+	}
 	h.mu.RLock()
 	slow := make([]chan []byte, 0, 4)
 	for ch, sub := range h.subs {

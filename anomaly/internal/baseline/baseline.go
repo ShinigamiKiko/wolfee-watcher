@@ -135,9 +135,9 @@ type Store struct {
 	observationPeriod time.Duration
 	baseCtx           context.Context
 
-	dirtyMu sync.Mutex
-	dirty   map[string]struct{}
-	notify  chan struct{}
+	flushGate chan struct{}
+	dirty     map[string]struct{}
+	notify    chan struct{}
 }
 
 const (
@@ -161,6 +161,7 @@ func NewForCluster(ctx context.Context, pool *pgxpool.Pool, observationPeriod ti
 		observationPeriod: observationPeriod,
 		baseCtx:           ctx,
 		dirty:             make(map[string]struct{}),
+		flushGate:         make(chan struct{}, 1),
 		notify:            make(chan struct{}, 1),
 	}
 	if pool != nil {

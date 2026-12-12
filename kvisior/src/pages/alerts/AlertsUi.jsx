@@ -1,7 +1,11 @@
 import { KIND_META, GROUP_ORDER, GROUP_META } from './alertsConstants';
+import { storedAnomaly } from './anomalyFeed.mjs';
+import { usePaged } from '../../hooks/usePaged';
+import { Pager } from '../../components/Pager';
 import { Icon } from '../../components/Icon';
 
 function RowActions({ ev, onAck, onFp, onDelete }) {
+  if (!storedAnomaly(ev)) return null;
   const stop = fn => e => {
     e.stopPropagation();
     fn(ev);
@@ -29,7 +33,18 @@ function RowActions({ ev, onAck, onFp, onDelete }) {
   );
 }
 
-function BucketsPanel({ buckets, silentEvents = [], tab, setTab, onClose, onRestore, onRestoreEvent }) {
+function BucketsPanel({
+  buckets,
+  silentEvents = [],
+  tab,
+  setTab,
+  onClose,
+  onRestore,
+  onRestoreEvent,
+  loadOlder,
+  loadingOlder,
+}) {
+  const { pageItems, pager } = usePaged(silentEvents, 'anomaly.silent', [tab]);
   const fmtTs = ts => (ts ? new Date(ts).toLocaleString() : '—');
 
   const ackList = Object.values(buckets.ack).sort(
@@ -43,7 +58,7 @@ function BucketsPanel({ buckets, silentEvents = [], tab, setTab, onClose, onRest
       label: `Silent (${silentEvents.length})`,
       hint: 'Events hidden with the dismiss button - kept for 1 day, then deleted',
     },
-    { id: 'ack', label: `ACK (${ackList.length})`, hint: 'Permanent suppression by pattern (ACK)' },
+    { id: 'ack', label: `ACK (${ackList.length})`, hint: 'Hide matching events in Alerts' },
     { id: 'fp', label: `FP (${fpList.length})`, hint: 'Marked as false positive' },
   ];
 
@@ -72,8 +87,10 @@ function BucketsPanel({ buckets, silentEvents = [], tab, setTab, onClose, onRest
       <div className="al-detail-body">
         {tab === 'events' && (
           <>
-            {silentEvents.length === 0 && <div className="al-bucket-empty">No hidden events</div>}
-            {silentEvents.map(ev => (
+            {silentEvents.length === 0 && (
+              <div className="al-bucket-empty">{loadingOlder ? 'Loading…' : 'No hidden events'}</div>
+            )}
+            {pageItems.map(ev => (
               <div key={ev.id} className="al-bucket-item">
                 <div className="al-bucket-item-main">
                   <div className="al-bucket-summary">{ev.src_pod || ev.src_deployment || ev.kind}</div>
@@ -89,6 +106,12 @@ function BucketsPanel({ buckets, silentEvents = [], tab, setTab, onClose, onRest
                 </button>
               </div>
             ))}
+            {pager.total > pager.pageSize && <Pager {...pager} noun="loaded events" />}
+            {loadOlder && (
+              <button type="button" className="btn btn-outline btn-sm" onClick={loadOlder} disabled={loadingOlder}>
+                {loadingOlder ? 'Loading…' : 'Load older silent events'}
+              </button>
+            )}
           </>
         )}
 
@@ -103,9 +126,11 @@ function BucketsPanel({ buckets, silentEvents = [], tab, setTab, onClose, onRest
                     <span className="mono t-2xs">{it.pattern}</span>
                   </div>
                   <div className="al-bucket-sub">
-                    {it.count > 0
-                      ? `${it.count}× since open · last ${fmtTs(it.lastTs)}`
-                      : `since ${fmtTs(it.createdAt)}`}
+                    {!it.pattern.startsWith('v2:')
+                      ? 'Inactive legacy pattern. Re-acknowledge a matching event.'
+                      : it.count > 0
+                        ? `${it.count}× since open · last ${fmtTs(it.lastTs)}`
+                        : `since ${fmtTs(it.createdAt)}`}
                   </div>
                 </div>
                 <button

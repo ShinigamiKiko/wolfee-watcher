@@ -46,6 +46,8 @@ func TestAnomalyDeliveryReplay(t *testing.T) {
 	exec("CREATE TEMP TABLE anomaly_events (LIKE public.anomaly_events INCLUDING ALL)")
 	exec("CREATE TEMP TABLE alerts (LIKE public.alerts INCLUDING ALL)")
 	exec("CREATE TEMP SEQUENCE alert_attempt")
+	exec(`CREATE TEMP TABLE runtime_policies AS SELECT 'fixture'::text id, TRUE enabled, 'Syscall'::text det_type,
+ '{"id":"fixture","syscall":"execve"}'::jsonb data, now()-interval '1 hour' active_from, now() updated_at`)
 	exec(`CREATE FUNCTION pg_temp.fail_first_alert() RETURNS trigger LANGUAGE plpgsql AS $$
 	BEGIN IF nextval('pg_temp.alert_attempt')=1 THEN RAISE EXCEPTION 'transient alert failure'; END IF; RETURN NEW; END $$`)
 	exec("CREATE TRIGGER fail_first BEFORE INSERT ON alerts FOR EACH ROW EXECUTE FUNCTION pg_temp.fail_first_alert()")
@@ -53,7 +55,7 @@ func TestAnomalyDeliveryReplay(t *testing.T) {
 	defer c.recon.Stop()
 	c.pool = pool
 	c.bcast = broadcast.New()
-	c.recordMemfd("src", "sample", "7")
+	c.recordMemfd(&AnomalyEvent{SrcNamespace: "src", SrcPod: "sample", SrcPID: "7", Ts: time.Now()})
 	r := &kgo.Record{Topic: "events", Partition: 0, Offset: 10, Value: event(map[string]any{"namespace": "src", "pod": "sample", "pid": "7", "syscall": "execve"})}
 	if err := c.persistRecord(ctx, r); err != nil {
 		t.Fatal(err)
@@ -72,7 +74,7 @@ func TestAnomalyDeliveryReplay(t *testing.T) {
 	}
 	assertCounts(1)
 	a := &AnomalyEvent{Ts: time.Now().UTC(), Kind: KindFilelessExec, SrcPod: "sample"}
-	if err := c.emit(ctx, a, r); err != nil {
+	if _, err := c.emit(ctx, a, r); err != nil {
 		t.Fatal(err)
 	}
 	assertCounts(1)
@@ -87,7 +89,7 @@ func TestAnomalyDeliveryReplay(t *testing.T) {
 	exec(`INSERT INTO anomaly_events(ts,kind,data,ext_id) VALUES($1,$2,$3,'0:11:0')`, old.Ts, string(old.Kind), raw)
 	other := &AnomalyEvent{Ts: old.Ts, Kind: KindSuspiciousPort}
 	for _, e := range []*AnomalyEvent{other, old, old, other} {
-		if err := c.emit(ctx, e, r); err != nil {
+		if _, err := c.emit(ctx, e, r); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -95,7 +97,7 @@ func TestAnomalyDeliveryReplay(t *testing.T) {
 
 	// When an existing positional row already has an alert, adoption preserves it.
 	exec(`UPDATE anomaly_events SET ext_id='0:11:1' WHERE ext_id='events:0:11:suspicious_port'`)
-	if err := c.emit(ctx, other, r); err != nil {
+	if _, err := c.emit(ctx, other, r); err != nil {
 		t.Fatal(err)
 	}
 	assertCounts(3)

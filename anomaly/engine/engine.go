@@ -22,7 +22,16 @@ import (
 	"time"
 )
 
-func Start(ctx context.Context, cluster string, brokers []string, topic string, dial func(context.Context, string, string) (net.Conn, error), metadata *rest.Config, pool *pgxpool.Pool) (http.Handler, error) {
+type detector struct {
+	http.Handler
+	consumer *consumer.Consumer
+}
+
+func (d *detector) DeliveryHealth() (bool, map[string]any) {
+	return d.consumer.DeliveryHealth()
+}
+
+func Start(ctx context.Context, cluster string, brokers []string, topic string, dial func(context.Context, string, string) (net.Conn, error), metadata *rest.Config, pool *pgxpool.Pool, publish func(string, []byte)) (http.Handler, error) {
 	k8s, err := kubernetes.NewForConfig(metadata)
 	if err != nil {
 		return nil, err
@@ -41,7 +50,7 @@ func Start(ctx context.Context, cluster string, brokers []string, topic string, 
 	enr.UseInformers(factory)
 	chk.UseInformer(factory.Networking().V1().NetworkPolicies())
 	factory.Start(ctx.Done())
-	broadcaster := broadcast.New()
+	broadcaster := broadcast.NewWithPublisher(publish)
 	cons := consumer.NewForCluster(ctx, brokers, topic, pool, state, chk, enr, broadcaster, cluster, dial)
 	rec := recon.New()
 	srv := server.New(ctx, "", pool, state, cons, rec, broadcaster, integ, integrations.NewManager(integ))
@@ -60,5 +69,5 @@ func Start(ctx context.Context, cluster string, brokers []string, topic string, 
 			slog.Error("hub_anomaly_consumer_stopped", "cluster", cluster, "error", err)
 		}
 	}()
-	return srv.Handler(), nil
+	return &detector{Handler: srv.Handler(), consumer: cons}, nil
 }

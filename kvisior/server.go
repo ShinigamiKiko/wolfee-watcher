@@ -14,7 +14,7 @@ import (
 	"github.com/wolfee-watcher/kvisior/internal/store"
 )
 
-func healthHandler(st *store.Store, consumer *kafkaconsumer.Consumer) http.HandlerFunc {
+func healthHandler(st *store.Store, consumer *kafkaconsumer.Consumer, sources ...map[string]http.Handler) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		if os.Getenv("POSTGRES_DSN") != "" && st == nil {
@@ -30,6 +30,25 @@ func healthHandler(st *store.Store, consumer *kafkaconsumer.Consumer) http.Handl
 			body["dlq_delivered"] = dlqDelivered
 			body["dlq_failed"] = dlqFailed
 			body["policy_stale_sec"] = consumer.RulesStaleFor().Seconds()
+		}
+		var ready, total int
+		for _, detectors := range sources {
+			for _, d := range detectors {
+				if reporter, ok := d.(interface{ DeliveryHealth() (bool, map[string]any) }); ok {
+					total++
+					if ok, _ := reporter.DeliveryHealth(); ok {
+						ready++
+					}
+				}
+			}
+		}
+		if total > 0 {
+			body["anomaly_ready"], body["anomaly_total"] = ready, total
+			if ready < total {
+				body["status"] = "degraded"
+				body["reason"] = "anomaly consumer unavailable"
+				w.WriteHeader(http.StatusServiceUnavailable)
+			}
 		}
 		json.NewEncoder(w).Encode(body)
 	}

@@ -23,7 +23,7 @@ type statsProvider interface {
 }
 
 type deliveryStatsProvider interface {
-	DeliveryStats() (emitFailures, alertsPersisted, alertsLost int64)
+	DeliveryStats() (emitFailures, alertsPersisted int64)
 }
 
 type Server struct {

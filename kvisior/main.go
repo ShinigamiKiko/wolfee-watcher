@@ -215,7 +215,7 @@ func main() {
 		registerStoreRoutes(mux, st, auditEng, authed)
 	}
 	registerBackendProxies(mux, scheme, baseTransport, authed, fed, detectors)
-	mux.HandleFunc("/health", healthHandler(st, policyConsumer))
+	mux.HandleFunc("/health", healthHandler(st, policyConsumer, detectors))
 
 	ui, err := uiHandler()
 	if err != nil {

@@ -1,26 +1,18 @@
 import { apiFetch } from '../../data/cluster';
 import { useState, useEffect, useRef, useCallback, useMemo } from 'react';
+import { useApp } from '../../context/AppContext';
 import { useScanner } from '../../context/ScannerContext';
 import { useBridge } from '../../context/BridgeContext';
 import '../../styles/alerts.scss';
 import { NETWORK_KINDS, EVIL_KINDS, KIND_META } from './alertsConstants';
 
 import { evtPattern, evtSummary } from './eventFormat';
-import {
-  apiGetSilents,
-  apiPostSilent,
-  apiDeleteSilent,
-  apiSilenceAnomaly,
-  apiUnsilenceAnomaly,
-  apiGetSilentAnomalies,
-} from './alertsApi';
+import { apiGetSilents, apiPostSilent, apiDeleteSilent, apiSilenceAnomaly, apiUnsilenceAnomaly } from './alertsApi';
 import { apiList as apiHoneypotList } from '../honeypot/honeypotApi';
 import { BucketsPanel, KindReference } from './AlertsUi';
 import { AlertDetail } from './AlertDetail';
 import { groupAnomalies } from './groupAnomalies.mjs';
 import { AlertsList } from './AlertsList';
-
-const MAX_EVENTS = 10000;
 
 function honeypotTs(ts) {
   if (!ts) return new Date().toISOString();
@@ -29,33 +21,30 @@ function honeypotTs(ts) {
 
 export function Alerts() {
   const { results } = useScanner();
-  const { honeypotEvents, anomalyEvents } = useBridge();
-  const [events, setEvents] = useState([]);
+  const { toast } = useApp();
+  const { honeypotEvents, anomalyEvents, anomalyFeed, connected } = useBridge();
+  const { silent: silentEvents, publish, loadPage, before, silentBefore, busy, status } = anomalyFeed;
+  const pagingError = useCallback(e => toast('error', 'Could not load anomalies', e.message), [toast]);
   const [selected, setSelected] = useState(null);
   const [kindFilter, setKindFilter] = useState('all');
   const [groupFilter, setGroupFilter] = useState('all');
-  const [status, setStatus] = useState('connecting');
   const [stats, setStats] = useState(null);
   const [buckets, setBuckets] = useState({ ack: {}, fp: {} });
-  const [silentEvents, setSilentEvents] = useState([]);
   const [bucketsOpen, setBucketsOpen] = useState(false);
   const [bucketsTab, setBucketsTab] = useState('events');
   const [refOpen, setRefOpen] = useState(false);
   const [honeypotIPs, setHoneypotIPs] = useState({});
 
-  const lastIDRef = useRef('0');
-
-  const statsReachableRef = useRef(false);
-  const bucketsRef = useRef(buckets);
-
-  bucketsRef.current = buckets;
+  const writes = useRef(new Set());
+  const version = useRef(0);
 
   useEffect(() => {
     let alive = true;
-    (async () => {
+    const load = async () => {
       try {
+        const start = version.current;
         const items = await apiGetSilents();
-        if (!alive) return;
+        if (!alive || start !== version.current) return;
         const ack = {},
           fp = {};
         for (const it of items) {
@@ -65,13 +54,16 @@ export function Alerts() {
         }
         setBuckets({ ack, fp });
       } catch (e) {
-        console.warn('Failed to load silents:', e);
+        if (alive) toast('error', 'Could not load suppression rules', e.message);
       }
-    })();
+    };
+    void load();
+    const timer = setInterval(load, 30_000);
     return () => {
       alive = false;
+      clearInterval(timer);
     };
-  }, []);
+  }, [toast]);
 
   useEffect(() => {
     let alive = true;
@@ -96,110 +88,61 @@ export function Alerts() {
     };
   }, []);
 
-  const ackEvent = async ev => {
-    if (
-      !confirm('Delete these events?\n\nAll future events with the same pattern will be moved to Silent automatically.')
-    )
-      return;
-    const pattern = evtPattern(ev);
-    const summary = bucketsRef.current.ack[pattern]?.summary || evtSummary(ev);
-    setBuckets(b => ({
-      ...b,
-      ack: {
-        ...b.ack,
-        [pattern]: {
-          pattern,
-          summary,
-          createdAt: b.ack[pattern]?.createdAt || new Date().toISOString(),
-          lastTs: ev.ts || new Date().toISOString(),
-          count: (b.ack[pattern]?.count || 0) + 1,
-        },
-      },
-    }));
-    setSelected(s => (s?.id === ev.id ? null : s));
+  // Only publish confirmed changes. A failed request must leave both the
+  // selected row and the shared dashboard state untouched.
+  const write = async (key, operation) => {
+    if (writes.current.has(key)) return;
+    writes.current.add(key);
     try {
-      await apiPostSilent('ack', pattern, summary);
+      await operation();
+      version.current++;
     } catch (e) {
-      console.warn('ack persist failed:', e);
+      toast('error', 'Could not update anomaly', e.message);
+    } finally {
+      writes.current.delete(key);
     }
   };
 
-  const fpEvent = async ev => {
+  const suppress = (ev, type) => {
+    const key = type === 'ack' ? evtPattern(ev) : String(ev.id);
     const summary = evtSummary(ev);
-    setBuckets(b => ({
-      ...b,
-      fp: { ...b.fp, [ev.id]: { id: ev.id, summary, createdAt: new Date().toISOString() } },
-    }));
-    setSelected(s => (s?.id === ev.id ? null : s));
-    try {
-      await apiPostSilent('fp', String(ev.id), summary);
-    } catch (e) {
-      console.warn('fp persist failed:', e);
-    }
-  };
-
-  const deleteEvent = async ev => {
-    setEvents(prev => prev.filter(e => e.id !== ev.id));
-    setSelected(s => (s?.id === ev.id ? null : s));
-    if (ev.id) {
-      try {
-        await apiSilenceAnomaly(ev.id);
-      } catch (e) {
-        console.warn('anomaly silence failed:', e);
-      }
-    }
-  };
-
-  const loadSilentEvents = useCallback(async () => {
-    try {
-      setSilentEvents(await apiGetSilentAnomalies());
-    } catch (e) {
-      console.warn('load silent events failed:', e);
-    }
-  }, []);
-
-  const restoreEvent = async ev => {
-    setSilentEvents(prev => prev.filter(e => e.id !== ev.id));
-    setEvents(prev => [ev, ...prev.filter(e => e.id !== ev.id)]);
-    try {
-      await apiUnsilenceAnomaly(ev.id);
-    } catch (e) {
-      console.warn('anomaly unsilence failed:', e);
-    }
-  };
-
-  const restoreFromBucket = async (kind, key) => {
-    setBuckets(b => {
-      const next = { ...b, [kind]: { ...b[kind] } };
-      delete next[kind][key];
-      return next;
+    if (type === 'ack' && !confirm('Hide matching events in Alerts?\n\n' + summary)) return;
+    return write(type + key, async () => {
+      await apiPostSilent(type, key, summary);
+      const item = {
+        summary,
+        createdAt: new Date().toISOString(),
+        ...(type === 'ack' ? { pattern: key } : { id: key }),
+      };
+      setBuckets(b => ({ ...b, [type]: { ...b[type], [key]: item } }));
+      setSelected(s => (s?.id === ev.id ? null : s));
     });
-    try {
-      await apiDeleteSilent(kind, key);
-    } catch (e) {
-      console.warn('silent delete failed:', e);
-    }
   };
+  const ackEvent = ev => suppress(ev, 'ack');
+  const fpEvent = ev => suppress(ev, 'fp');
 
-  const recordAckMatches = useCallback(incoming => {
-    if (!incoming.length) return;
-    const cur = bucketsRef.current.ack;
-    if (!Object.keys(cur).length) return;
-    let changed = false;
-    const nextAck = { ...cur };
-    for (const ev of incoming) {
-      const p = evtPattern(ev);
-      if (nextAck[p]) {
-        nextAck[p] = {
-          ...nextAck[p],
-          count: (nextAck[p].count || 0) + 1,
-          lastTs: ev.ts || new Date().toISOString(),
-        };
-        changed = true;
-      }
-    }
-    if (changed) setBuckets(b => ({ ...b, ack: nextAck }));
-  }, []);
+  const deleteEvent = ev =>
+    write(ev.id, async () => {
+      const revision = await apiSilenceAnomaly(ev.id);
+      publish({ ...ev, revision }, true);
+      setSelected(s => (s?.id === ev.id ? null : s));
+    });
+
+  const restoreEvent = ev =>
+    write(ev.id, async () => {
+      const revision = await apiUnsilenceAnomaly(ev.id);
+      publish({ ...ev, revision, restored: true });
+    });
+
+  const restoreFromBucket = (kind, key) =>
+    write(kind + key, async () => {
+      await apiDeleteSilent(kind, key);
+      setBuckets(b => {
+        const next = { ...b, [kind]: { ...b[kind] } };
+        delete next[kind][key];
+        return next;
+      });
+    });
 
   const honeypotAlerts = useMemo(() => {
     return honeypotEvents.map(ev => ({
@@ -238,99 +181,51 @@ export function Alerts() {
       }));
   }, [results]);
 
-  const mergeEvents = useCallback(
-    incoming => {
-      if (!incoming.length) return;
-      recordAckMatches(incoming);
-      setEvents(prev => {
-        const seen = new Set(incoming.map(e => e.id || e.ts));
-        return [...incoming]
-          .reverse()
-          .concat(prev.filter(e => !seen.has(e.id || e.ts)))
-          .slice(0, 5000);
-      });
-    },
-    [recordAckMatches],
-  );
-
-  const poll = useCallback(
-    async signal => {
+  useEffect(() => {
+    let alive = true;
+    const fetchStats = async () => {
       try {
-        let cursor = lastIDRef.current;
-        while (!signal.aborted) {
-          const first = cursor === '0';
-          const url = first ? '/anomaly/api/anomalies?latest=200' : `/anomaly/api/anomalies?since=${cursor}&limit=500`;
-          const res = await apiFetch(url, { credentials: 'same-origin', ...(first ? {} : { signal }) });
-          if (!res.ok) throw new Error(String(res.status));
+        const res = await apiFetch('/anomaly/api/stats');
+        if (res.ok) {
           const data = await res.json();
-          if (signal.aborted) return;
-          mergeEvents(data.events || []);
-          const next = data.lastID;
-          if (next) lastIDRef.current = next;
-          if (first || !next || next === cursor || data.events.length < 500) break;
-          cursor = next;
+          if (alive) setStats(data);
         }
-        if (!signal.aborted) setStatus(s => (s === 'error' || s === 'connecting' ? 'polling' : s));
       } catch {
-        if (!signal.aborted && !statsReachableRef.current) setStatus('error');
+        // List health comes from the actual feed, not the stats endpoint.
       }
-    },
-    [mergeEvents],
-  );
-
-  const fetchStats = useCallback(async () => {
-    try {
-      const res = await apiFetch('/anomaly/api/stats', { credentials: 'same-origin' });
-      if (!res.ok) return;
-      const data = await res.json();
-      setStats(data);
-      statsReachableRef.current = true;
-      setStatus(s => (s === 'error' ? 'polling' : s));
-    } catch {
-      statsReachableRef.current = false;
-    }
+    };
+    void fetchStats();
+    const timer = setInterval(fetchStats, 30_000);
+    return () => {
+      alive = false;
+      clearInterval(timer);
+    };
   }, []);
 
   useEffect(() => {
-    const request = new AbortController();
-    let pollTimer;
-    const run = async () => {
-      await poll(request.signal);
-      if (!request.signal.aborted) pollTimer = setTimeout(run, 30_000);
-    };
-    void run();
-    fetchStats();
-    const statsTimer = setInterval(fetchStats, 30000);
-    return () => {
-      request.abort();
-      clearTimeout(pollTimer);
-      clearInterval(statsTimer);
-    };
-  }, [poll, fetchStats]);
+    if (bucketsOpen) loadPage(true).catch(pagingError);
+  }, [bucketsOpen, loadPage, pagingError]);
 
-  useEffect(() => {
-    if (bucketsOpen) loadSilentEvents();
-  }, [bucketsOpen, loadSilentEvents]);
-
+  const hasPatterns = Object.keys(buckets.ack).length > 0;
   const isBucketed = useCallback(
     ev => {
       if (!ev) return false;
       if (buckets.fp[ev.id]) return true;
-      if (buckets.ack[evtPattern(ev)]) return true;
+      if (hasPatterns && buckets.ack[evtPattern(ev)]) return true;
       return false;
     },
-    [buckets],
+    [buckets, hasPatterns],
   );
 
   const liveEvents = useMemo(() => {
     const merged = new Map();
-    for (const event of [...digestEvents, ...honeypotAlerts, ...anomalyEvents, ...events]) {
+    for (const event of [...digestEvents, ...honeypotAlerts, ...anomalyEvents]) {
       if (isBucketed(event)) continue;
       const key = event.id || event.ts;
       if ((merged.get(key)?.occurrences || 0) <= (event.occurrences || 1)) merged.set(key, event);
     }
-    return groupAnomalies([...merged.values()]).slice(0, MAX_EVENTS);
-  }, [digestEvents, honeypotAlerts, anomalyEvents, events, isBucketed]);
+    return groupAnomalies([...merged.values()]);
+  }, [digestEvents, honeypotAlerts, anomalyEvents, isBucketed]);
 
   const networkCount = liveEvents.filter(e => NETWORK_KINDS.has(e.kind)).length;
   const evilCount = liveEvents.filter(e => EVIL_KINDS.has(e.kind)).length;
@@ -369,14 +264,14 @@ export function Alerts() {
       {}
       <div className="al-topbar">
         <div className="al-topbar-left">
-          <span className={`al-live-dot al-live-dot--${status}`} />
+          <span className={`al-live-dot al-live-dot--${status === 'polling' && connected ? 'live' : status}`} />
           <span className="al-live-label">
-            {status === 'live'
+            {status === 'polling' && connected
               ? 'Live'
               : status === 'polling'
                 ? 'Polling'
                 : status === 'error'
-                  ? 'Disconnected'
+                  ? 'History unavailable'
                   : 'Connecting…'}
           </span>
         </div>
@@ -420,7 +315,7 @@ export function Alerts() {
           }}
         >
           <span className="al-counter-n">{liveEvents.length}</span>
-          <span className="al-counter-l">Total Events</span>
+          <span className="al-counter-l">Loaded Events</span>
         </div>
         <div
           className={`al-counter${groupFilter === 'network' ? ' al-counter--active' : ''}`}
@@ -515,6 +410,9 @@ export function Alerts() {
           visible={visible}
           status={status}
           groupFilter={groupFilter}
+          kindFilter={kindFilter}
+          loadingOlder={busy.older}
+          loadOlder={before ? () => loadPage(false, before).catch(pagingError) : null}
           selected={selected}
           setSelected={setSelected}
           ackEvent={ackEvent}
@@ -528,6 +426,8 @@ export function Alerts() {
           <BucketsPanel
             buckets={buckets}
             silentEvents={silentEvents}
+            loadingOlder={busy.silent}
+            loadOlder={silentBefore ? () => loadPage(true, silentBefore).catch(pagingError) : null}
             tab={bucketsTab}
             setTab={setBucketsTab}
             onClose={() => setBucketsOpen(false)}
@@ -540,7 +440,9 @@ export function Alerts() {
             onFp={fpEvent}
             onDelete={deleteEvent}
             selected={
-              selected && (visible.find(e => e.id === selected.id && e.occurrences && selected.occurrences) || selected)
+              selected &&
+              (visible.find(e => e.id === selected.id && e.occurrences && selected.occurrences) ||
+                visible.flatMap(e => e.members || [e]).find(e => e.id === selected.id))
             }
             bucketsOpen={bucketsOpen}
             setSelected={setSelected}

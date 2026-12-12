@@ -1,8 +1,10 @@
 package consumer
 
 import (
+	"encoding/json"
 	"net/netip"
 	"strconv"
+	"time"
 )
 
 func clone(base *AnomalyEvent) *AnomalyEvent {
@@ -15,6 +17,45 @@ func strVal(m map[string]any, k string) string {
 		return v
 	}
 	return ""
+}
+
+// Tracee sends numeric IDs, older relays used decimal strings. Never convert
+// a missing, fractional or invalid PID into a shared correlation identity.
+func numericID(value any, positive bool) string {
+	var raw string
+	switch v := value.(type) {
+	case string:
+		raw = v
+	case json.Number:
+		raw = v.String()
+	case int:
+		raw = strconv.Itoa(v)
+	case float64:
+		if v < 0 || v > 1<<32-1 || float64(uint32(v)) != v {
+			return ""
+		}
+		raw = strconv.FormatUint(uint64(v), 10)
+	default:
+		return ""
+	}
+	n, err := strconv.ParseUint(raw, 10, 32)
+	if err != nil || (positive && (n == 0 || n > 1<<31-1)) {
+		return ""
+	}
+	return strconv.FormatUint(n, 10)
+}
+
+// Delayed delivery is normal after a restart. Bound future clock skew only.
+func sourceTime(raw string, fallback time.Time) time.Time {
+	now := time.Now().UTC()
+	latest := now.Add(probeClockSkew)
+	if ts, err := time.Parse(time.RFC3339Nano, raw); err == nil && ts.After(time.Unix(0, 0)) && !ts.After(latest) {
+		return ts.UTC()
+	}
+	if fallback.After(time.Unix(0, 0)) && !fallback.After(latest) {
+		return fallback.UTC()
+	}
+	return now
 }
 
 func endpoint(ev map[string]any) (string, uint32) {

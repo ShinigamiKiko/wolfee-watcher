@@ -1,5 +1,6 @@
 import { useState } from 'react';
 
+import { isBlockedEvent } from './networkEvents.mjs';
 import { EvDetail } from './NetworkEvDetail';
 import { PolPicker } from './NetworkPolPicker';
 import { Icon } from '../../components/Icon';
@@ -11,17 +12,7 @@ export function NetworkEventsTab({ anomalies }) {
   const [pickerEv, setPickerEv] = useState(null);
   const [pickerAnchor, setPickerAnchor] = useState(null);
 
-  const NETWORK_KINDS = new Set([
-    'port_scan',
-    'suspicious_port',
-    'unauthorized_flow',
-    'policy_blocked',
-    'raw_socket',
-    'suspicious_bind',
-    'connect',
-  ]);
-  const networkOnly = anomalies.filter(e => NETWORK_KINDS.has(e.kind) || e.dst_ip);
-  const filtered = networkOnly;
+  const filtered = anomalies;
   const { pageItems: pageEvents, pager } = usePaged(filtered, 'network.events');
 
   return (
@@ -37,7 +28,7 @@ export function NetworkEventsTab({ anomalies }) {
         </div>
         {filtered.length === 0 && <div className="empty-state empty-state--compact">No events</div>}
         {pageEvents.map((ev, i) => {
-          const isBlocked = ev.kind === 'blocked' || ev.kind === 'policy_blocked' || ev.action === 'deny';
+          const isBlocked = isBlockedEvent(ev);
           return (
             <div
               key={i}

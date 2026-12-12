@@ -2,6 +2,7 @@ package recon
 
 import (
 	"fmt"
+	"slices"
 	"sync"
 	"time"
 )
@@ -50,33 +51,42 @@ func (a Alert) String() string {
 	return "unknown alert"
 }
 
-type portHit struct {
-	port uint32
-	ts   time.Time
-}
 type windowKey struct{ depKey, dstIP string }
 type portWindow struct {
-	hits      []portHit
-	alerted   bool
-	alertedAt time.Time
+	hits       map[uint32]time.Time
+	end        time.Time
+	alertedAt  time.Time
+	observedAt time.Time
 }
 
-func (w *portWindow) uniquePortsInWindow(now time.Time) ([]uint32, map[uint32]struct{}) {
-	cutoff := now.Add(-ScanWindow)
-	seen := make(map[uint32]struct{})
-	var ports []uint32
-	fresh := w.hits[:0]
-	for _, h := range w.hits {
-		if h.ts.After(cutoff) {
-			fresh = append(fresh, h)
-			if _, ok := seen[h.port]; !ok {
-				seen[h.port] = struct{}{}
-				ports = append(ports, h.port)
+// Keep one timestamp per distinct port. A late record can complete the
+// current window but must not move its end backwards and include future hits.
+func (w *portWindow) push(port uint32, ts time.Time) []uint32 {
+	if ts.After(w.end) {
+		w.end = ts
+		cutoff := ts.Add(-ScanWindow)
+		for p, last := range w.hits {
+			if !last.After(cutoff) {
+				delete(w.hits, p)
 			}
 		}
+	} else if !ts.After(w.end.Add(-ScanWindow)) {
+		return nil
 	}
-	w.hits = fresh
-	return ports, seen
+	w.observedAt = time.Now()
+	if ts.After(w.hits[port]) {
+		w.hits[port] = ts
+	}
+	if len(w.hits) < ScanThreshold || (!w.alertedAt.IsZero() && w.end.Sub(w.alertedAt) <= 2*ScanWindow) {
+		return nil
+	}
+	w.alertedAt = w.end
+	ports := make([]uint32, 0, len(w.hits))
+	for p := range w.hits {
+		ports = append(ports, p)
+	}
+	slices.Sort(ports)
+	return ports
 }
 
 type Detector struct {
@@ -94,6 +104,9 @@ func New() *Detector {
 func (d *Detector) Stop() { close(d.stopCleanup) }
 
 func (d *Detector) Observe(srcNS, srcDep, dstIP string, dstPort uint32, ts time.Time) []Alert {
+	if dstPort == 0 || dstPort > 65535 {
+		return nil
+	}
 	if ts.IsZero() {
 		ts = time.Now()
 	}
@@ -108,25 +121,16 @@ func (d *Detector) Observe(srcNS, srcDep, dstIP string, dstPort uint32, ts time.
 	d.mu.Lock()
 	w := d.windows[key]
 	if w == nil {
-		w = &portWindow{}
+		w = &portWindow{hits: make(map[uint32]time.Time)}
 		d.windows[key] = w
 	}
-	w.hits = append(w.hits, portHit{dstPort, ts})
-	ports, _ := w.uniquePortsInWindow(ts)
-	count := len(ports)
-	if w.alerted && ts.Sub(w.alertedAt) > ScanWindow*2 {
-		w.alerted = false
-	}
-	shouldAlert := count >= ScanThreshold && !w.alerted
-	if shouldAlert {
-		w.alerted = true
-		w.alertedAt = ts
-	}
+	ports := w.push(dstPort, ts)
+	end := w.end
 	d.mu.Unlock()
 
-	if shouldAlert {
+	if len(ports) != 0 {
 		alerts = append(alerts, Alert{Kind: KindPortScan, SrcDeployment: srcDep, SrcNamespace: srcNS,
-			DstIP: dstIP, Ports: ports, WindowStart: ts.Add(-ScanWindow), WindowEnd: ts, Count: count})
+			DstIP: dstIP, Ports: ports, WindowStart: end.Add(-ScanWindow), WindowEnd: end, Count: len(ports)})
 	}
 	return alerts
 }
@@ -159,14 +163,7 @@ func (d *Detector) cleanup(now time.Time) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	for k, w := range d.windows {
-		fresh := w.hits[:0]
-		for _, h := range w.hits {
-			if h.ts.After(cutoff) {
-				fresh = append(fresh, h)
-			}
-		}
-		w.hits = fresh
-		if len(w.hits) == 0 {
+		if w.observedAt.Before(cutoff) {
 			delete(d.windows, k)
 		}
 	}

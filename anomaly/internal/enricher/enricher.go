@@ -6,6 +6,7 @@ import (
 	"sync"
 	"time"
 
+	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes"
 )
@@ -70,21 +71,19 @@ func (e *Enricher) PodByUID(ctx context.Context, ns, podName, uid string) PodInf
 	info, ok := e.pods[ns+"/"+podName]
 	e.muPods.RUnlock()
 
-	stale := ok && uid != "" && info.UID != "" && info.UID != uid
+	stale := ok && uid != "" && info.UID != uid
 	if !ok || info.PodIP == "" || stale {
 		if fresh, found := e.fetchPod(ctx, ns, podName, uid); found {
 			return fresh
 		}
 	}
-	if stale {
-		return PodInfo{Deployment: info.Deployment, Namespace: ns, Node: info.Node}
-	}
-	if ok {
+	if ok && !stale {
 		return info
 	}
 
 	return PodInfo{
-		Deployment: DeploymentFromPod(podName),
+		Deployment: podIdentity(podName, uid),
+		UID:        uid,
 		Namespace:  ns,
 	}
 }
@@ -111,28 +110,7 @@ func (e *Enricher) fetchPod(ctx context.Context, ns, podName, uid string) (PodIn
 	if err != nil || pod.Status.PodIP == "" || (uid != "" && string(pod.UID) != uid) {
 		return PodInfo{}, false
 	}
-	dep := DeploymentFromPod(pod.Name)
-	for _, ref := range pod.OwnerReferences {
-		if ref.Kind == "ReplicaSet" {
-			if rs, err := e.replicaSet(ctx, ns, ref.Name); err == nil {
-				for _, rsRef := range rs.OwnerReferences {
-					if rsRef.Kind == "Deployment" {
-						dep = rsRef.Name
-					}
-				}
-			}
-			break
-		}
-	}
-	info := PodInfo{
-		Deployment:     dep,
-		Node:           pod.Spec.NodeName,
-		Namespace:      pod.Namespace,
-		PodIP:          pod.Status.PodIP,
-		UID:            string(pod.UID),
-		Labels:         pod.Labels,
-		ServiceAccount: pod.Spec.ServiceAccountName,
-	}
+	info := e.describePod(ctx, pod, nil)
 	e.muPods.Lock()
 	e.pods[key] = info
 	e.muPods.Unlock()
@@ -144,19 +122,8 @@ func (e *Enricher) WaitPodIP(ctx context.Context, ns, podName, uid string, wait 
 	for {
 		pod, err := e.client.CoreV1().Pods(ns).Get(ctx, podName, metav1.GetOptions{})
 		if err == nil && (uid == "" || string(pod.UID) == uid) && pod.Status.PodIP != "" {
-			info := PodInfo{
-				Deployment:     DeploymentFromPod(pod.Name),
-				Node:           pod.Spec.NodeName,
-				Namespace:      pod.Namespace,
-				PodIP:          pod.Status.PodIP,
-				UID:            string(pod.UID),
-				Labels:         pod.Labels,
-				ServiceAccount: pod.Spec.ServiceAccountName,
-			}
+			info := e.describePod(ctx, pod, nil)
 			e.muPods.Lock()
-			if cur, ok := e.pods[ns+"/"+podName]; ok && cur.UID == info.UID && cur.Deployment != "" {
-				info.Deployment = cur.Deployment
-			}
 			e.pods[ns+"/"+podName] = info
 			e.muPods.Unlock()
 			return info, true
@@ -198,44 +165,9 @@ func (e *Enricher) refreshPods(ctx context.Context) {
 
 	fresh := make(map[string]PodInfo, len(list.Items))
 	owners := make(map[string]string)
-	for _, pod := range list.Items {
-		dep := DeploymentFromPod(pod.Name)
-
-		for _, ref := range pod.OwnerReferences {
-			if ref.Kind == "ReplicaSet" {
-				key := pod.Namespace + "/" + ref.Name
-				owner, cached := owners[key]
-				if !cached {
-					rs, err := e.replicaSet(ctx, pod.Namespace, ref.Name)
-					if err == nil {
-						for _, rsRef := range rs.OwnerReferences {
-							if rsRef.Kind == "Deployment" {
-								owner = rsRef.Name
-								break
-							}
-						}
-					}
-					owners[key] = owner
-				}
-				if owner != "" {
-					dep = owner
-				}
-				break
-			}
-			if ref.Kind == "Deployment" {
-				dep = ref.Name
-				break
-			}
-		}
-		fresh[pod.Namespace+"/"+pod.Name] = PodInfo{
-			Deployment:     dep,
-			Node:           pod.Spec.NodeName,
-			Namespace:      pod.Namespace,
-			PodIP:          pod.Status.PodIP,
-			UID:            string(pod.UID),
-			Labels:         pod.Labels,
-			ServiceAccount: pod.Spec.ServiceAccountName,
-		}
+	for i := range list.Items {
+		pod := &list.Items[i]
+		fresh[pod.Namespace+"/"+pod.Name] = e.describePod(ctx, pod, owners)
 	}
 
 	e.muPods.Lock()
@@ -321,18 +253,73 @@ func (e *Enricher) StartBackgroundRefresh(ctx context.Context) {
 	}()
 }
 
-func DeploymentFromPod(podName string) string {
-	n := len(podName)
-	dashes := 0
-	for i := n - 1; i >= 0; i-- {
-		if podName[i] == '-' {
-			dashes++
-			if dashes == 2 {
-				return podName[:i]
-			}
+// A name alone cannot identify a controller. In particular, stripping the
+// last two segments collapses orders-api-0 and orders-db-0 into "orders".
+func DeploymentFromPod(name string) string { return name }
+
+func podIdentity(name, uid string) string {
+	name = "Pod:" + DeploymentFromPod(name)
+	if uid != "" {
+		name += "@" + uid
+	}
+	return name
+}
+
+func controller(refs []metav1.OwnerReference) *metav1.OwnerReference {
+	for i := range refs {
+		if refs[i].Controller != nil && *refs[i].Controller {
+			return &refs[i]
 		}
 	}
-	return podName
+	// Older metadata proxies omit Controller. A single unambiguous owner
+	// can still be resolved, unlike a list of unrelated references.
+	if len(refs) == 1 && refs[0].Controller == nil {
+		return &refs[0]
+	}
+	return nil
+}
+
+func (e *Enricher) describePod(ctx context.Context, pod *corev1.Pod, owners map[string]string) PodInfo {
+	return PodInfo{
+		Deployment: e.workload(ctx, pod, owners),
+		Node:       pod.Spec.NodeName, Namespace: pod.Namespace, PodIP: pod.Status.PodIP,
+		UID: string(pod.UID), Labels: pod.Labels, ServiceAccount: pod.Spec.ServiceAccountName,
+	}
+}
+
+func (e *Enricher) workload(ctx context.Context, pod *corev1.Pod, owners map[string]string) string {
+	ref := controller(pod.OwnerReferences)
+	if ref == nil || ref.Name == "" || ref.Kind == "" {
+		return podIdentity(pod.Name, string(pod.UID))
+	}
+	// Preserve existing Deployment keys. Type-qualify other owners to avoid
+	// collisions with a Deployment of the same name in this namespace.
+	switch ref.Kind {
+	case "Deployment":
+		return ref.Name
+	case "StatefulSet", "DaemonSet", "Job", "CronJob", "ReplicationController":
+		return ref.Kind + ":" + ref.Name
+	case "ReplicaSet":
+		key := pod.Namespace + "/" + ref.Name + "@" + string(ref.UID)
+		if owner, ok := owners[key]; ok {
+			return owner
+		}
+		owner := "ReplicaSet:" + ref.Name
+		rs, err := e.replicaSet(ctx, pod.Namespace, ref.Name)
+		if err == nil && (ref.UID == "" || ref.UID == rs.UID) {
+			if parent := controller(rs.OwnerReferences); parent != nil && parent.Kind == "Deployment" && parent.Name != "" {
+				owner = parent.Name
+			}
+		} else if ref.UID != "" {
+			owner += "@" + string(ref.UID)
+		}
+		if owners != nil {
+			owners[key] = owner
+		}
+		return owner
+	default:
+		return podIdentity(pod.Name, string(pod.UID))
+	}
 }
 
 func (e *Enricher) PodIPsMatching(ctx context.Context, ns string, sel map[string]string) []string {

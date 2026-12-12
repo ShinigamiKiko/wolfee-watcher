@@ -32,6 +32,10 @@ func TestGroupIdentityAndReplay(t *testing.T) {
 	}
 	key := a.groupID(&r)
 	r.Timestamp = r.Timestamp.Add(time.Hour)
+	if a.groupID(&r) != key {
+		t.Fatal("broker time overrode call time")
+	}
+	a.Ts = a.Ts.Add(time.Hour)
 	if a.groupID(&r) == key {
 		t.Fatal("hour boundary")
 	}

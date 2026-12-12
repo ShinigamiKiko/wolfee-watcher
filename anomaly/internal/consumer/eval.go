@@ -1,6 +1,7 @@
 package consumer
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"log/slog"
@@ -21,6 +22,10 @@ func (c *Consumer) evaluateRaw(ctx context.Context, data []byte) []*AnomalyEvent
 		return nil
 	}
 
+	return c.evaluateEventAt(ctx, ev, time.Time{})
+}
+
+func (c *Consumer) evaluateEventAt(ctx context.Context, ev map[string]any, timestamp time.Time) []*AnomalyEvent {
 	srcNS := strVal(ev, "namespace")
 	srcPod := strVal(ev, "pod")
 	syscall := strVal(ev, "syscall")
@@ -28,7 +33,8 @@ func (c *Consumer) evaluateRaw(ctx context.Context, data []byte) []*AnomalyEvent
 		return nil
 	}
 
-	podInfo := c.enrich.PodByUID(ctx, srcNS, srcPod, strVal(ev, "podUID"))
+	uid := cmp.Or(strVal(ev, "podUID"), strVal(ev, "pod_uid"))
+	podInfo := c.enrich.PodByUID(ctx, srcNS, srcPod, uid)
 	if c.isTrapPod(ctx, srcNS, podInfo.Labels) {
 		return nil
 	}
@@ -37,15 +43,19 @@ func (c *Consumer) evaluateRaw(ctx context.Context, data []byte) []*AnomalyEvent
 		srcNode = strVal(ev, "node")
 	}
 	base := &AnomalyEvent{
-		Ts:            time.Now(),
-		SrcNamespace:  srcNS,
-		SrcDeployment: podInfo.Deployment,
-		SrcPod:        srcPod,
-		SrcNode:       srcNode,
-		SrcProcess:    strVal(ev, "process"),
-		SrcIP:         podInfo.PodIP,
-		SrcContainer:  strVal(ev, "container"),
-		PodUID:        strVal(ev, "podUID"), ContainerID: strVal(ev, "containerId"), Parent: strVal(ev, "parent_process"),
+		Ts:                sourceTime(strVal(ev, "ts"), timestamp),
+		SrcNamespace:      srcNS,
+		SrcDeployment:     podInfo.Deployment,
+		SrcPod:            srcPod,
+		SrcNode:           srcNode,
+		SrcProcess:        strVal(ev, "process"),
+		SrcIP:             podInfo.PodIP,
+		SrcContainer:      strVal(ev, "container"),
+		PodUID:            uid,
+		ContainerID:       cmp.Or(strVal(ev, "containerId"), strVal(ev, "containerID"), strVal(ev, "container_id")),
+		Parent:            strVal(ev, "parent_process"),
+		SrcPID:            numericID(ev["pid"], true),
+		SrcUID:            numericID(ev["uid"], false),
 		SrcServiceAccount: podInfo.ServiceAccount,
 		Syscall:           syscall,
 		EventKind:         strVal(ev, "event_kind"),
@@ -67,7 +77,7 @@ func (c *Consumer) evaluateRaw(ctx context.Context, data []byte) []*AnomalyEvent
 	case "process_vm_writev":
 		return []*AnomalyEvent{withDetail(base, KindProcessInjection, "process_vm_writev - cross-process memory write")}
 	case "memfd_create":
-		c.recordMemfd(base.SrcNamespace, base.SrcPod, strVal(ev, "pid"))
+		c.recordMemfd(base)
 		return nil
 	case "execve", "execveat", "sched_process_exec":
 		return c.evalExecve(ev, base)
@@ -103,7 +113,7 @@ func (c *Consumer) evalConnect(ctx context.Context, ev map[string]any, base *Ano
 	}
 	if tr, ok := c.matchTrap(ctx, dstIP, dstPort); ok {
 		if base.SrcIP == "" {
-			if info, found := c.enrich.WaitPodIP(ctx, base.SrcNamespace, base.SrcPod, strVal(ev, "podUID"), probeIPWait); found {
+			if info, found := c.enrich.WaitPodIP(ctx, base.SrcNamespace, base.SrcPod, base.PodUID, probeIPWait); found {
 				base.SrcIP = info.PodIP
 				base.SrcServiceAccount = info.ServiceAccount
 				if base.SrcNode == "" {
@@ -161,6 +171,7 @@ func (c *Consumer) reconEvents(base *AnomalyEvent, dstIP string, dstPort uint32,
 		switch ra.Kind {
 		case recon.KindPortScan:
 			a.Kind = KindPortScan
+			a.Ts = ra.WindowEnd
 			a.ScannedPorts = ra.Ports
 			a.PortCount = ra.Count
 			a.WindowSec = int(recon.ScanWindow.Seconds())
@@ -260,6 +271,7 @@ func (c *Consumer) evalSendto(ev map[string]any, base *AnomalyEvent) []*AnomalyE
 		switch ra.Kind {
 		case recon.KindPortScan:
 			a.Kind = KindPortScan
+			a.Ts = ra.WindowEnd
 			a.ScannedPorts = ra.Ports
 			a.PortCount = ra.Count
 			a.WindowSec = int(recon.ScanWindow.Seconds())
@@ -371,7 +383,7 @@ var suspiciousBinaries = map[string]struct {
 }
 
 func (c *Consumer) evalExecve(ev map[string]any, base *AnomalyEvent) []*AnomalyEvent {
-	if c.consumeRecentMemfd(base.SrcNamespace, base.SrcPod, strVal(ev, "pid")) {
+	if c.consumeRecentMemfd(base) {
 		a := withDetail(base, KindFilelessExec, "memfd_create followed by execve - possible fileless malware")
 		return []*AnomalyEvent{a}
 	}

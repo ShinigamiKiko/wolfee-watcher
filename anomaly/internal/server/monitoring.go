@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -10,10 +11,23 @@ import (
 	"github.com/wolfee-watcher/anomaly-detector/internal/baseline"
 )
 
+func (s *Server) deliveryHealth() (bool, map[string]any) {
+	if d, ok := s.cons.(interface{ DeliveryHealth() (bool, map[string]any) }); ok {
+		return d.DeliveryHealth()
+	}
+	return true, nil
+}
+
 func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
+	ready, delivery := s.deliveryHealth()
+	status := "ok"
+	if !ready {
+		status = "degraded"
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}
 	json.NewEncoder(w).Encode(map[string]any{
-		"status":   "ok",
+		"status": status, "delivery": delivery,
 		"service":  "anomaly-detector",
 		"uptime":   time.Since(s.started).Round(time.Second).String(),
 		"hostname": func() string { h, _ := os.Hostname(); return h }(),
@@ -30,9 +44,10 @@ func (s *Server) handleStats(w http.ResponseWriter, _ *http.Request) {
 		reqAvgMs = float64(s.reqLatency.Load()) / float64(reqTotal) / float64(time.Millisecond)
 	}
 	subscribers, sseDropped, sseEvicted := s.bcast.Stats()
-	var emitFailures, alertsPersisted, alertsLost int64
+	ready, delivery := s.deliveryHealth()
+	var emitFailures, alertsPersisted int64
 	if ds, ok := s.cons.(deliveryStatsProvider); ok {
-		emitFailures, alertsPersisted, alertsLost = ds.DeliveryStats()
+		emitFailures, alertsPersisted = ds.DeliveryStats()
 	}
 	json.NewEncoder(w).Encode(map[string]any{
 		"processed":             processed,
@@ -46,10 +61,11 @@ func (s *Server) handleStats(w http.ResponseWriter, _ *http.Request) {
 		"uptime_sec":            int64(time.Since(s.started).Seconds()),
 		"emit_failures":         emitFailures,
 		"alerts_fallback_saved": alertsPersisted,
-		"alerts_lost":           alertsLost,
-		"sse_subscribers":       subscribers,
-		"sse_dropped":           sseDropped,
-		"sse_evicted":           sseEvicted,
+		"alerts_lost":           nil, // No end-to-end loss acknowledgement is available.
+		"ready":                 ready, "delivery": delivery,
+		"sse_subscribers": subscribers,
+		"sse_dropped":     sseDropped,
+		"sse_evicted":     sseEvicted,
 	})
 }
 
@@ -77,7 +93,16 @@ func (s *Server) handleLock(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "ns and dep required", http.StatusBadRequest)
 		return
 	}
-	s.base.LockBaseline(ns, dep)
+	if !s.base.LockBaseline(ns, dep) {
+		writeJSONError(w, http.StatusNotFound, "baseline not found")
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+	defer cancel()
+	if err := s.base.Flush(ctx); err != nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "baseline lock is pending persistence")
+		return
+	}
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(map[string]any{"locked": ns + "/" + dep})
 }

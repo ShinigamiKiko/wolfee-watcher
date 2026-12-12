@@ -2,10 +2,6 @@ package consumer
 
 import (
 	"context"
-	"encoding/json"
-	"fmt"
-	"github.com/wolfee-watcher/pkg/alerts/runtimepolicy"
-	"github.com/wolfee-watcher/pkg/alerts/runtimewire"
 	"log/slog"
 	"net"
 	"os"
@@ -61,6 +57,8 @@ const (
 )
 
 type AnomalyEvent struct {
+	Revision         string      `json:"revision,omitempty"`
+	SourceID         string      `json:"-"`
 	contextSignature string      // command or socket descriptor used only for grouping
 	Occurrences      int64       `json:"occurrences,omitempty"`
 	LastSeen         *time.Time  `json:"last_seen,omitempty"`
@@ -107,30 +105,33 @@ type AnomalyEvent struct {
 }
 
 type memfdState struct {
-	ts  time.Time
-	pid string
+	observedAt time.Time
+	ts         time.Time
+	pid        string
 }
 
 type Consumer struct {
-	cluster   string
-	kafka     *kgo.Client
-	pool      *pgxpool.Pool
-	bcast     *broadcast.Hub
-	base      *baseline.Store
-	check     *checker.Checker
-	recon     *recon.Detector
-	enrich    *enricher.Enricher
-	traps     *trapIndex
-	fwd       *alertspkg.Forwarder
-	processed atomic.Int64
-	anomalies atomic.Int64
+	delivery     deliveryState
+	dlqTopic     string
+	liveReceipts occurrenceCache
+	cluster      string
+	kafka        *kgo.Client
+	pool         *pgxpool.Pool
+	bcast        *broadcast.Hub
+	base         *baseline.Store
+	check        *checker.Checker
+	recon        *recon.Detector
+	enrich       *enricher.Enricher
+	traps        *trapIndex
+	fwd          *alertspkg.Forwarder
+	processed    atomic.Int64
+	anomalies    atomic.Int64
 
 	emitFailures   atomic.Int64
 	clusterNames   alertspkg.ClusterNameCache
 	fallbackLogged atomic.Int64
 
-	lastRecordAt  atomic.Int64
-	heartbeatOnce sync.Once
+	lastRecordAt atomic.Int64
 
 	memfdMu    sync.Mutex
 	memfdSeen  map[string]memfdState
@@ -152,7 +153,27 @@ func New(ctx context.Context, brokers []string, topic string, pool *pgxpool.Pool
 	return NewForCluster(ctx, brokers, topic, pool, base, chk, enr, bcast, mtls.ClusterID(), nil)
 }
 func NewForCluster(ctx context.Context, brokers []string, topic string, pool *pgxpool.Pool, base *baseline.Store, chk *checker.Checker, enr *enricher.Enricher, bcast *broadcast.Hub, cluster string, dial func(context.Context, string, string) (net.Conn, error)) *Consumer {
+	c := &Consumer{cluster: cluster,
+		dlqTopic:  quarantineTopic(topic),
+		pool:      pool,
+		bcast:     bcast,
+		base:      base,
+		check:     chk,
+		recon:     recon.New(),
+		enrich:    enr,
+		traps:     &trapIndex{pool: pool, cluster: cluster, byIP: map[string]trap{}},
+		fwd:       alertspkg.NewForwarder(),
+		memfdSeen: make(map[string]memfdState),
+		dedupSeen: make(map[string]time.Time),
+		debugLogs: env.Bool("ANOMALY_DEBUG_LOGS", false),
+		ctx:       ctx,
+	}
 	opts := []kgo.Opt{
+		kgo.WithHooks(&c.delivery),
+		kgo.ProducerBatchMaxBytes(10_000_000),
+		kgo.RequiredAcks(kgo.AllISRAcks()),
+		kgo.RecordDeliveryTimeout(attemptTimeout),
+		kgo.AllowAutoTopicCreation(),
 		kgo.SeedBrokers(brokers...),
 		kgo.ConsumerGroup("anomaly-v1"),
 		kgo.FetchMaxBytes(8 << 20),
@@ -164,11 +185,18 @@ func NewForCluster(ctx context.Context, brokers []string, topic string, pool *pg
 		kgo.BlockRebalanceOnPoll(),
 
 		kgo.OnPartitionsAssigned(func(_ context.Context, _ *kgo.Client, assigned map[string][]int32) {
+			c.delivery.assigned.Add(int64(len(assigned[topic])))
+
 			slog.Info("kafka_partitions_assigned",
 				"component", "anomaly-detector/consumer",
 				"assigned", assigned)
 		}),
+		kgo.OnPartitionsLost(func(_ context.Context, _ *kgo.Client, lost map[string][]int32) {
+			c.delivery.assigned.Store(0)
+			slog.Warn("kafka_partitions_lost", "cluster", cluster, "lost", lost)
+		}),
 		kgo.OnPartitionsRevoked(func(_ context.Context, _ *kgo.Client, revoked map[string][]int32) {
+			c.delivery.assigned.Add(-int64(len(revoked[topic])))
 			slog.Info("kafka_partitions_revoked",
 				"component", "anomaly-detector/consumer",
 				"revoked", revoked)
@@ -188,21 +216,7 @@ func NewForCluster(ctx context.Context, brokers []string, topic string, pool *pg
 		"brokers", brokers,
 		"topic", topic)
 
-	c := &Consumer{cluster: cluster,
-		kafka:     kafkaClient,
-		pool:      pool,
-		bcast:     bcast,
-		base:      base,
-		check:     chk,
-		recon:     recon.New(),
-		enrich:    enr,
-		traps:     &trapIndex{pool: pool, cluster: cluster, byIP: map[string]trap{}},
-		fwd:       alertspkg.NewForwarder(),
-		memfdSeen: make(map[string]memfdState),
-		dedupSeen: make(map[string]time.Time),
-		debugLogs: env.Bool("ANOMALY_DEBUG_LOGS", false),
-		ctx:       ctx,
-	}
+	c.kafka = kafkaClient
 	c.fwd.OnDeliveryFailed(c.logCommittedAlerts)
 	c.fwd.SpillWhenFull()
 	go c.cleanupMemfd()
@@ -221,82 +235,54 @@ func (c *Consumer) logCommittedAlerts(batch []alertspkg.AlertLog) {
 }
 
 func (c *Consumer) heartbeat(ctx context.Context) {
-	const interval = 60 * time.Second
-	const silentWarn = 5 * time.Minute
-	ticker := time.NewTicker(interval)
+	ticker := time.NewTicker(30 * time.Second)
 	defer ticker.Stop()
-	var lastProcessed int64
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			processed := c.processed.Load()
-			delta := processed - lastProcessed
-			lastProcessed = processed
-			lastNano := c.lastRecordAt.Load()
-			if lastNano == 0 {
-				slog.Info("consumer_heartbeat_no_records",
-					"component", "anomaly-detector/consumer",
-					"processed", processed,
-					"anomalies", c.anomalies.Load())
-				continue
-			}
-			silent := time.Since(time.Unix(0, lastNano))
-			if delta == 0 && silent > silentWarn {
-				slog.Warn("consumer_heartbeat_silent",
-					"component", "anomaly-detector/consumer",
-					"silent_for", silent.Truncate(time.Second).String(),
-					"processed", processed,
-					"anomalies", c.anomalies.Load())
-				continue
-			}
-			slog.Info("consumer_heartbeat",
-				"component", "anomaly-detector/consumer",
-				"records_delta", delta,
-				"interval", interval.String(),
-				"processed", processed,
-				"anomalies", c.anomalies.Load(),
-				"last_record_age", silent.Truncate(time.Second).String())
+			ready, stats := c.DeliveryHealth()
+			slog.Info("consumer_heartbeat", "component", "anomaly-detector/consumer", "cluster", c.cluster, "ready", ready, "delivery", stats)
 		}
 	}
 }
 
 func (c *Consumer) Run(ctx context.Context) error {
-	c.heartbeatOnce.Do(func() { go c.heartbeat(ctx) })
-	slog.Info("kafka_consumer_started",
-		"component", "anomaly-detector/consumer",
-		"group", "anomaly-v1")
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	c.delivery.running.Store(true)
+	defer c.delivery.running.Store(false)
+	go c.heartbeat(ctx)
+	slog.Info("kafka_consumer_started", "component", "anomaly-detector/consumer", "cluster", c.cluster, "group", "anomaly-v1")
 	for {
 		fetches := c.kafka.PollRecords(ctx, 1024)
-		if ctx.Err() != nil {
-			return ctx.Err()
+		if ctx.Err() != nil || fetches.IsClientClosed() {
+			c.kafka.AllowRebalance()
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			return kgo.ErrClientClosed
 		}
 		errs := fetches.Errors()
 		for _, e := range errs {
-			slog.Warn("kafka_poll_failed",
-				"component", "anomaly-detector/consumer",
-				"topic", e.Topic,
-				"partition", e.Partition,
-				"error", e.Err)
+			c.delivery.fetchErrors.Add(1)
+			c.delivery.fetchFailed(time.Now())
+			slog.Warn("kafka_poll_failed", "cluster", c.cluster, "topic", e.Topic, "partition", e.Partition, "error", e.Err)
 		}
-		for it := fetches.RecordIter(); !it.Done(); {
-			r := it.Next()
-			if err := runtimewire.Visit(r, func(child *kgo.Record) error {
-				c.processed.Add(1)
-				c.lastRecordAt.Store(time.Now().UnixNano())
-				return c.persistRecord(ctx, child)
-			}); err != nil {
-				c.kafka.AllowRebalance()
+		if len(errs) == 0 {
+			c.delivery.fetchFailedSince.Store(0)
+		}
+		err := c.deliverBatch(ctx, fetches, c.base.Flush, c.kafka.CommitUncommittedOffsets, confirmedProducer(c.kafka.Produce))
+		c.kafka.AllowRebalance()
+		if err != nil {
+			if !lostGeneration(err) || ctx.Err() != nil {
 				return err
 			}
+			// A fenced generation cannot commit. Release the rebalance and replay
+			// from the group's last confirmed offset under the new generation.
+			continue
 		}
-		if !fetches.Empty() {
-			if err := c.kafka.CommitUncommittedOffsets(ctx); err != nil && ctx.Err() == nil {
-				slog.Warn("offset_commit_failed", "component", "anomaly-detector/consumer", "error", err)
-			}
-		}
-		c.kafka.AllowRebalance()
 		if fetches.Empty() && len(errs) > 0 {
 			select {
 			case <-ctx.Done():
@@ -307,61 +293,10 @@ func (c *Consumer) Run(ctx context.Context) error {
 	}
 }
 
-func (c *Consumer) persistRecord(ctx context.Context, r *kgo.Record) error {
-	// Evaluation can consume correlation state. Keep its results until every write succeeds.
-	for _, a := range c.evaluateRaw(ctx, r.Value) {
-		for {
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-			ruleID, err := runtimepolicy.FirstMatch(ctx, c.pool, r.Value)
-			if err == nil {
-				a.PolicyID = ruleID
-				if !a.groupable() && c.isDuplicate(a) {
-					break
-				}
-				if ruleID != "" {
-					if a.groupable() {
-						err = c.emitGrouped(ctx, a, r)
-					} else {
-						err = c.emit(ctx, a, r)
-					}
-				} else {
-					a.ID = fmt.Sprintf("%s:%d:%s:%s", r.Topic, r.Partition, runtimewire.OffsetID(r), a.Kind)
-					if a.groupable() && !c.liveOccurrence(a, r) {
-						break
-					}
-					var data []byte
-					data, err = json.Marshal(a)
-					if err == nil {
-						c.bcast.Broadcast(data)
-					}
-				}
-			}
-			if err == nil {
-				if !a.groupable() {
-					c.markEmitted(a)
-				}
-				c.anomalies.Add(1)
-				break
-			}
-
-			c.emitFailures.Add(1)
-			slog.Error("anomaly_persist_failed", "topic", r.Topic, "partition", r.Partition, "offset", r.Offset, "kind", a.Kind, "error", err)
-			select {
-			case <-ctx.Done():
-				return ctx.Err()
-			case <-time.After(time.Second):
-			}
-		}
-	}
-	return nil
-}
-
 func (c *Consumer) Stats() (processed, anomalies int64) {
 	return c.processed.Load(), c.anomalies.Load()
 }
 
-func (c *Consumer) DeliveryStats() (emitFailures, alertsPersisted, alertsLost int64) {
-	return c.emitFailures.Load(), c.fallbackLogged.Load(), 0
+func (c *Consumer) DeliveryStats() (emitFailures, alertsPersisted int64) {
+	return c.emitFailures.Load(), c.fallbackLogged.Load()
 }

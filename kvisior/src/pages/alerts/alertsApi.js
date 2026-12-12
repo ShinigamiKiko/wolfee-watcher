@@ -1,4 +1,4 @@
-import { apiFetch } from '../../data/cluster';
+import { apiFetch } from '../../data/cluster.js';
 async function apiGetSilents() {
   const res = await apiFetch('/anomaly/api/silents', { credentials: 'same-origin' });
   if (!res.ok) throw new Error(`silents: ${res.status}`);
@@ -32,12 +32,19 @@ async function apiDeleteAnomaly(id) {
   if (!res.ok) throw new Error(`anomaly DELETE: ${res.status}`);
 }
 
+async function updatedRevision(res) {
+  const { updated, revision } = await res.json();
+  if (!updated) throw new Error('No matching anomaly was updated. Refresh and retry.');
+  return revision;
+}
+
 async function apiSilenceAnomaly(id) {
   const res = await apiFetch(`/anomaly/api/anomalies/silence?id=${encodeURIComponent(id)}`, {
     method: 'POST',
     credentials: 'same-origin',
   });
   if (!res.ok) throw new Error(`anomaly silence: ${res.status}`);
+  return updatedRevision(res);
 }
 
 async function apiUnsilenceAnomaly(id) {
@@ -46,21 +53,7 @@ async function apiUnsilenceAnomaly(id) {
     credentials: 'same-origin',
   });
   if (!res.ok) throw new Error(`anomaly unsilence: ${res.status}`);
+  return updatedRevision(res);
 }
 
-async function apiGetSilentAnomalies() {
-  const res = await apiFetch('/anomaly/api/anomalies/silent', { credentials: 'same-origin' });
-  if (!res.ok) throw new Error(`silent anomalies: ${res.status}`);
-  const data = await res.json();
-  return data.events || [];
-}
-
-export {
-  apiGetSilents,
-  apiPostSilent,
-  apiDeleteSilent,
-  apiDeleteAnomaly,
-  apiSilenceAnomaly,
-  apiUnsilenceAnomaly,
-  apiGetSilentAnomalies,
-};
+export { apiGetSilents, apiPostSilent, apiDeleteSilent, apiDeleteAnomaly, apiSilenceAnomaly, apiUnsilenceAnomaly };

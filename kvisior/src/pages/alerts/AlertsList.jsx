@@ -5,8 +5,20 @@ import { Icon } from '../../components/Icon';
 import { Pager } from '../../components/Pager';
 import { usePaged } from '../../hooks/usePaged';
 
-export function AlertsList({ visible, status, groupFilter, selected, setSelected, ackEvent, fpEvent, deleteEvent }) {
-  const { pageItems, pager } = usePaged(visible, 'anomaly', [groupFilter]);
+export function AlertsList({
+  visible,
+  status,
+  groupFilter,
+  kindFilter,
+  loadOlder,
+  loadingOlder,
+  selected,
+  setSelected,
+  ackEvent,
+  fpEvent,
+  deleteEvent,
+}) {
+  const { pageItems, pager } = usePaged(visible, 'anomaly', [groupFilter, kindFilter]);
   return (
     <div className="al-stack">
       <div className="al-list dw dw-fill" tabIndex={0} role="region" aria-label="Anomaly events">
@@ -14,9 +26,11 @@ export function AlertsList({ visible, status, groupFilter, selected, setSelected
           <div className="al-empty">
             {status === 'connecting'
               ? 'Connecting to anomaly stream…'
-              : groupFilter === 'images'
-                ? 'No digest changes in the last hour'
-                : 'No alerts match the current filter'}
+              : status === 'error'
+                ? 'Cannot refresh anomalies. Retrying…'
+                : groupFilter === 'images'
+                  ? 'No digest changes in the last hour'
+                  : 'No alerts match the current filter'}
           </div>
         )}
         {pageItems.map(ev => {
@@ -121,7 +135,12 @@ export function AlertsList({ visible, status, groupFilter, selected, setSelected
         })}
       </div>
       <div className="dw-foot">
-        <Pager {...pager} noun="events" />
+        <Pager {...pager} noun="loaded events" />
+        {loadOlder && (
+          <button type="button" className="btn btn-outline btn-sm" onClick={loadOlder} disabled={loadingOlder}>
+            {loadingOlder ? 'Loading…' : 'Load older events'}
+          </button>
+        )}
       </div>
     </div>
   );

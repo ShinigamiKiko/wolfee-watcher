@@ -32,40 +32,21 @@ func (r EvaluateResult) String() string {
 	}
 }
 
-func (s *Store) shouldUpdate(srcDep, dstDep string, flowTS time.Time) bool {
-	compareTime := flowTS
-	if compareTime.IsZero() {
-		compareTime = time.Now()
-	}
-	atLeastOneInObservation := false
-	for _, depKey := range []string{srcDep, dstDep} {
-		if depKey == "" {
-			continue
-		}
-		b := s.baselines[depKey]
-		if b == nil || b.UserLocked {
-			return false
-		}
-		if b.ObservationPeriodEnd.After(compareTime) {
-			atLeastOneInObservation = true
-		}
-	}
-	return atLeastOneInObservation
-}
-
-func (s *Store) maybeAddPeer(depKey string, p Peer, modified map[string]struct{}) {
+func (s *Store) observePeer(depKey string, p Peer, ts time.Time) EvaluateResult {
 	b := s.baselines[depKey]
-	if b == nil {
-		return
+	_, known := b.BaselinePeers[p]
+	_, forbidden := b.ForbiddenPeers[p]
+	if b.UserLocked || !b.ObservationPeriodEnd.After(ts) {
+		if !known {
+			return ResultAnomaly
+		}
+		return ResultKnown
 	}
-	if _, forbidden := b.ForbiddenPeers[p]; forbidden {
-		return
+	if !known && !forbidden {
+		b.BaselinePeers[p] = struct{}{}
+		s.markDirty(depKey)
 	}
-	if _, exists := b.BaselinePeers[p]; exists {
-		return
-	}
-	b.BaselinePeers[p] = struct{}{}
-	modified[depKey] = struct{}{}
+	return ResultObserving
 }
 
 func (s *Store) ProcessFlowUpdate(ctx context.Context, conn ConnIndicator) EvaluateResult {
@@ -78,62 +59,27 @@ func (s *Store) ProcessFlowUpdate(ctx context.Context, conn ConnIndicator) Evalu
 		}
 	}
 
-	srcDepKey := s.ensureBaseline(conn.SrcEntity)
-	dstDepKey := s.ensureBaseline(conn.DstEntity)
-	anonSrc := AnonymizeExternalDiscoveredEntity(conn.SrcEntity)
-	anonDst := AnonymizeExternalDiscoveredEntity(conn.DstEntity)
-	if !s.shouldUpdate(srcDepKey, dstDepKey, conn.FlowTS) {
-		return s.classifyLockedFlow(srcDepKey, dstDepKey, conn, anonSrc, anonDst)
+	ts := conn.FlowTS
+	if ts.IsZero() {
+		ts = time.Now()
 	}
-
-	modified := make(map[string]struct{})
-	if conn.SrcEntity.Type == EntityDeployment && srcDepKey != "" {
-		s.maybeAddPeer(srcDepKey, Peer{
-			IsIngress: false,
-			Entity:    anonDst,
-			DstPort:   conn.DstPort,
-			Protocol:  conn.Protocol,
-			CidrBlock: cidrOf(anonDst),
-		}, modified)
-	}
-	if conn.DstEntity.Type == EntityDeployment && dstDepKey != "" {
-		s.maybeAddPeer(dstDepKey, Peer{
-			IsIngress: true,
-			Entity:    anonSrc,
-			DstPort:   conn.DstPort,
-			Protocol:  conn.Protocol,
-			CidrBlock: cidrOf(anonSrc),
-		}, modified)
-	}
-	if len(modified) > 0 {
-		s.markDirty(modified)
-	}
-	return ResultObserving
-}
-
-func (s *Store) classifyLockedFlow(srcDepKey, dstDepKey string, conn ConnIndicator, anonSrc, anonDst Entity) EvaluateResult {
-	if conn.SrcEntity.Type == EntityDeployment && srcDepKey != "" {
-		if s.isUnknownLockedPeer(srcDepKey, Peer{IsIngress: false, Entity: anonDst, DstPort: conn.DstPort, Protocol: conn.Protocol, CidrBlock: cidrOf(anonDst)}) {
-			return ResultAnomaly
+	// Each workload has an independent learning period. A newly seen peer
+	// must never reopen an existing locked baseline.
+	result := ResultKnown
+	for _, ingress := range []bool{false, true} {
+		self, peer := conn.SrcEntity, conn.DstEntity
+		if ingress {
+			self, peer = peer, self
+		}
+		key := s.ensureBaseline(self, ts)
+		if key == "" {
+			continue
+		}
+		other := AnonymizeExternalDiscoveredEntity(peer)
+		r := s.observePeer(key, Peer{IsIngress: ingress, Entity: other, DstPort: conn.DstPort, Protocol: conn.Protocol, CidrBlock: cidrOf(other)}, ts)
+		if r == ResultAnomaly || (r == ResultObserving && result == ResultKnown) {
+			result = r
 		}
 	}
-	if conn.DstEntity.Type == EntityDeployment && dstDepKey != "" {
-		if s.isUnknownLockedPeer(dstDepKey, Peer{IsIngress: true, Entity: anonSrc, DstPort: conn.DstPort, Protocol: conn.Protocol, CidrBlock: cidrOf(anonSrc)}) {
-			return ResultAnomaly
-		}
-	}
-	return ResultKnown
-}
-
-func (s *Store) isUnknownLockedPeer(depKey string, p Peer) bool {
-	b := s.baselines[depKey]
-	if b == nil {
-		return false
-	}
-
-	if !b.UserLocked && b.ObservationPeriodEnd.After(time.Now()) {
-		return false
-	}
-	_, known := b.BaselinePeers[p]
-	return !known
+	return result
 }

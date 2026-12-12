@@ -92,6 +92,7 @@ var Grants = map[string][]TableGrant{
 		{"integrations", "SELECT, INSERT, UPDATE, DELETE"},
 		{"network_baselines", "SELECT, INSERT, UPDATE"},
 		{"anomaly_events", "SELECT, INSERT, UPDATE, DELETE"},
+		{"anomaly_group_receipts", "SELECT, INSERT"},
 		{"anomaly_silents", "SELECT, INSERT, UPDATE, DELETE"},
 		{"honeypots", "SELECT"},
 	},

@@ -1,5 +1,6 @@
-import { apiFetch } from '../../data/cluster';
-import { useState, useEffect, useCallback, useRef } from 'react';
+import { useBridge } from '../../context/BridgeContext';
+import { isBlockedEvent, networkEvents } from './networkEvents.mjs';
+import { useState, useEffect, useCallback, useRef, useMemo } from 'react';
 import { useSensor } from '../../context/SensorContext';
 import { normalizePolicies, buildGraph } from './policyModel';
 import { NodeSidebar, EdgeSidebar, AllPoliciesPanel } from './NetworkPolicySidebar';
@@ -18,13 +19,14 @@ export function NetworkRuntime() {
 
   const [tab, setTab] = useState('graph');
   const [policies, setPolicies] = useState([]);
-  const [anomalies, setAnomalies] = useState([]);
+  const { anomalyFeed, anomalyEvents } = useBridge();
+  const anomalies = useMemo(() => networkEvents(anomalyEvents).reverse(), [anomalyEvents]);
   const [graph, setGraph] = useState({ nodes: [], edges: [], byId: {} });
   const [selected, setSelected] = useState(null);
   const [nsFilter, setNsFilter] = useState('all');
   const [namespaces, setNamespaces] = useState([]);
   const [loading, setLoading] = useState(true);
-  const [error, setError] = useState(null);
+  const error = anomalyFeed.status === 'error' ? 'Cannot refresh network events' : null;
   const [showAllPolicies, setShowAllPolicies] = useState(false);
   const [showCreatePolicy, setShowCreatePolicy] = useState(false);
   const [selectedPol, setSelectedPol] = useState(null);
@@ -74,43 +76,7 @@ export function NetworkRuntime() {
     return () => clearTimeout(t);
   }, []);
 
-  const load = useCallback(async () => {
-    setError(null);
-    try {
-      const res = await apiFetch('/anomaly/api/anomalies?latest=200', { credentials: 'same-origin' }).catch(() => null);
-      const anom = res?.ok ? await res.json() : { events: [] };
-      setAnomalies(anom.events || []);
-    } catch (e) {
-      setError(e.message);
-    }
-  }, []);
-
-  useEffect(() => {
-    let lastID = '0';
-    const poll = async () => {
-      try {
-        const res = await apiFetch(
-          lastID === '0' ? '/anomaly/api/anomalies?latest=200' : `/anomaly/api/anomalies?since=${lastID}&limit=100`,
-          { credentials: 'same-origin' },
-        );
-        if (!res.ok) return;
-        const data = await res.json();
-        const evs = data.events || [];
-        if (evs.length > 0) {
-          lastID = evs[evs.length - 1].id || lastID;
-          setAnomalies(prev => {
-            const ids = new Set(prev.map(x => x.id));
-            const fresh = evs.filter(e => e.id && !ids.has(e.id));
-            if (!fresh.length) return prev;
-            return [...fresh, ...prev].slice(0, 500);
-          });
-        }
-      } catch {}
-    };
-    poll();
-    const t = setInterval(poll, 8_000);
-    return () => clearInterval(t);
-  }, []);
+  const load = anomalyFeed.reload;
 
   const onBgDown = e => {
     if (e.target.closest('.np-node')) return;
@@ -149,17 +115,23 @@ export function NetworkRuntime() {
         _type: 'node',
         node,
         connEdges: graph.edges.filter(e => e.src === node.id || e.dst === node.id),
-        nodeEvents: anomalies.filter(ev => ev.src_deployment === node.label || ev.src_deployment === node.policy?.name),
+        nodeEvents: anomalies.filter(
+          ev =>
+            ev.src_namespace === node.ns &&
+            (ev.src_deployment === node.label || ev.src_deployment === node.policy?.name),
+        ),
       });
   };
 
   const visNodes = nsFilter === 'all' ? graph.nodes : graph.nodes.filter(n => n.ns === nsFilter);
   const visIds = new Set(visNodes.map(n => n.id));
   const visEdges = graph.edges.filter(e => visIds.has(e.src) && visIds.has(e.dst));
-  const alertedDeps = new Set(anomalies.map(ev => ev.src_deployment).filter(Boolean));
+  const alertedDeps = new Set(
+    anomalies.filter(ev => ev.src_deployment).map(ev => ev.src_namespace + '/' + ev.src_deployment),
+  );
 
-  const anomalyCount = anomalies.filter(e => e.kind !== 'blocked').length;
-  const blockedCount = anomalies.filter(e => e.kind === 'blocked').length;
+  const blockedCount = anomalies.filter(isBlockedEvent).length;
+  const anomalyCount = anomalies.length - blockedCount;
 
   return (
     <div className="net-page">
@@ -267,14 +239,14 @@ export function NetworkRuntime() {
                 {visNodes.map(node => (
                   <div
                     key={node.id}
-                    className={`np-node${selected?._type === 'node' && selected.node.id === node.id ? ' np-node--selected' : ''}${alertedDeps.has(node.label) ? ' np-node--alert' : ''}`}
+                    className={`np-node${selected?._type === 'node' && selected.node.id === node.id ? ' np-node--selected' : ''}${alertedDeps.has(node.ns + '/' + node.label) ? ' np-node--alert' : ''}`}
                     style={{ left: node.x, top: node.y }}
                     onMouseDown={e => onNodeMouseDown(e, node)}
                     onMouseUp={e => onNodeMouseUp(e, node)}
                   >
                     <div className="np-node-name">{node.label}</div>
                     <div className="np-node-sub">{node.svcInfo ? node.svcInfo.ip : node.ns}</div>
-                    {alertedDeps.has(node.label) && <div className="np-node-alert-dot" />}
+                    {alertedDeps.has(node.ns + '/' + node.label) && <div className="np-node-alert-dot" />}
                   </div>
                 ))}
               </div>

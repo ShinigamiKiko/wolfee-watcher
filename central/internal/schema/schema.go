@@ -1,6 +1,6 @@
 package schema
 
-const Version = "0030-forensic-container-summary"
+const Version = "0031-anomaly-delivery"
 
 var DDL = []string{
 	`CREATE TABLE IF NOT EXISTS schema_migrations (

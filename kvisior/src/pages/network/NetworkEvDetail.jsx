@@ -1,3 +1,4 @@
+import { isBlockedEvent } from './networkEvents.mjs';
 import { Icon } from '../../components/Icon';
 export function EvDetail({ ev }) {
   if (!ev)
@@ -7,7 +8,7 @@ export function EvDetail({ ev }) {
         <span>Click an event to inspect</span>
       </div>
     );
-  const isBlocked = ev.kind === 'blocked' || ev.kind === 'policy_blocked' || ev.action === 'deny';
+  const isBlocked = isBlockedEvent(ev);
   const typeTone = isBlocked ? 't-danger' : 't-warning';
   const isInternal = ip => ip?.startsWith('10.') || ip?.startsWith('172.') || ip?.startsWith('192.168.');
   return (

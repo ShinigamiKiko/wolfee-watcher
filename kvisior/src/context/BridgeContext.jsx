@@ -2,6 +2,7 @@ import { apiFetch, sseUrl } from '../data/cluster';
 import { createContext, useContext, useState, useEffect, useRef, useCallback, useMemo } from 'react';
 import { fetchStats, fetchComponents, fetchK8sMetrics, fetchKafkaStats } from '../data/bridge';
 import { reconcileRules } from '../data/syscalls';
+import { useAnomalyFeed } from './useAnomalyFeed';
 import { useApp } from './AppContext';
 
 const BridgeCtx = createContext(null);
@@ -27,7 +28,6 @@ async function fetchPaged(url, pick) {
   return out;
 }
 
-const eventKey = e => String(e.forensicGroup ?? e.event_id ?? e.id ?? e.ts ?? '');
 function normalizeTraceeEvent(data) {
   const parsed = data.ts ? new Date(data.ts) : null;
   return {
@@ -56,7 +56,8 @@ export function BridgeProvider({ children }) {
   const [violations, setViolations] = useState([]);
   const [auditEvents, setAuditEvents] = useState([]);
   const [auditViolations, setAuditViolations] = useState([]);
-  const [anomalyEvents, setAnomalyEvents] = useState([]);
+  const anomalyFeed = useAnomalyFeed();
+  const { events: anomalyEvents, publish: publishAnomaly } = anomalyFeed;
   const [honeypotEvents, setHoneypotEvents] = useState([]);
   const [snapshot, setSnapshot] = useState(null);
   const [stats, setStats] = useState(null);
@@ -261,20 +262,12 @@ export function BridgeProvider({ children }) {
             setSnapshot(data);
             break;
 
-          case 'anomaly_event': {
-            setAnomalyEvents(prev => {
-              const key = eventKey(data);
-              const index = key ? prev.findIndex(e => eventKey(e) === key) : -1;
-              if (index >= 0) {
-                if ((data.occurrences || 1) <= (prev[index].occurrences || 1)) return prev;
-                const updated = prev.slice();
-                updated[index] = data;
-                return updated;
-              }
-              return [...prev, data].slice(-HISTORY_CAP);
-            });
+          case 'anomaly_event':
+            publishAnomaly(data);
             break;
-          }
+          case 'anomaly_silenced':
+            publishAnomaly(data, true);
+            break;
 
           case 'honeypot_event': {
             setHoneypotEvents(prev => {
@@ -306,7 +299,7 @@ export function BridgeProvider({ children }) {
       clearTimeout(flushTimerRef.current);
       flushTimerRef.current = null;
     };
-  }, []);
+  }, [publishAnomaly, queueTraceeEvent, toast]);
 
   useEffect(() => {
     const handler = () => setRulesVersion(v => v + 1);
@@ -396,30 +389,6 @@ export function BridgeProvider({ children }) {
             if (v._fp && seen.has(v._fp)) continue;
             if (v._fp) seen.add(v._fp);
             merged.push(v);
-          }
-          return merged.slice(-HISTORY_CAP);
-        });
-      })
-      .catch(() => {});
-    return () => {
-      alive = false;
-    };
-  }, []);
-
-  useEffect(() => {
-    let alive = true;
-    apiFetch('/anomaly/api/anomalies?latest=200', { credentials: 'same-origin' })
-      .then(async r => (r.ok ? (await r.json()).events || [] : []))
-      .then(rows => {
-        if (!alive) return;
-        setAnomalyEvents(prev => {
-          const seen = new Set(prev.map(eventKey).filter(Boolean));
-          const merged = [...prev];
-          for (const e of rows) {
-            const key = eventKey(e);
-            if (key && seen.has(key)) continue;
-            if (key) seen.add(key);
-            merged.push(e);
           }
           return merged.slice(-HISTORY_CAP);
         });
@@ -656,6 +625,7 @@ export function BridgeProvider({ children }) {
       auditHits,
       auditEvents,
       anomalyEvents,
+      anomalyFeed,
       honeypotEvents,
       getMatchedRules,
       seenNamespaces,
@@ -687,6 +657,7 @@ export function BridgeProvider({ children }) {
       auditHits,
       auditEvents,
       anomalyEvents,
+      anomalyFeed,
       honeypotEvents,
       getMatchedRules,
       seenNamespaces,

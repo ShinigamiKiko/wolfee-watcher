@@ -7,11 +7,11 @@ import (
 	"errors"
 	"fmt"
 	"strconv"
-	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/twmb/franz-go/pkg/kgo"
+	"github.com/wolfee-watcher/anomaly-detector/internal/history"
 	alertspkg "github.com/wolfee-watcher/pkg/alerts"
 	"github.com/wolfee-watcher/pkg/alerts/runtimewire"
 )
@@ -20,24 +20,75 @@ func (a *AnomalyEvent) groupable() bool {
 	return a.Kind == KindUnexpectedBinary || a.Kind == KindUnexpectedListen
 }
 
+func (a *AnomalyEvent) eventTime(r *kgo.Record) time.Time {
+	if !a.Ts.IsZero() {
+		return a.Ts.UTC()
+	}
+	return r.Timestamp.UTC()
+}
+
+// The same call may arrive at a new Kafka position after an unacknowledged
+// publish. The source hash identifies the call, the kind identifies its result.
+func (a *AnomalyEvent) receipt(r *kgo.Record) [32]byte {
+	if a.SourceID != "" {
+		return sha256.Sum256([]byte("event\x00" + string(a.Kind) + "\x00" + a.SourceID))
+	}
+	return sha256.Sum256([]byte(fmt.Sprintf("offset:%s:%d:%s:%s", r.Topic, r.Partition, runtimewire.OffsetID(r), a.Kind)))
+}
+
 // accept4 reports the peer port. Its ephemeral value changes on reconnect.
 func (a *AnomalyEvent) groupID(r *kgo.Record) string {
-	components := []string{r.Topic, strconv.Itoa(int(r.Partition)), r.Timestamp.UTC().Truncate(time.Hour).Format(time.RFC3339),
-		a.PolicyID, string(a.Kind), a.SrcNode, a.SrcNamespace, a.PodUID, a.SrcPod, a.ContainerID, a.SrcContainer, a.SrcProcess, a.Parent, a.contextSignature, a.Syscall, a.Detail, a.DstIP, a.Protocol}
+	components := []string{r.Topic, a.eventTime(r).Truncate(time.Hour).Format(time.RFC3339),
+		a.PolicyID, string(a.Kind), a.SrcNode, a.SrcNamespace, a.PodUID, a.SrcPod, a.ContainerID, a.SrcContainer, a.SrcProcess, a.Parent, a.contextSignature, a.Syscall, a.Detail, a.DstIP, a.Protocol, a.SrcUID}
 	encoded, _ := json.Marshal(components)
-	return fmt.Sprintf("group:%x", sha256.Sum256(encoded))
+	return fmt.Sprintf("g2:%x", sha256.Sum256(encoded))
 }
 
 type liveGroup struct {
 	event   AnomalyEvent
-	offset  int64
-	member  int
 	touched time.Time
 }
 
-// Called serially by the Kafka consumer. New groups after expiry or a restart
-// start a fresh snapshot; source ID keeps these independent in the UI.
+// Live-only results are deliberately volatile. Bound exact replay tracking
+// independently of the number of source records in each group.
+const liveReceiptLimit = 131072
+const liveGroupLimit = 8192
+
+type occurrenceCache struct {
+	seen map[[32]byte]struct{}
+	fifo [][32]byte
+	next int
+}
+
+func (cache *occurrenceCache) add(key [32]byte) bool {
+	if cache.seen == nil {
+		cache.seen = make(map[[32]byte]struct{})
+	}
+	if _, exists := cache.seen[key]; exists {
+		return false
+	}
+	if len(cache.fifo) < liveReceiptLimit {
+		cache.fifo = append(cache.fifo, key)
+	} else {
+		delete(cache.seen, cache.fifo[cache.next])
+		cache.fifo[cache.next] = key
+		cache.next = (cache.next + 1) % liveReceiptLimit
+	}
+	cache.seen[key] = struct{}{}
+	return true
+}
+
 func (c *Consumer) liveOccurrence(a *AnomalyEvent, r *kgo.Record) bool {
+	receipt := a.receipt(r)
+	if !c.liveReceipts.add(receipt) {
+		return false
+	}
+	if a.SourceID != "" {
+		a.ID = fmt.Sprintf("live:%x", receipt)
+	}
+	if !a.groupable() {
+		return true
+	}
 	now := time.Now()
 	if c.liveGroups == nil {
 		c.liveGroups = make(map[string]liveGroup)
@@ -51,64 +102,78 @@ func (c *Consumer) liveOccurrence(a *AnomalyEvent, r *kgo.Record) bool {
 		c.liveSweep = now.Add(time.Minute)
 	}
 	key := a.groupID(r)
-	_, memberText, _ := strings.Cut(runtimewire.OffsetID(r), ".")
-	member, _ := strconv.Atoi(memberText)
 	g, ok := c.liveGroups[key]
-	if ok && (g.offset > r.Offset || (g.offset == r.Offset && g.member >= member)) {
-		return false
-	}
+	stamp := a.eventTime(r)
 	if !ok {
+		if len(c.liveGroups) >= liveGroupLimit {
+			// Keep serving all new detections even under high cardinality.
+			for k := range c.liveGroups {
+				delete(c.liveGroups, k)
+				break
+			}
+		}
 		g.event = *a
-		g.event.Ts = r.Timestamp.UTC()
+		g.event.SourceID = ""
+		g.event.contextSignature = ""
+		g.event.Ts = stamp
 	}
-	ts := r.Timestamp.UTC()
-	if g.event.LastSeen == nil || ts.After(*g.event.LastSeen) {
-		g.event.LastSeen = &ts
+	if stamp.Before(g.event.Ts) {
+		g.event.Ts = stamp
+	}
+	if g.event.LastSeen == nil || stamp.After(*g.event.LastSeen) {
+		g.event.LastSeen = &stamp
 	}
 	g.event.Occurrences++
-	g.offset, g.member, g.touched = r.Offset, member, now
+	g.touched = now
 	c.liveGroups[key] = g
 	*a = g.event
 	return true
 }
 
-func (c *Consumer) emitGrouped(ctx context.Context, a *AnomalyEvent, r *kgo.Record) error {
+func (c *Consumer) emitGrouped(ctx context.Context, a *AnomalyEvent, r *kgo.Record) (bool, error) {
 	cluster := c.cluster
 	group := a.groupID(r)
 	pos := runtimewire.OffsetID(r)
 	single := fmt.Sprintf("%s:%d:%s:%s", r.Topic, r.Partition, pos, a.Kind)
 	sample := *a
-	sample.Ts = r.Timestamp.UTC()
+	sample.Ts = a.eventTime(r)
 	sample.Occurrences = 1
 	stamp := sample.Ts
 	sample.LastSeen = &stamp
 	data, err := json.Marshal(sample)
 	if err != nil {
-		return err
+		return false, err
 	}
+	receipt := a.receipt(r)
 	var update []byte
 	var alert alertspkg.AlertLog
-	err = pgx.BeginFunc(ctx, c.pool, func(tx pgx.Tx) error {
-		var id int64
+	changed := false
+	err = history.Write(ctx, c.pool, cluster, func(tx pgx.Tx) error {
+		var id, revision int64
 		var stored []byte
 		var silenced bool
-		// Kafka records and packed members arrive in order within one partition.
-		// Compare integer components (100.10 follows 100.9) so retries do not count twice.
-		err := tx.QueryRow(ctx, `INSERT INTO anomaly_events(cluster_id,ts,kind,data,ext_id)
- SELECT $1,$2,$3, $4::jsonb || jsonb_build_object('position',$5::text),$6
- WHERE NOT EXISTS (SELECT 1 FROM anomaly_events WHERE cluster_id=$1 AND ext_id=$7)
- ON CONFLICT(cluster_id,ext_id) DO UPDATE SET data=anomaly_events.data || jsonb_build_object(
+		// The deferred FK lets us claim the source receipt and update the
+		// group in one transaction. Deleting a group retires all its receipts.
+		err := tx.QueryRow(ctx, `WITH accepted AS (
+ INSERT INTO anomaly_group_receipts(cluster_id,receipt,group_id)
+ SELECT $1,$5,$6 WHERE NOT EXISTS (SELECT 1 FROM anomaly_events WHERE cluster_id=$1 AND ext_id=$7)
+ ON CONFLICT(cluster_id,receipt) DO NOTHING RETURNING 1)
+ INSERT INTO anomaly_events(cluster_id,ts,kind,data,ext_id)
+ SELECT $1,$2,$3,$4::jsonb,$6 FROM accepted
+ ON CONFLICT(cluster_id,ext_id) DO UPDATE SET
+ revision=EXCLUDED.id, ts=GREATEST(anomaly_events.ts,EXCLUDED.ts),
+ data=anomaly_events.data || jsonb_build_object(
  'occurrences',(anomaly_events.data->>'occurrences')::bigint+1,
- 'last_seen',greatest((anomaly_events.data->>'last_seen')::timestamptz,EXCLUDED.ts),
- 'position',$5::text)
- WHERE string_to_array(anomaly_events.data->>'position','.')::bigint[] < string_to_array($5,'.')::bigint[]
- RETURNING id,data,silenced_at IS NOT NULL`, cluster, sample.Ts, string(a.Kind), data, pos, group, single).Scan(&id, &stored, &silenced)
+ 'ts',LEAST((anomaly_events.data->>'ts')::timestamptz, EXCLUDED.ts),
+ 'last_seen',GREATEST(anomaly_events.ts,EXCLUDED.ts))
+ RETURNING id,coalesce(revision,id),data,silenced_at IS NOT NULL`, cluster, stamp, string(a.Kind), data, receipt[:], group, single).Scan(&id, &revision, &stored, &silenced)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil
 		}
 		if err != nil {
 			return err
 		}
+		changed = true
 		if silenced {
 			return nil
 		}
@@ -116,6 +181,7 @@ func (c *Consumer) emitGrouped(ctx context.Context, a *AnomalyEvent, r *kgo.Reco
 			return err
 		}
 		sample.ID = strconv.FormatInt(id, 10)
+		sample.Revision = strconv.FormatInt(revision, 10)
 		update, err = json.Marshal(sample)
 		if err != nil {
 			return err
@@ -130,7 +196,7 @@ func (c *Consumer) emitGrouped(ctx context.Context, a *AnomalyEvent, r *kgo.Reco
 		return insertAlert(ctx, tx, cluster, group, &alert)
 	})
 	if err != nil {
-		return err
+		return false, err
 	}
 	if alert.Data != nil {
 		c.fwd.Send(alert)
@@ -138,5 +204,5 @@ func (c *Consumer) emitGrouped(ctx context.Context, a *AnomalyEvent, r *kgo.Reco
 	if update != nil {
 		c.bcast.Broadcast(update)
 	}
-	return nil
+	return changed, nil
 }

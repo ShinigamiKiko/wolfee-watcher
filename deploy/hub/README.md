@@ -34,6 +34,16 @@ Only executions and policy-selected runtime events enter PostgreSQL. An invalid 
 
 Watch keeps up to 500 calls per pod instance and selected event type, with a 64 MiB payload budget per cluster. On restart it replays at most the last 24 hours within the active selection, 5,000 Kafka records per partition by default (`KVISIOR_WATCH_REPLAY_RECORDS`), 32 MiB expanded data and 45 seconds. The UI flags incomplete history. Clear uses pod UID and falls back to container ID for events with no UID. A cutoff in the watch settings keeps cleared calls out of subsequent replays.
 
+## Anomaly delivery
+
+Run schema migration `0031-anomaly-delivery` before updating the external hub. The embedded detector reads each cluster's Tracee topic through its Kafka edge as group `anomaly-v1`. Its working profile is saved in `network_baselines`. Existing Deployment profiles keep their keys. StatefulSets, DaemonSets, Jobs and standalone pods use distinct owner or pod identities and learn for 24 hours when first seen under a new key.
+
+A detection appears live in the UI. A matching enabled runtime policy also saves the event and alert in one database transaction. Live-only detections have bounded in-memory grouping and no retrievable history after a disconnect. The UI catches up on saved changes by revision and pages older rows by ID. Review inactive legacy ACK patterns in Silent and acknowledge the narrower matches as needed.
+
+Unexpected binaries and listeners group by source hour and context. Each saved occurrence has a digest in `anomaly_group_receipts` that expires with its parent group. Replays use the source event ID and detection kind, falling back to Kafka coordinates for older producers. The detector commits a batch only after required writes, quarantine acknowledgements and a successful profile flush. The default quarantine topic is the source topic with `-quarantine` appended. A crash between quarantine acknowledgement and source commit can repeat a quarantine entry. Its headers include the source partition, offset and packed member.
+
+Compare `anomaly_ready` and `anomaly_total` on the hub's `/health`. Check the per-cluster `/anomaly/api/stats` delivery object or the `anomaly-detector/consumer` heartbeat for processing progress, retries, quarantine counts and commit time. Counters start over with the process. Empty fetch responses count as healthy. A blocked delivery or absent fetch responses for 60 seconds fail readiness. Compare the consumer group lag with Kafka retention when diagnosing an outage.
+
 ## On-demand Kubernetes audit journal
 
 The Kubernetes audit log tab reads the selected control-plane node through the authenticated federation edge. The default window is 24 hours. Select 7 days or All available to include older files. The file selector jumps to an archive. Numbered pages share a snapshot of the retained files. The reader indexes offsets and time bounds in memory, then loads the requested 50, 100 or 150 events across file boundaries. Refresh opens a new snapshot. If a file expires, refresh the journal.

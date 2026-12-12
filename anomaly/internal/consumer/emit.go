@@ -5,28 +5,37 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/wolfee-watcher/pkg/alerts/runtimewire"
 	"log/slog"
 	"strconv"
 	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/twmb/franz-go/pkg/kgo"
+	"github.com/wolfee-watcher/anomaly-detector/internal/history"
 	alertspkg "github.com/wolfee-watcher/pkg/alerts"
+	"github.com/wolfee-watcher/pkg/alerts/runtimewire"
 )
 
-func (c *Consumer) emit(ctx context.Context, event *AnomalyEvent, r *kgo.Record) error {
+func (c *Consumer) emit(ctx context.Context, event *AnomalyEvent, r *kgo.Record) (bool, error) {
 	// Each evaluator emits at most one event of a given kind per source record.
 	prefix := fmt.Sprintf("%d:%s:", r.Partition, runtimewire.OffsetID(r))
-	extID := r.Topic + ":" + prefix + string(event.Kind)
+	transportID := r.Topic + ":" + prefix + string(event.Kind)
+	extID := transportID
+	if event.SourceID != "" {
+		extID = fmt.Sprintf("event:%x", event.receipt(r))
+	}
 	cluster := c.cluster
 	var alert alertspkg.AlertLog
-	err := pgx.BeginFunc(ctx, c.pool, func(tx pgx.Tx) error {
+	changed := false
+	err := history.Write(ctx, c.pool, cluster, func(tx pgx.Tx) error {
 		a := *event
 		var id int64
 		// The old single-topic consumer produced at most four results per record.
 		// Match their kind as well as their offset before adopting a positional ID.
 		legacyIDs := []string{prefix + "0", prefix + "1", prefix + "2", prefix + "3"}
+		if transportID != extID {
+			legacyIDs = append(legacyIDs, transportID)
+		}
 		var original []byte
 		err := tx.QueryRow(ctx, `SELECT id, data FROM anomaly_events
     WHERE cluster_id=$1 AND ext_id=ANY($2) AND kind=$3
@@ -66,7 +75,9 @@ func (c *Consumer) emit(ctx context.Context, event *AnomalyEvent, r *kgo.Record)
 		default:
 			return err
 		}
+		changed = true
 		a.ID = strconv.FormatInt(id, 10)
+		a.Revision = a.ID
 		alert, err = makeAlert(&a)
 		if err != nil {
 			return err
@@ -74,14 +85,14 @@ func (c *Consumer) emit(ctx context.Context, event *AnomalyEvent, r *kgo.Record)
 		return insertAlert(ctx, tx, cluster, extID, &alert)
 	})
 	if err != nil {
-		return err
+		return false, err
 	}
 	if alert.Data != nil {
 		slog.Warn("anomaly_detected", "kind", alert.RuleName, "target", alert.Target)
 		c.fwd.Send(alert)
 		c.bcast.Broadcast(alert.Data)
 	}
-	return nil
+	return changed, nil
 }
 
 func insertAlert(ctx context.Context, tx pgx.Tx, cluster, extID string, alert *alertspkg.AlertLog) error {
@@ -138,7 +149,7 @@ func (a *AnomalyEvent) dedupExtra() string {
 	switch a.Kind {
 	case KindUnexpectedBinary, KindBinaryTampering:
 		return a.Detail
-	case KindSuspiciousBind, KindSuspiciousPort, KindUnexpectedListen:
+	case KindSuspiciousBind, KindSuspiciousPort, KindUnexpectedListen, KindUnauthorizedFlow, KindPolicyBlocked, KindHoneypotProbe:
 		return strconv.FormatUint(uint64(a.DstPort), 10)
 	default:
 		return ""
@@ -146,33 +157,44 @@ func (a *AnomalyEvent) dedupExtra() string {
 }
 
 func (c *Consumer) dedupKey(a *AnomalyEvent) string {
-	key := a.PolicyID + "/" + a.SrcNamespace + "/" + a.SrcPod + "/" + a.SrcProcess + "/" + a.Syscall + "/" + string(a.Kind)
-	if a.DstIP != "" {
-		key += "/" + a.DstIP
-	}
-	if extra := a.dedupExtra(); extra != "" {
-		key += "/" + extra
-	}
-	return key
+	// Length-safe encoding avoids collisions between commands and paths.
+	key, _ := json.Marshal([]string{a.PolicyID, a.SrcNamespace, a.SrcPod, a.PodUID, a.ContainerID, a.SrcContainer, a.SrcProcess, a.Syscall, string(a.Kind), a.DstIP, a.Protocol, a.dedupExtra()})
+	return string(key)
 }
 
 func (c *Consumer) isDuplicate(a *AnomalyEvent) bool {
 	key := c.dedupKey(a)
-	now := time.Now()
+	t := a.Ts
+	if t.IsZero() {
+		t = time.Now()
+	}
 	c.dedupMu.Lock()
 	defer c.dedupMu.Unlock()
-	for k, t := range c.dedupSeen {
-		if now.Sub(t) > dedupWindow {
-			delete(c.dedupSeen, k)
-		}
-	}
 	last, ok := c.dedupSeen[key]
-	return ok && now.Sub(last) < dedupWindow
+	return ok && t.Sub(last).Abs() < dedupWindow
 }
 
 func (c *Consumer) markEmitted(a *AnomalyEvent) {
 	key := c.dedupKey(a)
+	t := a.Ts
+	if t.IsZero() {
+		t = time.Now()
+	}
 	c.dedupMu.Lock()
-	c.dedupSeen[key] = time.Now()
-	c.dedupMu.Unlock()
+	defer c.dedupMu.Unlock()
+	// Expire old keys in batches; avoid a full scan for each call.
+	if len(c.dedupSeen) >= 32768 {
+		for k, at := range c.dedupSeen {
+			if t.Sub(at) > dedupWindow {
+				delete(c.dedupSeen, k)
+			}
+		}
+		for k := range c.dedupSeen {
+			if len(c.dedupSeen) < 30000 {
+				break
+			}
+			delete(c.dedupSeen, k)
+		}
+	}
+	c.dedupSeen[key] = t
 }

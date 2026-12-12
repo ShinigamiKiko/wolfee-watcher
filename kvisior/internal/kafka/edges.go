@@ -162,7 +162,9 @@ func RunEdges(ctx context.Context, path string, pub hub.Publisher, st *store.Sto
 				readerKeys[edge.Cluster] = string(key)
 			}
 			meta := &rest.Config{Host: edge.MetadataURL, TLSClientConfig: rest.TLSClientConfig{CAFile: edge.CA, CertFile: edge.Cert, KeyFile: edge.Key, ServerName: edge.ServerName}}
-			detectors[edge.Cluster], err = engine.Start(ctx, edge.Cluster, seeds, edge.Topic, dial, meta, pool)
+			detectors[edge.Cluster], err = engine.Start(ctx, edge.Cluster, seeds, edge.Topic, dial, meta, pool, func(kind string, data []byte) {
+				pub.Publish(hub.Event{Cluster: edge.Cluster, Type: kind, Data: data})
+			})
 			if err != nil {
 				break
 			}

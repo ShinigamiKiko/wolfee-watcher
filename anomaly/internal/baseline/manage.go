@@ -3,31 +3,27 @@ package baseline
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"log/slog"
+	"maps"
 	"strings"
 	"time"
 )
 
-func (s *Store) LockBaseline(ns, depName string) {
-	s.mutateBaseline(ns, depName, func(b *BaselineInfo) {
-		b.UserLocked = true
-	})
-}
-
-func (s *Store) mutateBaseline(ns, depName string, fn func(*BaselineInfo)) {
+func (s *Store) LockBaseline(ns, depName string) bool {
 	s.mu.Lock()
+	defer s.mu.Unlock()
 	key := ns + "/" + depName
 	b := s.baselines[key]
 	if b == nil {
-		s.mu.Unlock()
-		return
+		return false
 	}
-	fn(b)
-	s.mu.Unlock()
-	s.markDirty(map[string]struct{}{key: {}})
+	b.UserLocked = true
+	s.markDirty(key)
+	return true
 }
 
-func (s *Store) ensureBaseline(e Entity) string {
+func (s *Store) ensureBaseline(e Entity, at time.Time) string {
 	if e.Type != EntityDeployment {
 		return ""
 	}
@@ -42,29 +38,15 @@ func (s *Store) ensureBaseline(e Entity) string {
 			Namespace:            ns,
 			DeploymentID:         key,
 			DeploymentName:       e.Name,
-			ObservationPeriodEnd: time.Now().Add(s.observationPeriod),
+			ObservationPeriodEnd: at.Add(s.observationPeriod),
 			BaselinePeers:        make(map[Peer]struct{}),
 			ForbiddenPeers:       make(map[Peer]struct{}),
 			BaselineBinaries:     make(map[string]struct{}),
 		}
+		s.markDirty(key)
 		slog.Info("baseline_created", "component", "anomaly-detector/baseline", "key", key, "observe_until", s.baselines[key].ObservationPeriodEnd.Format(time.RFC3339))
 	}
 	return key
-}
-
-func (s *Store) persistModified(ctx context.Context, keys map[string]struct{}) map[string]struct{} {
-	failed := make(map[string]struct{})
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	for key := range keys {
-		if b := s.baselines[key]; b != nil {
-			if err := s.persistOne(ctx, key, b); err != nil {
-				slog.Error("baseline_persist_failed", "key", key, "error", err)
-				failed[key] = struct{}{}
-			}
-		}
-	}
-	return failed
 }
 
 func (s *Store) persistOne(ctx context.Context, key string, b *BaselineInfo) error {
@@ -104,15 +86,16 @@ updated_at             = NOW()`,
 	return err
 }
 
-func (s *Store) markDirty(keys map[string]struct{}) {
-	if s.pool == nil || len(keys) == 0 {
+// Called under s.mu together with the mutation, so a flush cannot miss it.
+func (s *Store) markDirty(key string) {
+	if s.pool == nil {
 		return
 	}
-	s.dirtyMu.Lock()
-	for k := range keys {
-		s.dirty[k] = struct{}{}
-	}
-	s.dirtyMu.Unlock()
+	s.dirty[key] = struct{}{}
+	s.scheduleFlush()
+}
+
+func (s *Store) scheduleFlush() {
 	select {
 	case s.notify <- struct{}{}:
 	default:
@@ -145,13 +128,59 @@ func (s *Store) persistLoop() {
 }
 
 func (s *Store) flushDirty(ctx context.Context) {
-	s.dirtyMu.Lock()
-	if len(s.dirty) == 0 {
-		s.dirtyMu.Unlock()
-		return
+	if err := s.Flush(ctx); err != nil {
+		slog.Error("baseline_persist_failed", "cluster", s.Cluster, "error", err)
 	}
+}
+
+// Flush is the Kafka commit barrier. Wait for any in-flight background write,
+// then persist all changes preceding this call. Mutations during SQL get their
+// own dirty entry and cannot be cleared by a previous snapshot.
+func (s *Store) Flush(ctx context.Context) error {
+	if s.pool == nil {
+		return nil
+	}
+	return s.flush(ctx, s.persistOne)
+}
+
+func (s *Store) flush(ctx context.Context, write func(context.Context, string, *BaselineInfo) error) error {
+	select {
+	case s.flushGate <- struct{}{}:
+		defer func() { <-s.flushGate }()
+	case <-ctx.Done():
+		s.scheduleFlush()
+		return ctx.Err()
+	}
+	s.mu.Lock()
 	keys := s.dirty
 	s.dirty = make(map[string]struct{})
-	s.dirtyMu.Unlock()
-	s.markDirty(s.persistModified(ctx, keys))
+	s.mu.Unlock()
+
+	var firstErr error
+	for key := range keys {
+		if ctx.Err() != nil {
+			firstErr = ctx.Err()
+			break
+		}
+		s.mu.Lock()
+		b := *s.baselines[key]
+		b.BaselinePeers = maps.Clone(b.BaselinePeers)
+		b.ForbiddenPeers = maps.Clone(b.ForbiddenPeers)
+		b.BaselineBinaries = maps.Clone(b.BaselineBinaries)
+		s.mu.Unlock()
+		if err := write(ctx, key, &b); err != nil {
+			if firstErr == nil {
+				firstErr = fmt.Errorf("persist %s: %w", key, err)
+			}
+			continue
+		}
+		delete(keys, key)
+	}
+	if len(keys) != 0 {
+		s.mu.Lock()
+		maps.Copy(s.dirty, keys)
+		s.mu.Unlock()
+		s.scheduleFlush()
+	}
+	return firstErr
 }

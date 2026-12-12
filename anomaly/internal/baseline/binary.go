@@ -10,7 +10,10 @@ func (s *Store) ProcessExecUpdate(ns, depName, binary string, execTS time.Time) 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	key := s.ensureBaseline(Entity{ID: ns + "/" + depName, Type: EntityDeployment, Name: depName})
+	if execTS.IsZero() {
+		execTS = time.Now()
+	}
+	key := s.ensureBaseline(Entity{ID: ns + "/" + depName, Type: EntityDeployment, Name: depName}, execTS)
 	if key == "" {
 		return ResultKnown
 	}
@@ -19,16 +22,12 @@ func (s *Store) ProcessExecUpdate(ns, depName, binary string, execTS time.Time) 
 		b.BaselineBinaries = make(map[string]struct{})
 	}
 
-	compareTime := execTS
-	if compareTime.IsZero() {
-		compareTime = time.Now()
-	}
-	locked := b.UserLocked || !b.ObservationPeriodEnd.After(compareTime)
+	locked := b.UserLocked || !b.ObservationPeriodEnd.After(execTS)
 
 	if !locked {
 		if _, exists := b.BaselineBinaries[binary]; !exists {
 			b.BaselineBinaries[binary] = struct{}{}
-			s.markDirty(map[string]struct{}{key: {}})
+			s.markDirty(key)
 		}
 		return ResultObserving
 	}
