@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"log/slog"
 	"math"
 	"net/http"
 	"os"
@@ -10,17 +11,77 @@ import (
 	"strings"
 	"time"
 
+	alertspkg "github.com/wolfee-watcher/pkg/alerts"
 	"github.com/wolfee-watcher/tracee-bridge/internal/hub"
 	"github.com/wolfee-watcher/tracee-bridge/internal/k8s"
 )
 
+// Sample disk usage outside the probe path. A long queue must not time out
+// liveness checks or trigger a restart while Kafka is recovering.
+func (s *Server) monitorDelivery() {
+	ticker := time.NewTicker(10 * time.Second)
+	defer ticker.Stop()
+	for {
+		snapshot := s.durableQueue.Stats()
+		s.queueHealth.Store(&snapshot)
+		if deliveryStatus(snapshot) != "ok" {
+			slog.Warn("tracee_delivery_backlog", "records", snapshot.Records, "bytes", snapshot.UsedBytes, "capacity", snapshot.CapacityBytes, "oldest_seconds", snapshot.OldestAgeSeconds, "quarantined", snapshot.Quarantined, "error", snapshot.Error)
+		}
+		select {
+		case <-s.ctx.Done():
+			return
+		case <-ticker.C:
+		}
+	}
+}
+
+func deliveryStatus(q alertspkg.QueueStats) string {
+	if q.Error != "" || q.Full {
+		return "blocked"
+	}
+	if q.OldestAgeSeconds >= 60 || q.Quarantined > 0 || (q.CapacityBytes > 0 && q.UsedBytes >= q.CapacityBytes-q.CapacityBytes/10) {
+		return "degraded"
+	}
+	return "ok"
+}
+
+func (s *Server) handleReady(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	if q := s.queueHealth.Load(); s.durableQueue != nil && (q == nil || deliveryStatus(*q) == "blocked") {
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}
+	s.handleHealth(w, r)
+}
+
 func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
+	state := "ok"
+	var q alertspkg.QueueStats
+	if current := s.queueHealth.Load(); current != nil {
+		q = *current
+		state = deliveryStatus(q)
+	} else if s.durableQueue != nil {
+		state = "starting"
+	}
+	rulesReady := s.hub.AlertRulesReady()
+	if !rulesReady && state == "ok" {
+		state = "degraded"
+	}
 	json.NewEncoder(w).Encode(map[string]any{
-		"status":  "ok",
-		"service": "tracee-bridge",
-		"uptime":  time.Since(s.startTime).Round(time.Second).String(),
-		"pg_mode": s.hub.PGMode(),
+		"status":               state,
+		"rules_ready":          rulesReady,
+		"queue_records":        q.Records,
+		"queue_bytes":          q.UsedBytes,
+		"queue_capacity_bytes": q.CapacityBytes,
+		"oldest_seconds":       q.OldestAgeSeconds,
+		"queue_quarantined":    q.Quarantined,
+		"accepted":             s.durableAccepted.Load(),
+		"published":            s.eventsAccepted.Load(),
+		"delivery_retries":     s.deliveryFailures.Load(),
+		"last_published_unix":  s.lastDelivery.Load(),
+		"service":              "tracee-bridge",
+		"uptime":               time.Since(s.startTime).Round(time.Second).String(),
+		"pg_mode":              s.hub.PGMode(),
 	})
 }
 
@@ -72,8 +133,9 @@ func (s *Server) handleStats(w http.ResponseWriter, _ *http.Request) {
 		queryAvgMs = float64(queryLatencyNs) / float64(queryReqs) / float64(time.Millisecond)
 	}
 	queueLen := len(s.eventQueue)
+	q := s.durableQueue.Stats()
 	if s.durableQueue != nil {
-		queueLen = s.durableQueue.Len()
+		queueLen = q.Records
 	}
 	queueCap := cap(s.eventQueue)
 	queueMode := "synchronous"
@@ -82,42 +144,48 @@ func (s *Server) handleStats(w http.ResponseWriter, _ *http.Request) {
 		queueMode = "disk"
 	}
 	queueFillPct := 0.0
-	if queueCap > 0 {
+	if q.CapacityBytes > 0 {
+		queueFillPct = float64(q.UsedBytes) / float64(q.CapacityBytes) * 100
+	} else if queueCap > 0 {
 		queueFillPct = float64(queueLen) / float64(queueCap) * 100.0
 	}
 	kafkaBufRecs, kafkaBufBytes := s.hub.KafkaProducerBuffered()
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(map[string]any{
-		"events_total":           s.eventsTotal.Load(),
-		"events_accepted":        s.eventsAccepted.Load(),
-		"events_rejected":        s.eventsRejected.Load(),
-		"events_rate_limited":    s.eventsRateLimited.Load(),
-		"events_busy":            s.eventsBusy.Load(),
-		"events_dropped":         s.eventsDropped.Load(),
-		"events_overflow":        s.eventsOverflow.Load(),
-		"query_timeouts":         s.queryTimeouts.Load(),
-		"ingest_avg_ms":          ingestAvgMs,
-		"query_avg_ms":           queryAvgMs,
-		"sse_drops":              s.hub.SSEDrops(),
-		"sse_evictions":          s.hub.SSEEvictions(),
-		"clients":                s.hub.ClientCount(),
-		"history":                s.hub.HistoryLen(),
-		"pg_mode":                s.hub.PGMode(),
-		"uptime_sec":             int64(time.Since(s.startTime).Seconds()),
-		"ingest_queue_len":       queueLen,
-		"ingest_queue_durable":   s.durableQueue.Stats(),
-		"ingest_queue_mode":      queueMode,
-		"ingest_queue_cap":       queueCap,
-		"ingest_queue_pct":       queueFillPct,
-		"ingest_workers":         s.ingestWorkers,
-		"hub_received":           s.hub.Received(),
-		"hub_passed":             s.hub.Passed(),
-		"hub_dropped":            s.hub.HubDropped(),
-		"dedup_skipped":          s.hub.DedupSkipped(),
-		"kafka_topic":            s.hub.KafkaTopic(),
-		"kafka_buffered_records": kafkaBufRecs,
-		"kafka_buffered_bytes":   kafkaBufBytes,
-		"ingest_p99_ms":          s.computeIngestP99(),
+		"events_total":            s.eventsTotal.Load(),
+		"events_accepted":         s.eventsAccepted.Load(),
+		"events_rejected":         s.eventsRejected.Load(),
+		"events_rate_limited":     s.eventsRateLimited.Load(),
+		"events_busy":             s.eventsBusy.Load(),
+		"events_dropped":          s.eventsDropped.Load(),
+		"events_overflow":         s.eventsOverflow.Load(),
+		"query_timeouts":          s.queryTimeouts.Load(),
+		"ingest_avg_ms":           ingestAvgMs,
+		"query_avg_ms":            queryAvgMs,
+		"sse_drops":               s.hub.SSEDrops(),
+		"sse_evictions":           s.hub.SSEEvictions(),
+		"clients":                 s.hub.ClientCount(),
+		"history":                 s.hub.HistoryLen(),
+		"pg_mode":                 s.hub.PGMode(),
+		"uptime_sec":              int64(time.Since(s.startTime).Seconds()),
+		"ingest_queue_len":        queueLen,
+		"ingest_queue_durable":    q,
+		"delivery_status":         deliveryStatus(q),
+		"delivery_retries":        s.deliveryFailures.Load(),
+		"events_durably_accepted": s.durableAccepted.Load(),
+		"last_published_unix":     s.lastDelivery.Load(),
+		"ingest_queue_mode":       queueMode,
+		"ingest_queue_cap":        queueCap,
+		"ingest_queue_pct":        queueFillPct,
+		"ingest_workers":          s.ingestWorkers,
+		"hub_received":            s.hub.Received(),
+		"hub_passed":              s.hub.Passed(),
+		"hub_dropped":             s.hub.HubDropped(),
+		"dedup_skipped":           s.hub.DedupSkipped(),
+		"kafka_topic":             s.hub.KafkaTopic(),
+		"kafka_buffered_records":  kafkaBufRecs,
+		"kafka_buffered_bytes":    kafkaBufBytes,
+		"ingest_p99_ms":           s.computeIngestP99(),
 	})
 }
 

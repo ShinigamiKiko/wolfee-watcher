@@ -14,13 +14,17 @@ import (
 type watchEntry struct {
 	selection store.PodWatchSelection
 	updatedAt time.Time
+	cleared   map[string]time.Time
 }
 
 type Manager struct {
-	mu      sync.RWMutex
-	watches map[string]watchEntry
-	ring    *watchring.Ring
-	store   *store.Scoped
+	mu        sync.RWMutex
+	watches   map[string]watchEntry
+	ring      *watchring.Ring
+	store     *store.Scoped
+	replaying bool
+	partial   bool
+	replayAt  time.Time
 }
 
 func New(st *store.Scoped, ring *watchring.Ring) *Manager {
@@ -42,7 +46,7 @@ func (m *Manager) Load(ctx context.Context) error {
 	m.mu.Lock()
 	m.watches = make(map[string]watchEntry, len(rows))
 	for k, e := range rows {
-		m.watches[k] = watchEntry{selection: e.PodWatchSelection, updatedAt: e.UpdatedAt}
+		m.watches[k] = watchEntry{selection: e.PodWatchSelection, updatedAt: e.UpdatedAt, cleared: e.ClearedAt}
 	}
 	m.mu.Unlock()
 	return nil
@@ -90,18 +94,78 @@ func Matches(selection store.PodWatchSelection, kind events.Kind, name string) b
 }
 
 func (m *Manager) Add(ns, pod, podUID string, kind events.Kind, name string, raw json.RawMessage, ts time.Time) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	watch, ok := m.watches[ns+"/"+pod]
+	if !ok || !Matches(watch.selection, kind, name) || ts.Before(watch.updatedAt) {
+		return
+	}
+	if len(watch.cleared) > 0 {
+		key := "uid:" + podUID
+		if podUID == "" {
+			var event struct {
+				ID     string `json:"containerId"`
+				Legacy string `json:"container_id"`
+			}
+			if json.Unmarshal(raw, &event) != nil {
+				return
+			}
+			if event.ID == "" {
+				event.ID = event.Legacy
+			}
+			key = "container:" + event.ID
+		}
+		if !ts.After(watch.cleared[key]) {
+			return
+		}
+	}
 	m.ring.Add(ns, pod, podUID, kind, name, raw, ts)
 }
 
 func (m *Manager) GetEvents(ns, pod, podUID, containerID string) []json.RawMessage {
-	m.mu.RLock()
-	key := ns + "/" + pod
-	e := m.watches[key]
-	m.mu.RUnlock()
-	if len(e.selection.Syscalls)+len(e.selection.LSMHooks)+len(e.selection.Tracepoints) == 0 {
-		return nil
+	rows, _, _ := m.WatchHistory(ns, pod, podUID, containerID)
+	return rows
+}
+
+func (m *Manager) SetReplayStatus(running, partial bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if running {
+		m.replayAt = time.Now()
 	}
-	return m.ring.Get(ns, pod, podUID, containerID, e.selection)
+	m.replaying, m.partial = running, partial
+}
+
+func (m *Manager) WatchHistory(ns, pod, podUID, containerID string) ([]json.RawMessage, bool, bool) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	watch, ok := m.watches[ns+"/"+pod]
+	if !ok {
+		return nil, false, false
+	}
+	rows, truncated := m.ring.Read(ns, pod, podUID, containerID, watch.selection)
+	recovering := !watch.updatedAt.After(m.replayAt) && time.Since(m.replayAt) < 24*time.Hour
+	return rows, recovering && m.replaying, (recovering && m.partial) || truncated
+}
+
+func (m *Manager) ClearEvents(ns, pod, uid, containerID string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	key := ns + "/" + pod
+	if watch, ok := m.watches[key]; ok {
+		if watch.cleared == nil {
+			watch.cleared = map[string]time.Time{}
+		}
+		now := time.Now()
+		if uid != "" {
+			watch.cleared["uid:"+uid] = now
+		}
+		if containerID != "" {
+			watch.cleared["container:"+containerID] = now
+		}
+		m.watches[key] = watch
+	}
+	m.ring.Clear(ns, pod, uid, containerID)
 }
 
 func (m *Manager) GetWatch(ctx context.Context, ns, pod string) (store.PodWatchSelection, error) {

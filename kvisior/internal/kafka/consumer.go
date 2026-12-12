@@ -31,7 +31,10 @@ const (
 )
 
 type Consumer struct {
+	delivery         deliveryStats
 	captureEdgeWatch bool
+	warmWatch        func(context.Context)
+	rejected         atomic.Int64
 	cluster          string
 	refreshMu        sync.Mutex
 	client           *kgo.Client
@@ -49,7 +52,6 @@ type Consumer struct {
 	malformed    atomic.Int64
 	dlqDelivered atomic.Int64
 	dlqFailed    atomic.Int64
-	lastMalfLog  atomic.Int64
 }
 
 func New(brokers []string, topic string, pub hub.Publisher, m *rules.Matcher, st *store.Store, watch *podwatch.Manager) (*Consumer, error) {
@@ -68,6 +70,7 @@ func newConsumer(cluster string, brokers []string, topic, group string, pub hub.
 		kgo.ProducerBatchMaxBytes(10_000_000),
 		kgo.AllowAutoTopicCreation(),
 		kgo.DisableAutoCommit(),
+		kgo.RequiredAcks(kgo.AllISRAcks()),
 		kgo.BlockRebalanceOnPoll(),
 	)
 	cl, err := kgo.NewClient(append(opts, extra...)...)
@@ -77,6 +80,10 @@ func newConsumer(cluster string, brokers []string, topic, group string, pub hub.
 	dlqTopic := os.Getenv("KAFKA_DLQ_TOPIC")
 	if dlqTopic == "" {
 		dlqTopic = topic + "-quarantine"
+	}
+	if dlqTopic == topic {
+		cl.Close()
+		return nil, fmt.Errorf("quarantine topic must differ from runtime topic")
 	}
 	return &Consumer{
 		cluster:   cluster,
@@ -88,49 +95,6 @@ func newConsumer(cluster string, brokers []string, topic, group string, pub hub.
 		debugLogs: env.Bool("KVISIOR_KAFKA_DEBUG_LOGS", false),
 		dlqTopic:  dlqTopic,
 	}, nil
-}
-
-func (c *Consumer) reportMalformed(ctx context.Context, raw []byte, source string) error {
-	if err := c.quarantine(ctx, raw, source); err != nil {
-		return err
-	}
-	total := c.malformed.Add(1)
-
-	now := time.Now()
-	last := c.lastMalfLog.Load()
-	if last != 0 && now.Sub(time.Unix(0, last)) < time.Minute {
-		return nil
-	}
-	if !c.lastMalfLog.CompareAndSwap(last, now.UnixNano()) {
-		return nil
-	}
-	slog.Error("malformed_event_quarantined",
-		"component", "kvisior/kafka",
-		"source", source,
-		"malformed_total", total,
-		"dlq_topic", c.dlqTopic,
-		"bytes", len(raw))
-	return nil
-}
-
-func (c *Consumer) quarantine(ctx context.Context, raw []byte, source string) error {
-	if c.dlqTopic == "" || c.client == nil {
-		return fmt.Errorf("quarantine is not configured")
-	}
-	rec := &kgo.Record{
-		Topic: c.dlqTopic,
-		Value: raw,
-		Headers: []kgo.RecordHeader{
-			{Key: "reason", Value: []byte("malformed_json")},
-			{Key: "source", Value: []byte(source)},
-		},
-	}
-	if err := c.client.ProduceSync(ctx, rec).FirstErr(); err != nil {
-		c.dlqFailed.Add(1)
-		return err
-	}
-	c.dlqDelivered.Add(1)
-	return nil
 }
 
 var (
@@ -231,9 +195,12 @@ func RunLive(ctx context.Context, brokers []string, topic string, h *hub.Hub, pw
 }
 
 func (c *Consumer) Run(ctx context.Context) {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	go c.logDelivery(ctx)
 	rulesTick := time.NewTicker(rulesRefreshEvery)
 	defer rulesTick.Stop()
-	defer c.client.Close()
+	defer c.client.CloseAllowingRebalance()
 
 	c.refreshRules(ctx)
 	for !c.rulesLoaded.Load() {
@@ -261,6 +228,9 @@ func (c *Consumer) Run(ctx context.Context) {
 		}
 	}
 
+	if c.warmWatch != nil {
+		go c.warmWatch(ctx)
+	}
 	go func() {
 		for {
 			select {
@@ -321,7 +291,7 @@ func (c *Consumer) Run(ctx context.Context) {
 			if processErr != nil {
 				return
 			}
-			processErr = c.processRecord(ctx, r.Value)
+			processErr = c.handleRecord(ctx, r)
 		})
 		if processErr != nil {
 			c.client.AllowRebalance()
@@ -329,6 +299,7 @@ func (c *Consumer) Run(ctx context.Context) {
 		}
 
 		if err := c.client.CommitUncommittedOffsets(ctx); err != nil && ctx.Err() == nil {
+			c.delivery.commitErrors.Add(1)
 			slog.Warn("offset_commit_failed",
 				"component", "kvisior/kafka",
 				"error", err)
@@ -345,7 +316,7 @@ type sysViolSSE struct {
 func (c *Consumer) processRecord(ctx context.Context, raw []byte) error {
 	var ev map[string]any
 	if err := json.Unmarshal(raw, &ev); err != nil || stringField(ev, "syscall") == "" {
-		return c.retryWrite(ctx, "quarantine_write_failed", nil, func(wCtx context.Context) error { return c.reportMalformed(wCtx, raw, "policy_consumer") })
+		return errMalformed
 	}
 	sc := stringField(ev, "syscall")
 	ns := stringField(ev, "namespace")
@@ -363,6 +334,9 @@ func (c *Consumer) processRecord(ctx context.Context, raw []byte) error {
 	}
 	matches := c.matcher.Match(ev)
 	selected := shouldPersistRuntimeEvent(sc, len(matches) > 0)
+	if selected {
+		c.delivery.selected.Add(1)
+	}
 	stored := json.RawMessage(raw)
 	if selected && c.store != nil {
 		if err := c.retryWrite(ctx, "binary_event_write_failed", []any{"namespace", ns, "pod", pod}, func(wCtx context.Context) error {
@@ -375,6 +349,9 @@ func (c *Consumer) processRecord(ctx context.Context, raw []byte) error {
 	}
 
 	if selected && len(stored) > 0 {
+		if c.store != nil {
+			c.delivery.saved.Add(1)
+		}
 		c.pub.Publish(hub.Event{Cluster: c.cluster, Type: "tracee_event", Data: stored})
 	}
 	if c.debugLogs && len(matches) > 0 {
@@ -398,6 +375,7 @@ func (c *Consumer) processRecord(ctx context.Context, raw []byte) error {
 		sseData, _ := json.Marshal(sysViolSSE{Violation: v, Fingerprint: fp})
 		c.pub.Publish(hub.Event{Cluster: c.cluster, Type: "violation", Data: sseData})
 	}
+	c.processedCall(ev)
 	return nil
 }
 
@@ -425,9 +403,13 @@ func (c *Consumer) retryWrite(ctx context.Context, what string, attrs []any, wri
 		if err == nil {
 			return nil
 		}
+		if permanentRecordError(err) != "" {
+			return err
+		}
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
+		c.delivery.retries.Add(1)
 		slog.Error(what, append([]any{
 			"component", "kvisior/kafka",
 			"attempt", attempt,
@@ -483,6 +465,13 @@ func (c *Consumer) refreshRules(ctx context.Context) bool {
 }
 
 func eventTime(ev map[string]any) time.Time {
+	if t := sourceTime(ev); !t.IsZero() {
+		return t
+	}
+	return time.Now()
+}
+
+func sourceTime(ev map[string]any) time.Time {
 	switch v := ev["ts"].(type) {
 	case string:
 		if t, err := time.Parse(time.RFC3339Nano, v); err == nil {
@@ -494,5 +483,5 @@ func eventTime(ev map[string]any) time.Time {
 	case float64:
 		return time.Unix(int64(v), 0)
 	}
-	return time.Now()
+	return time.Time{}
 }

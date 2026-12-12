@@ -623,6 +623,7 @@ func podWatchError(err error) (PodWatchSelection, error) {
 
 type PodWatchEntry struct {
 	PodWatchSelection
+	ClearedAt map[string]time.Time `json:"cleared_at"`
 	UpdatedAt time.Time
 }
 
@@ -640,7 +641,7 @@ func (c *Scoped) ListPodWatches(ctx context.Context) (map[string]PodWatchEntry, 
 		if err := rows.Scan(&key, &raw, &updatedAt); err != nil {
 			return nil, err
 		}
-		var selection PodWatchSelection
+		var selection PodWatchEntry
 		if len(raw) > 0 && raw[0] == '[' {
 			if err := json.Unmarshal([]byte(raw), &selection.Syscalls); err != nil {
 				return nil, fmt.Errorf("read watch %s: %w", key, err)
@@ -648,7 +649,8 @@ func (c *Scoped) ListPodWatches(ctx context.Context) (map[string]PodWatchEntry, 
 		} else if err := json.Unmarshal([]byte(raw), &selection); err != nil {
 			return nil, fmt.Errorf("read watch %s: %w", key, err)
 		}
-		m[key] = PodWatchEntry{PodWatchSelection: selection, UpdatedAt: updatedAt}
+		selection.UpdatedAt = updatedAt
+		m[key] = selection
 	}
 	return m, rows.Err()
 }

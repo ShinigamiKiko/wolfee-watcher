@@ -52,7 +52,7 @@ func TestAlertPartitionRetryWithKafka(t *testing.T) {
 	var attempts atomic.Int32
 	go func() {
 		defer close(done)
-		consumeAlerts(workerCtx, cl, func(_ context.Context, r *kgo.Record) error {
+		consumeAlerts(workerCtx, cl, nil, func(_ context.Context, r *kgo.Record) error {
 			if string(r.Value) == "unavailable" {
 				attempts.Add(1)
 				if !recovered.Load() {

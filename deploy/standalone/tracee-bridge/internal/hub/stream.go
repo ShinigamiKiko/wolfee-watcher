@@ -13,6 +13,7 @@ import (
 )
 
 func (h *Hub) sseFanOutLoop() {
+	defer h.sseConsumer.Close()
 	for {
 		if h.ctx.Err() != nil {
 			return
@@ -24,6 +25,9 @@ func (h *Hub) sseFanOutLoop() {
 					log.Printf("[hub] sse consumer error: topic=%s partition=%d: %v", e.Topic, e.Partition, e.Err)
 				}
 			}
+		}
+		// Kafka can return valid partitions alongside a fetch error.
+		if h.historyDisabled && h.ClientCount() == 0 {
 			continue
 		}
 		runtimewire.Each(fetches, func(r *kgo.Record) {
@@ -165,30 +169,40 @@ func (h *Hub) GetWindowHistory(ctx context.Context, hours int, limit int64, name
 	return out, false, nil
 }
 
+const historyByteLimit = 32 << 20
+
 func (h *Hub) remember(data []byte) {
-	// Kafka may retain the entire fetch buffer through a single record value.
+	if h.historyDisabled || len(data) > historyByteLimit {
+		return
+	}
+	// Do not retain the rest of the Kafka fetch buffer through one subslice.
 	raw := bytes.Clone(data)
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if len(h.memHistory) < int(streamMaxMem) {
-		h.memHistory = append(h.memHistory, raw)
-		return
+	if h.memHistory == nil {
+		h.memHistory = make([][]byte, streamMaxMem)
 	}
-	h.memHistory[h.historyStart] = raw
-	h.historyStart = (h.historyStart + 1) % len(h.memHistory)
+	for h.historyCount == len(h.memHistory) || h.historyBytes+len(raw) > historyByteLimit {
+		h.historyBytes -= len(h.memHistory[h.historyStart])
+		h.memHistory[h.historyStart] = nil
+		h.historyStart = (h.historyStart + 1) % len(h.memHistory)
+		h.historyCount--
+	}
+	h.memHistory[(h.historyStart+h.historyCount)%len(h.memHistory)] = raw
+	h.historyBytes += len(raw)
+	h.historyCount++
 }
 
-// Return immutable records in arrival order. Decoding happens outside the lock.
+// Copy slice headers only. Readers can use the immutable payloads after unlock.
 func (h *Hub) historySnapshot(limit int) [][]byte {
 	h.mu.RLock()
 	defer h.mu.RUnlock()
-	n := len(h.memHistory)
-	if n == 0 {
+	count := min(h.historyCount, limit)
+	if count <= 0 {
 		return nil
 	}
-	count := min(n, limit)
-	first := (h.historyStart + n - count) % n
-	tail := min(count, n-first)
+	first := (h.historyStart + h.historyCount - count) % len(h.memHistory)
+	tail := min(count, len(h.memHistory)-first)
 	out := make([][]byte, 0, count)
 	out = append(out, h.memHistory[first:first+tail]...)
 	return append(out, h.memHistory[:count-tail]...)

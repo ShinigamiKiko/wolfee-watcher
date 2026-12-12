@@ -19,7 +19,7 @@ ui:
 traceeBridge:
   image:
     repository: localhost/wolfee-watcher/tracee-bridge
-    tag: agent-alerts-v1
+    tag: reliability-vip7e46n
     pullPolicy: Never
 centralMigrate:
   enabled: false

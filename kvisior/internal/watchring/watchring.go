@@ -2,7 +2,10 @@ package watchring
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
+	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -12,21 +15,25 @@ import (
 
 const maxPerKey = 500
 const retention = 24 * time.Hour
+const maxPayloadBytes = 64 << 20
 
 type entry struct {
-	raw json.RawMessage
-	ts  time.Time
+	raw  json.RawMessage
+	ts   time.Time
+	hash [32]byte
 }
 
 type Ring struct {
-	mu   sync.RWMutex
-	bufs map[string][]entry
+	mu        sync.RWMutex
+	bufs      map[string][]entry
+	truncated map[string]time.Time
+	bytes     int
 }
 
 func New(ctx context.Context) *Ring {
-	r := &Ring{bufs: make(map[string][]entry)}
+	r := &Ring{bufs: make(map[string][]entry), truncated: make(map[string]time.Time)}
 	go func() {
-		t := time.NewTicker(retention)
+		t := time.NewTicker(time.Minute)
 		defer t.Stop()
 		for {
 			select {
@@ -45,58 +52,148 @@ func (r *Ring) evict() {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	for key, buf := range r.bufs {
-		i := 0
-		for i < len(buf) && buf[i].ts.Before(cutoff) {
-			i++
+		for len(buf) > 0 && buf[0].ts.Before(cutoff) {
+			r.bytes -= len(buf[0].raw)
+			buf[0] = entry{}
+			buf = buf[1:]
 		}
-		switch {
-		case i == len(buf):
+		if len(buf) == 0 {
 			delete(r.bufs, key)
-		case i > 0:
-			r.bufs[key] = buf[i:]
+		} else {
+			r.bufs[key] = buf
+		}
+	}
+	for key, at := range r.truncated {
+		if at.Before(cutoff) {
+			delete(r.truncated, key)
 		}
 	}
 }
 
 func (r *Ring) Add(ns, pod, podUID string, kind events.Kind, name string, raw json.RawMessage, ts time.Time) {
+	if ts.Before(time.Now().Add(-retention)) {
+		return
+	}
 	key := ringKey(ns, pod, podUID, kind, name)
+	hash := sha256.Sum256(raw)
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	cutoff := time.Now().Add(-retention)
 	buf := r.bufs[key]
-
-	i := 0
-	for i < len(buf) && buf[i].ts.Before(cutoff) {
-		i++
+	// Live delivery and replay can interleave and overlap. Never let a late
+	// replay replace a newer entry, or consume capacity for a duplicate.
+	i := sort.Search(len(buf), func(i int) bool { return !buf[i].ts.Before(ts) })
+	for j := i; j < len(buf) && buf[j].ts.Equal(ts); j++ {
+		if buf[j].hash == hash {
+			return
+		}
 	}
-	buf = buf[i:]
-	cp := make(json.RawMessage, len(raw))
-	copy(cp, raw)
-	buf = append(buf, entry{raw: cp, ts: ts})
-	if len(buf) > maxPerKey {
-		buf = buf[len(buf)-maxPerKey:]
+	if len(raw) > maxPayloadBytes {
+		r.truncated[key] = time.Now()
+		return
 	}
+	if len(buf) >= maxPerKey {
+		if ts.Before(buf[0].ts) {
+			r.truncated[key] = time.Now()
+			return
+		}
+		r.dropFront(key)
+		i = max(0, i-1)
+	}
+	// Reserve space for current activity. A burst on one watch must not freeze
+	// the global ring until entries age out. Late replays yield to newer data.
+	for r.bytes+len(raw) > maxPayloadBytes {
+		var oldestKey string
+		for candidate, items := range r.bufs {
+			if len(items) > 0 && (oldestKey == "" || items[0].ts.Before(r.bufs[oldestKey][0].ts)) {
+				oldestKey = candidate
+			}
+		}
+		if oldestKey == "" || ts.Before(r.bufs[oldestKey][0].ts) {
+			r.truncated[key] = time.Now()
+			return
+		}
+		r.dropFront(oldestKey)
+		if oldestKey == key {
+			i = max(0, i-1)
+		}
+	}
+	buf = r.bufs[key]
+	buf = append(buf, entry{})
+	copy(buf[i+1:], buf[i:])
+	buf[i] = entry{raw: append(json.RawMessage(nil), raw...), ts: ts, hash: hash}
+	r.bytes += len(raw)
 	r.bufs[key] = buf
 }
 
+func (r *Ring) dropFront(key string) {
+	buf := r.bufs[key]
+	r.truncated[key] = time.Now()
+	r.bytes -= len(buf[0].raw)
+	buf[0] = entry{}
+	if len(buf) == 1 {
+		delete(r.bufs, key)
+	} else {
+		r.bufs[key] = buf[1:]
+	}
+}
+
+func (r *Ring) Clear(ns, pod, uid, containerID string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	prefix := ns + "/" + pod + "/"
+	for key, buf := range r.bufs {
+		if !strings.HasPrefix(key, prefix) {
+			continue
+		}
+		recordUID, _, _ := strings.Cut(strings.TrimPrefix(key, prefix), "/")
+		if recordUID != "" && recordUID != uid {
+			continue
+		}
+		kept := buf[:0]
+		for _, e := range buf {
+			if recordUID != "" || (containerID != "" && rawContainerID(e.raw) == containerID) {
+				r.bytes -= len(e.raw)
+			} else {
+				kept = append(kept, e)
+			}
+		}
+		clear(buf[len(kept):])
+		if len(kept) == 0 {
+			delete(r.bufs, key)
+			delete(r.truncated, key)
+		} else {
+			r.bufs[key] = kept
+		}
+	}
+}
+
 func (r *Ring) Get(ns, pod, podUID, containerID string, selection store.PodWatchSelection) []json.RawMessage {
+	out, _ := r.Read(ns, pod, podUID, containerID, selection)
+	return out
+}
+
+func (r *Ring) Read(ns, pod, podUID, containerID string, selection store.PodWatchSelection) ([]json.RawMessage, bool) {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	cutoff := time.Now().Add(-retention)
 	var out []json.RawMessage
+	truncated := false
 	appendEvents := func(kind events.Kind, names []string) {
 		for _, name := range names {
-			for _, e := range r.bufs[ringKey(ns, pod, podUID, kind, name)] {
+			key := ringKey(ns, pod, podUID, kind, name)
+			truncated = truncated || r.truncated[key].After(cutoff)
+			for _, e := range r.bufs[key] {
 				if !e.ts.Before(cutoff) {
 					out = append(out, e.raw)
 				}
 			}
 			if podUID != "" && containerID != "" {
-				for _, e := range r.bufs[ringKey(ns, pod, "", kind, name)] {
-					if e.ts.Before(cutoff) || rawContainerID(e.raw) != containerID {
-						continue
+				key = ringKey(ns, pod, "", kind, name)
+				truncated = truncated || r.truncated[key].After(cutoff)
+				for _, e := range r.bufs[key] {
+					if !e.ts.Before(cutoff) && rawContainerID(e.raw) == containerID {
+						out = append(out, e.raw)
 					}
-					out = append(out, e.raw)
 				}
 			}
 		}
@@ -104,21 +201,21 @@ func (r *Ring) Get(ns, pod, podUID, containerID string, selection store.PodWatch
 	appendEvents(events.Syscall, selection.Syscalls)
 	appendEvents(events.LSMHook, selection.LSMHooks)
 	appendEvents(events.Tracepoint, selection.Tracepoints)
-	return out
+	return out, truncated
 }
 
 func rawContainerID(raw json.RawMessage) string {
-	var ev map[string]any
+	var ev struct {
+		ID     string `json:"containerId"`
+		Legacy string `json:"container_id"`
+	}
 	if json.Unmarshal(raw, &ev) != nil {
 		return ""
 	}
-	if value, ok := ev["containerId"].(string); ok {
-		return value
+	if ev.ID != "" {
+		return ev.ID
 	}
-	if value, ok := ev["container_id"].(string); ok {
-		return value
-	}
-	return ""
+	return ev.Legacy
 }
 
 func ringKey(ns, pod, podUID string, kind events.Kind, name string) string {

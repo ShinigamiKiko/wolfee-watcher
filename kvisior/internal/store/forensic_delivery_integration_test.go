@@ -67,7 +67,7 @@ func TestForensicGroupedReplayAndHistory(t *testing.T) {
 		t.Fatalf("unique executions = %d, want 4", total)
 	}
 	sums, err := c.QueryBinaryEventSummary(ctx)
-	if err != nil || len(sums) != 1 || sums[0].Count != 3 {
+	if err != nil || len(sums) != 1 || sums[0].Count != 4 {
 		t.Fatalf("namespace summary=%v, err=%v", sums, err)
 	}
 	_, err = pool.Exec(ctx, `INSERT INTO anomaly_events(cluster_id,kind,data) VALUES ($1,'port_scan','{"src_pod":"p","src_namespace":"test","src_pod_uid":"uid"}')`, cl)
@@ -86,9 +86,27 @@ func TestForensicGroupedReplayAndHistory(t *testing.T) {
 	if err != nil || len(rows) != 0 {
 		t.Fatal("cross-pod contamination", rows, err)
 	}
-	_, err = c.DeletePodEvents(ctx, "test", "p")
+	_, err = pool.Exec(ctx, `INSERT INTO anomaly_events(cluster_id,kind,data) VALUES ($1,'port_scan','{"src_pod":"p","src_namespace":"test","src_pod_uid":"other"}')`, cl)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if _, err := c.PersistSelectedRuntimeEvent(ctx, json.RawMessage(`{"id":"other","namespace":"test","pod":"p","podUID":"other","containerId":"cid-2","syscall":"execve"}`)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.DeletePodEvents(ctx, "test", "p", "", ""); err == nil {
+		t.Fatal("name-only delete unexpectedly succeeded")
+	}
+	deleted, err := c.DeletePodEvents(ctx, "test", "p", "uid", "cid")
+	if err != nil || deleted.Runtime != 3 || deleted.Anomaly != 1 {
+		t.Fatal(deleted, err)
+	}
+	other, err := c.QueryFilteredBinaryEvents(ctx, ForensicEventQuery{Namespace: "test", Pod: "p", PodUID: "other"})
+	if err != nil || len(other.Events) != 1 {
+		t.Fatal("other pod generation lost", err)
+	}
+	rows, err = c.QueryPodAnomalies(ctx, "test", "p", "other", "", 0)
+	if err != nil || len(rows) != 1 {
+		t.Fatal("other pod anomaly lost", err)
 	}
 	var receipts int
 	err = pool.QueryRow(ctx, "SELECT COUNT(*) FROM binary_exec_receipts WHERE cluster_id=$1", cl).Scan(&receipts)

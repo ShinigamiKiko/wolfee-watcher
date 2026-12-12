@@ -19,7 +19,7 @@ import (
 	"github.com/wolfee-watcher/tracee-bridge/internal/matcher"
 )
 
-const ruleRefreshInterval = 30 * time.Second
+const ruleRefreshInterval = 2 * time.Second
 
 const dedupTTL = 10 * time.Minute
 
@@ -32,9 +32,11 @@ type Alerter struct {
 	fwd  *alertspkg.Forwarder
 	send func(alertspkg.AlertLog) error
 
-	mu    sync.RWMutex
-	rules []matcher.Rule
-	ready bool
+	mu          sync.RWMutex
+	rules       []matcher.Rule
+	ready       bool
+	refreshedAt time.Time
+	changed     chan struct{}
 
 	dedupMu sync.Mutex
 	dedup   map[string]time.Time
@@ -42,9 +44,10 @@ type Alerter struct {
 
 func New(ctx context.Context, pool *pgxpool.Pool) *Alerter {
 	a := &Alerter{
-		pool:  pool,
-		fwd:   alertspkg.NewForwarder(),
-		dedup: make(map[string]time.Time),
+		pool:    pool,
+		changed: make(chan struct{}),
+		fwd:     alertspkg.NewForwarder(),
+		dedup:   make(map[string]time.Time),
 	}
 
 	if pool != nil {
@@ -83,6 +86,29 @@ func (a *Alerter) Ready() bool {
 	a.mu.RLock()
 	defer a.mu.RUnlock()
 	return a.ready
+}
+
+// Wait for a successful rule read that began after publication. A stale
+// snapshot (including an empty rule set) must not advance Kafka offsets.
+func (a *Alerter) WaitForRules(ctx context.Context, published time.Time) error {
+	now := time.Now()
+	if published.IsZero() || published.After(now) {
+		published = now
+	}
+	for {
+		a.mu.RLock()
+		ready := a.ready && !a.refreshedAt.Before(published)
+		changed := a.changed
+		a.mu.RUnlock()
+		if ready {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-changed:
+		}
+	}
 }
 
 func (a *Alerter) Evaluate(ev *mapper.UIEvent) error {
@@ -207,7 +233,15 @@ func (a *Alerter) refreshLoop(ctx context.Context) {
 	}
 }
 
-func (a *Alerter) refresh(ctx context.Context) error {
+func (a *Alerter) refresh(ctx context.Context) (err error) {
+	started := time.Now()
+	defer func() {
+		if err != nil {
+			a.mu.Lock()
+			a.ready = false
+			a.mu.Unlock()
+		}
+	}()
 	loadCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	if a.pool == nil {
@@ -245,7 +279,7 @@ func (a *Alerter) refresh(ctx context.Context) error {
 			r.ActiveFrom = times.ActiveFrom
 			fresh = append(fresh, r)
 		}
-		a.install(fresh)
+		a.install(fresh, started)
 		return nil
 	}
 	rows, err := a.pool.Query(loadCtx, `
@@ -274,15 +308,20 @@ func (a *Alerter) refresh(ctx context.Context) error {
 	if err := rows.Err(); err != nil {
 		return err
 	}
-	a.install(fresh)
+	a.install(fresh, started)
 	return nil
 }
 
-func (a *Alerter) install(fresh []matcher.Rule) {
+func (a *Alerter) install(fresh []matcher.Rule, started time.Time) {
 	a.mu.Lock()
 	prevCount := len(a.rules)
 	a.rules = fresh
 	a.ready = true
+	a.refreshedAt = started
+	if a.changed != nil {
+		close(a.changed)
+	}
+	a.changed = make(chan struct{})
 	a.mu.Unlock()
 	if prevCount != len(fresh) {
 		log.Printf("[alerter] rule set changed: %d → %d alertOnly rule(s)", prevCount, len(fresh))

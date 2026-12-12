@@ -22,12 +22,18 @@ type BinaryExecQuery struct {
 	Limit     int
 }
 
+// Before firstSeen was recorded, a group's JSON retained the first event
+// while the indexed timestamp advanced on every new receipt.
+const runtimeHistoryData = `CASE WHEN data ? 'forensicGroup' AND NOT (data ? 'firstSeen')
+ THEN data || jsonb_build_object('firstSeen',coalesce(data->'ts',data->'timestamp',to_jsonb(ts)),'ts',ts)
+ ELSE data END`
+
 // QuerySelectedRuntimeEvents returns only events selected when consumed from Kafka.
 func (c *Scoped) QuerySelectedRuntimeEvents(ctx context.Context, limit int) ([]json.RawMessage, error) {
 	if limit <= 0 || limit > 10000 {
 		limit = 10000
 	}
-	return c.listJSONBlobs(ctx, `SELECT data FROM binary_exec_events WHERE cluster_id=$1 AND ts > NOW() - INTERVAL '24 hours' ORDER BY ts DESC, id DESC LIMIT $2`, c.id, limit)
+	return c.listJSONBlobs(ctx, `SELECT `+runtimeHistoryData+` FROM binary_exec_events WHERE cluster_id=$1 AND ts > NOW() - INTERVAL '24 hours' ORDER BY ts DESC, id DESC LIMIT $2`, c.id, limit)
 }
 
 // The standalone SQL producer uses the same UTF-8 fields separated by NUL.
@@ -36,6 +42,92 @@ func runtimeGroupKey(ts time.Time, syscall, cmd, process, containerID string) st
 	key := strings.Join([]string{window, syscall, cmd, process, containerID}, "\x00")
 	return fmt.Sprintf("fg4:%x", sha256.Sum256([]byte(key)))
 }
+
+// A rendered command line loses argv boundaries. Preserve the executable,
+// caller identity and result as well as the original five-minute dimensions.
+func executionGroupKey(base, path string, ev map[string]json.RawMessage) string {
+	var args struct {
+		Argv []string `json:"argv"`
+	}
+	var source struct {
+		ReturnValue *int64 `json:"returnValue"`
+	}
+	_ = json.Unmarshal(ev["args"], &args)
+	_ = json.Unmarshal(ev["source"], &source)
+	key, _ := json.Marshal([]any{base, path, args.Argv, ev["uid"], source.ReturnValue})
+	return fmt.Sprintf("fg5:%x", sha256.Sum256(key))
+}
+
+// Tracee places the destination port in the sockaddr, while cmdline can
+// contain just the IP. Both numeric and string ports describe the same peer.
+func connectionGroupKey(base string, raw json.RawMessage) string {
+	var args map[string]json.RawMessage
+	_ = json.Unmarshal(raw, &args)
+	var addr map[string]any
+	for _, name := range []string{"addr", "address", "sockaddr"} {
+		if json.Unmarshal(args[name], &addr) == nil && addr != nil {
+			break
+		}
+	}
+	ip, port := addr["sin_addr"], addr["sin_port"]
+	if ip == nil {
+		ip = addr["sin6_addr"]
+	}
+	if port == nil {
+		port = addr["sin6_port"]
+	}
+	if port == nil {
+		_ = json.Unmarshal(args["port"], &port)
+	}
+	if ip == nil && port == nil {
+		return base
+	}
+	key, _ := json.Marshal([]any{base, ip, fmt.Sprint(port)})
+	return fmt.Sprintf("fg5:%x", sha256.Sum256(key))
+}
+
+// Legacy groups may contain a numeric epoch or a Tracee RFC3339 string.
+const priorTime = `coalesce(binary_exec_events.data->'firstSeen',binary_exec_events.data->'ts',binary_exec_events.data->'timestamp')`
+const earliestGroupTime = `LEAST(EXCLUDED.ts, binary_exec_events.ts,
+ CASE jsonb_typeof(` + priorTime + `)
+      WHEN 'number' THEN to_timestamp((` + priorTime + `)::double precision)
+      WHEN 'string' THEN ((` + priorTime + `) #>> '{}')::timestamptz
+ END)`
+
+// An enriched replay may fill missing ownership even when its receipt has
+// already been recorded. Never increment the repeat count for that replay.
+const receiptCount = `coalesce((binary_exec_events.seen_receipts->>'count')::bigint,0)
+ + CASE WHEN binary_exec_events.seen_receipts ? $15::text THEN 0 ELSE 1 END`
+
+const persistRuntimeGroup = `INSERT INTO binary_exec_events
+ (cluster_id,event_id,event_hash,ts,ns,pod,pod_uid,pod_ip,container,node,"binary",process,cmdline,data,seen_receipts)
+ SELECT $1,NULLIF($2,''),$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,
+         $14::jsonb||jsonb_build_object('forensicGroup',$3::text,'repeatCount',1,'firstSeen',$4::timestamptz),jsonb_build_object($15::text,true,'count',1)
+ WHERE NOT EXISTS (
+   SELECT 1 FROM binary_exec_events
+   WHERE $16::text <> $3::text AND cluster_id=$1 AND event_hash=$16 AND seen_receipts ? $15::text)
+ ON CONFLICT(cluster_id,event_hash) DO UPDATE SET
+ id=GREATEST(binary_exec_events.id,EXCLUDED.id),
+ ts=GREATEST(binary_exec_events.ts,EXCLUDED.ts),
+ ns=COALESCE(NULLIF(binary_exec_events.ns,''),EXCLUDED.ns),
+ pod=COALESCE(NULLIF(binary_exec_events.pod,''),EXCLUDED.pod),
+ pod_uid=COALESCE(NULLIF(binary_exec_events.pod_uid,''),EXCLUDED.pod_uid),
+ pod_ip=COALESCE(NULLIF(binary_exec_events.pod_ip,''),EXCLUDED.pod_ip),
+ seen_receipts=coalesce(binary_exec_events.seen_receipts,'{}'::jsonb)||jsonb_build_object(
+   $15::text,true,'count',` + receiptCount + `),
+ data=binary_exec_events.data || jsonb_build_object(
+   'ts',GREATEST(binary_exec_events.ts,EXCLUDED.ts),
+   'firstSeen',` + earliestGroupTime + `,
+   'namespace',COALESCE(NULLIF(binary_exec_events.ns,''),EXCLUDED.ns),
+   'pod',COALESCE(NULLIF(binary_exec_events.pod,''),EXCLUDED.pod),
+   'podUID',COALESCE(NULLIF(binary_exec_events.pod_uid,''),EXCLUDED.pod_uid),
+   'podIP',COALESCE(NULLIF(binary_exec_events.pod_ip,''),EXCLUDED.pod_ip),
+   'repeatCount',greatest((binary_exec_events.data->>'repeatCount')::bigint,` + receiptCount + `))
+ WHERE NOT (coalesce(binary_exec_events.seen_receipts,'{}'::jsonb) ? $15::text)
+    OR (binary_exec_events.ns='' AND EXCLUDED.ns<>'')
+    OR (binary_exec_events.pod='' AND EXCLUDED.pod<>'')
+    OR (binary_exec_events.pod_uid='' AND EXCLUDED.pod_uid<>'')
+    OR (binary_exec_events.pod_ip='' AND EXCLUDED.pod_ip<>'')`
 
 func (c *Scoped) PersistSelectedRuntimeEvent(ctx context.Context, raw json.RawMessage) (json.RawMessage, error) {
 	var ev map[string]json.RawMessage
@@ -86,7 +178,7 @@ func (c *Scoped) PersistSelectedRuntimeEvent(ctx context.Context, raw json.RawMe
 		hash = sha256.Sum256([]byte("tracee/event/v1:" + stable))
 	}
 	eventHash := hex.EncodeToString(hash[:])
-	args := []any{c.id, eventID, eventHash, ts, ns, pod, get("pod_uid", "podUID", "uid"), get("pod_ip", "podIP"), get("containerId", "container_id", "container"), get("node"), get("execpath", "binary"), get("process"), get("cmdline"), raw}
+	args := []any{c.id, eventID, eventHash, ts, ns, pod, get("pod_uid", "podUID"), get("pod_ip", "podIP"), get("containerId", "container_id", "container"), get("node"), get("execpath", "binary"), get("process"), get("cmdline"), raw}
 	// RETURNING exposes the committed group to SSE. An unchanged delivery has no update to publish.
 	write := func(query string, values ...any) (json.RawMessage, error) {
 		var stored json.RawMessage
@@ -96,10 +188,19 @@ func (c *Scoped) PersistSelectedRuntimeEvent(ctx context.Context, raw json.RawMe
 		}
 		return stored, err
 	}
+	sc, containerID := get("syscall"), get("containerId", "container_id")
+	baseKey := runtimeGroupKey(ts, sc, get("cmdline", "execpath"), get("process"), containerID)
+	groupKey := baseKey
+	switch sc {
+	case "execve", "execveat":
+		groupKey = executionGroupKey(baseKey, get("execpath", "binary"), ev)
+	case "connect":
+		groupKey = connectionGroupKey(baseKey, ev["args"])
+	}
 	var repeats int64
 	if group := get("forensicGroup"); group != "" && json.Unmarshal(ev["repeatCount"], &repeats) == nil && repeats > 0 {
 		args[2] = fmt.Sprintf("federated:%x", sha256.Sum256([]byte(group)))
-		if group == runtimeGroupKey(ts, get("syscall"), get("cmdline", "execpath"), get("process"), get("containerId", "container_id")) {
+		if group == baseKey || group == groupKey {
 			args[2] = group
 		}
 		return write(`INSERT INTO binary_exec_events
@@ -108,7 +209,6 @@ func (c *Scoped) PersistSelectedRuntimeEvent(ctx context.Context, raw json.RawMe
  ON CONFLICT(cluster_id,event_hash) DO UPDATE SET id=GREATEST(binary_exec_events.id,EXCLUDED.id),data=EXCLUDED.data,ts=EXCLUDED.ts
  WHERE (binary_exec_events.data->>'repeatCount')::bigint < (EXCLUDED.data->>'repeatCount')::bigint`, args...)
 	}
-	sc, containerID := get("syscall"), get("containerId", "container_id")
 	if sc != "" && containerID != "" && hasEventTime {
 		starts := c.s.runtimeGroupCutover.Load()
 		if starts == nil {
@@ -120,23 +220,14 @@ func (c *Scoped) PersistSelectedRuntimeEvent(ctx context.Context, raw json.RawMe
 			starts = &at
 		}
 		if !ts.Before(*starts) {
-			args[2] = runtimeGroupKey(ts, sc, get("cmdline", "execpath"), get("process"), containerID)
+			args[2] = groupKey
 			receipt := eventHash
 			if eventID != "" {
 				receipt = fmt.Sprintf("%x", sha256.Sum256([]byte("tracee/event/v1:"+eventID)))
 			}
-			args = append(args, receipt)
-			return write(`INSERT INTO binary_exec_events
- (cluster_id,event_id,event_hash,ts,ns,pod,pod_uid,pod_ip,container,node,"binary",process,cmdline,data,seen_receipts)
- VALUES ($1,NULLIF($2,''),$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,
-         $14::jsonb||jsonb_build_object('forensicGroup',$3::text,'repeatCount',1),jsonb_build_object($15::text,true,'count',1))
- ON CONFLICT(cluster_id,event_hash) DO UPDATE SET id=GREATEST(binary_exec_events.id,EXCLUDED.id),
- ts=GREATEST(binary_exec_events.ts,EXCLUDED.ts),
- seen_receipts=coalesce(binary_exec_events.seen_receipts,'{}'::jsonb)||jsonb_build_object(
-   $15::text,true,'count',coalesce((binary_exec_events.seen_receipts->>'count')::bigint,0)+1),
- data=jsonb_set(binary_exec_events.data,'{repeatCount}',to_jsonb(greatest(
-   (binary_exec_events.data->>'repeatCount')::bigint,coalesce((binary_exec_events.seen_receipts->>'count')::bigint,0)+1)))
- WHERE NOT (coalesce(binary_exec_events.seen_receipts,'{}'::jsonb) ? $15::text)`, args...)
+			// A pre-upgrade fg4 row may already own this exact execution.
+			args = append(args, receipt, baseKey)
+			return write(persistRuntimeGroup, args...)
 		}
 	}
 	// Replay of windows preceding the migration must still find its original row.
@@ -153,9 +244,12 @@ func (c *Scoped) PersistSelectedRuntimeEvent(ctx context.Context, raw json.RawMe
  INSERT INTO binary_exec_receipts(cluster_id,event_hash,group_hash) VALUES ($1,$15,$3)
  ON CONFLICT DO NOTHING RETURNING 1)
  INSERT INTO binary_exec_events (cluster_id,event_id,event_hash,ts,ns,pod,pod_uid,pod_ip,container,node,"binary",process,cmdline,data)
- SELECT $1,NULLIF($2,''),$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14::jsonb||jsonb_build_object('forensicGroup',$3::text,'repeatCount',1) FROM accepted
+ SELECT $1,NULLIF($2,''),$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14::jsonb||jsonb_build_object('forensicGroup',$3::text,'repeatCount',1,'firstSeen',$4::timestamptz) FROM accepted
  ON CONFLICT(cluster_id,event_hash) DO UPDATE SET id=GREATEST(binary_exec_events.id,EXCLUDED.id),ts=GREATEST(binary_exec_events.ts,EXCLUDED.ts),
- data=jsonb_set(binary_exec_events.data,'{repeatCount}',to_jsonb((binary_exec_events.data->>'repeatCount')::bigint+1))
+ data=binary_exec_events.data || jsonb_build_object(
+   'firstSeen',`+earliestGroupTime+`,
+   'ts',GREATEST(binary_exec_events.ts,EXCLUDED.ts),
+   'repeatCount',(binary_exec_events.data->>'repeatCount')::bigint+1)
  `, args...)
 	}
 	return write(`INSERT INTO binary_exec_events
@@ -168,7 +262,7 @@ func (c *Scoped) QueryBinaryExecEvents(ctx context.Context, q BinaryExecQuery) (
 	if q.Limit <= 0 || q.Limit > 10000 {
 		q.Limit = 10000
 	}
-	query := `SELECT data FROM binary_exec_events WHERE cluster_id = $1 AND syscall IN ('execve', 'execveat') AND ts > NOW() - INTERVAL '24 hours'`
+	query := `SELECT ` + runtimeHistoryData + ` FROM binary_exec_events WHERE cluster_id = $1 AND syscall IN ('execve', 'execveat') AND ts > NOW() - INTERVAL '24 hours'`
 	args := make([]any, 0, 5)
 	args = append(args, c.id)
 	if q.Namespace != "" {
@@ -282,7 +376,7 @@ func (c *Scoped) QueryFilteredBinaryEvents(ctx context.Context, q ForensicEventQ
 	}
 
 	query := `
-		SELECT id, data
+		SELECT id, ` + runtimeHistoryData + `
 		FROM binary_exec_events
 		WHERE cluster_id = $1
 		  AND ns = $2
@@ -393,7 +487,10 @@ type PodEventDeleteResult struct {
 	Anomaly int64
 }
 
-func (c *Scoped) DeletePodEvents(ctx context.Context, ns, pod string) (PodEventDeleteResult, error) {
+func (c *Scoped) DeletePodEvents(ctx context.Context, ns, pod, podUID, containerID string) (PodEventDeleteResult, error) {
+	if podUID == "" && containerID == "" {
+		return PodEventDeleteResult{}, errors.New("pod UID or container ID required")
+	}
 	tx, err := c.s.pool.Begin(ctx)
 	if err != nil {
 		return PodEventDeleteResult{}, err
@@ -402,7 +499,8 @@ func (c *Scoped) DeletePodEvents(ctx context.Context, ns, pod string) (PodEventD
 
 	result := PodEventDeleteResult{}
 	tag, err := tx.Exec(ctx,
-		`DELETE FROM binary_exec_events WHERE cluster_id = $1 AND ns = $2 AND pod = $3`, c.id, ns, pod)
+		`DELETE FROM binary_exec_events WHERE cluster_id = $1 AND ns = $2 AND pod = $3
+		  AND (($4<>'' AND pod_uid=$4) OR (pod_uid='' AND $5<>'' AND summary_container_id=$5))`, c.id, ns, pod, podUID, containerID)
 	if err != nil {
 		return PodEventDeleteResult{}, err
 	}
@@ -411,12 +509,16 @@ func (c *Scoped) DeletePodEvents(ctx context.Context, ns, pod string) (PodEventD
 	tag, err = tx.Exec(ctx, `
 		DELETE FROM anomaly_events
 		WHERE cluster_id = $1
-		  AND data->>'src_namespace' = $2 AND data->>'src_pod' = $3`, c.id, ns, pod)
+		  AND data->>'src_namespace' = $2 AND data->>'src_pod' = $3
+		  AND $4<>'' AND COALESCE(NULLIF(data->>'src_pod_uid',''),NULLIF(data->>'pod_uid',''),data->>'podUID','')=$4`, c.id, ns, pod, podUID)
 	if err != nil {
 		return PodEventDeleteResult{}, err
 	}
 	result.Anomaly = tag.RowsAffected()
 
+	if err := c.recordWatchClear(ctx, tx, ns, pod, podUID, containerID); err != nil {
+		return PodEventDeleteResult{}, err
+	}
 	if err := tx.Commit(ctx); err != nil {
 		return PodEventDeleteResult{}, err
 	}
@@ -433,7 +535,7 @@ func (c *Scoped) QueryBinaryEventSummary(ctx context.Context) ([]BinaryEventSumm
 			summary_container_id AS container_id,
 			COALESCE(syscall, '') AS sc,
 			COALESCE(NULLIF("binary", ''), NULLIF(process, ''), COALESCE(syscall, '')) AS bin,
-			COUNT(*),
+			SUM(COALESCE((data->>'repeatCount')::bigint,1))::bigint,
 			MAX(ts)
 		FROM binary_exec_events
 		WHERE cluster_id = $1 AND ts > NOW() - INTERVAL '24 hours'

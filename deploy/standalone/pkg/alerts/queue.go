@@ -38,26 +38,25 @@ type PushQueue[T any] struct {
 }
 
 type QueueStats struct {
-	Records int `json:"records"`
-	Bytes int64 `json:"bytes"`
+	CapacityBytes    int64   `json:"capacity_bytes"`
+	UsedBytes        int64   `json:"used_bytes"`
+	Full             bool    `json:"full"`
+	Quarantined      int     `json:"quarantined"`
+	Records          int     `json:"records"`
+	Bytes            int64   `json:"bytes"`
 	OldestAgeSeconds float64 `json:"oldest_age_seconds"`
-	Error string `json:"error,omitempty"`
+	Error            string  `json:"error,omitempty"`
 }
 
-// Stats reports durable backlog; capacity is bounded by available storage.
+// Stats counts committed queue files separately from pending and quarantined bytes.
 func (q *PushQueue[T]) Stats() QueueStats {
-	if q == nil { return QueueStats{} }
-	if q.spool == nil { return QueueStats{Records: len(q.ch)} }
-	files, err := q.spool.files(); if err != nil { return QueueStats{Error: err.Error()} }
-	out := QueueStats{Records: len(files)}
-	var oldest time.Time
-	for _, file := range files {
-		info, err := os.Stat(file); if os.IsNotExist(err) { continue }; if err != nil { out.Error = err.Error(); continue }
-		out.Bytes += info.Size()
-		if oldest.IsZero() || info.ModTime().Before(oldest) { oldest = info.ModTime() }
+	if q == nil {
+		return QueueStats{}
 	}
-	if !oldest.IsZero() { out.OldestAgeSeconds = max(0, time.Since(oldest).Seconds()) }
-	return out
+	if q.spool == nil {
+		return QueueStats{Records: len(q.ch)}
+	}
+	return q.spool.stats()
 }
 
 func NewPushQueue[T any](name string, capacity, maxBatch, attempts int, backoff, drainTimeout time.Duration,

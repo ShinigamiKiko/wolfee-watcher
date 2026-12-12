@@ -54,6 +54,10 @@ type Server struct {
 	podCache           *k8s.PodCache
 	eventsTotal        atomic.Int64
 	eventsAccepted     atomic.Int64
+	durableAccepted    atomic.Int64
+	deliveryFailures   atomic.Int64
+	lastDelivery       atomic.Int64
+	queueHealth        atomic.Pointer[alertspkg.QueueStats]
 	eventsRejected     atomic.Int64
 	eventsRateLimited  atomic.Int64
 	eventsBusy         atomic.Int64
@@ -108,11 +112,13 @@ func New(ctx context.Context, h *hub.Hub, addr string) *Server {
 					items = append(items, batch...)
 				}
 				if err := s.deliver(ctx, items); err != nil {
+					s.deliveryFailures.Add(1)
 					slog.Warn("tracee_delivery_retry", "error", err)
 					return false
 				}
 				return true
 			})
+		go s.monitorDelivery()
 		go func() { <-ctx.Done(); s.durableQueue.Close() }()
 	}
 
@@ -155,7 +161,26 @@ func (s *Server) deliver(ctx context.Context, items []queueItem) error {
 		return err
 	}
 	s.eventsAccepted.Add(int64(len(events)))
+	for _, ev := range events {
+		if deliverySample(ev.ID) {
+			slog.Info("tracee_delivery_sample", "stage", "published", "event_id", ev.ID)
+		}
+	}
+	s.lastDelivery.Store(time.Now().Unix())
 	return nil
+}
+
+// Keep the predicate in sync with the hub consumer and relay.
+func deliverySample(id string) bool {
+	if len(id) != 64 || id[:3] != "000" {
+		return false
+	}
+	for _, c := range id[3:] {
+		if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') {
+			return false
+		}
+	}
+	return true
 }
 
 func (item queueItem) enrich(cache *k8s.PodCache) bool {
@@ -178,6 +203,7 @@ func (s *Server) Run() error {
 	traceMux := http.NewServeMux()
 	traceMux.HandleFunc("/tracee/event", httputil.CORS(s.handleTracee))
 	traceMux.HandleFunc("/health", httputil.CORS(s.handleHealth))
+	traceMux.HandleFunc("/ready", s.handleReady)
 
 	traceeSrv := &http.Server{
 		Addr:              s.addr,

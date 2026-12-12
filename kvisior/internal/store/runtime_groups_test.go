@@ -118,3 +118,112 @@ func TestRuntimeGroupConcurrentReplay(t *testing.T) {
 		})
 	}
 }
+
+func TestExecutionGroupDimensions(t *testing.T) {
+	key := func(path, argv string, uid, result int) string {
+		ev := map[string]json.RawMessage{
+			"args":   json.RawMessage(`{"argv":` + argv + `}`),
+			"uid":    json.RawMessage(fmt.Sprint(uid)),
+			"source": json.RawMessage(fmt.Sprintf(`{"returnValue":%d}`, result)),
+		}
+		return executionGroupKey("base", path, ev)
+	}
+	first := key("/opt/a/job", `["job","a b"]`, 10, 0)
+	for _, got := range []string{
+		key("/opt/b/job", `["job","a b"]`, 10, 0),
+		key("/opt/a/job", `["job","a","b"]`, 10, 0),
+		key("/opt/a/job", `["job","a b"]`, 20, 0),
+		key("/opt/a/job", `["job","a b"]`, 10, 1),
+	} {
+		if got == first {
+			t.Fatal("different executions shared a group")
+		}
+	}
+}
+
+func TestConnectionGroupUsesPeer(t *testing.T) {
+	key := func(v string) string { return connectionGroupKey("base", json.RawMessage(v)) }
+	first := key(`{"addr":{"sin_addr":"127.0.0.1","sin_port":443}}`)
+	if first != key(`{"addr":{"sin_addr":"127.0.0.1","sin_port":"443"}}`) {
+		t.Fatal("numeric and string forms split")
+	}
+	if first == key(`{"addr":{"sin_addr":"127.0.0.1","sin_port":8443}}`) {
+		t.Fatal("ports conflated")
+	}
+	if key(`{"addr":{"sin6_addr":"::1","sin6_port":443}}`) == key(`{"addr":{"sin6_addr":"::1","sin6_port":8443}}`) {
+		t.Fatal("IPv6 ports conflated")
+	}
+}
+
+func TestExecutionGroupIdentityAndRepair(t *testing.T) {
+	dsn := os.Getenv("AUDIT_TEST_DSN")
+	if dsn == "" {
+		t.Skip("requires disposable migrated PostgreSQL")
+	}
+	ctx := context.Background()
+	pool, err := pgxpool.New(ctx, dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Close()
+	st, err := NewFromPool(ctx, pool)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cluster := fmt.Sprintf("exec-repair-%d", time.Now().UnixNano())
+	if err := st.EnsureCluster(ctx, cluster); err != nil {
+		t.Fatal(err)
+	}
+	var at time.Time
+	if err := pool.QueryRow(ctx, "SELECT starts_at FROM forensic_runtime_cutover WHERE singleton").Scan(&at); err != nil {
+		t.Fatal(err)
+	}
+	c := st.Cluster(cluster)
+	write := func(id string, offset time.Duration, enriched bool) json.RawMessage {
+		t.Helper()
+		ev := map[string]any{"event_id": id, "ts": at.Add(offset), "syscall": "execve", "process": "job", "containerId": "cid", "cmdline": "job", "execpath": "/opt/job", "uid": 1000}
+		if enriched {
+			ev["namespace"] = "ns"
+			ev["pod"] = "p"
+			ev["podUID"] = "pod-1"
+		}
+		raw, err := json.Marshal(ev)
+		if err != nil {
+			t.Fatal(err)
+		}
+		res, err := c.PersistSelectedRuntimeEvent(ctx, raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return res
+	}
+	write("first", time.Second, false)
+	write("first", time.Second, true)
+	write("second", 0, false)
+	page, err := c.QueryFilteredBinaryEvents(ctx, ForensicEventQuery{Namespace: "ns", Pod: "p", PodUID: "pod-1"})
+	if err != nil || len(page.Events) != 1 {
+		t.Fatal("missing repaired event", err)
+	}
+	var event struct {
+		PodUID      string
+		Namespace   string
+		Pod         string
+		Ts          time.Time
+		FirstSeen   time.Time
+		RepeatCount int
+	}
+	if err := json.Unmarshal(page.Events[0], &event); err != nil {
+		t.Fatal(err)
+	}
+	if event.PodUID != "pod-1" || event.Pod != "p" || event.Namespace != "ns" || event.RepeatCount != 2 || !event.FirstSeen.Equal(at) || !event.Ts.Equal(at.Add(time.Second)) {
+		t.Fatalf("incorrect group: %+v", event)
+	}
+	// Simulate an existing pre-upgrade row with the original receipt set.
+	old := runtimeGroupKey(at, "execve", "job", "job", "cid")
+	if _, err := pool.Exec(ctx, `UPDATE binary_exec_events SET event_hash=$2, data=jsonb_set(data,'{forensicGroup}',to_jsonb($2::text)) WHERE cluster_id=$1`, cluster, old); err != nil {
+		t.Fatal(err)
+	}
+	if got := write("first", time.Second, true); len(got) != 0 {
+		t.Fatal("legacy execution counted a second time")
+	}
+}

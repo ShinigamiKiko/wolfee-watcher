@@ -40,7 +40,7 @@ const WATCH_TABS = [
 ];
 
 export function PodDetail({ pod, allEvents = [], activeWatches = [], getSev, onEventsCleared }) {
-  const { events: liveEvents } = useBridge();
+  const { events: liveEvents, clearPodHistory } = useBridge();
   const [windowH, setWindowH] = useState(24);
   const [activeContainer, setActiveContainer] = useState(null);
   const [watching, setWatching] = useState(false);
@@ -48,6 +48,7 @@ export function PodDetail({ pod, allEvents = [], activeWatches = [], getSev, onE
   const [contentTab, setContentTab] = useState('syscalls');
   const [watchedSyscalls, setWatchedSyscalls] = useState([]);
   const [watchEvents, setWatchEvents] = useState([]);
+  const [watchStatus, setWatchStatus] = useState('');
   const [watchNoStore, setWatchNoStore] = useState(false);
   const [watchSaving, setWatchSaving] = useState(false);
   const [watchError, setWatchError] = useState(null);
@@ -88,29 +89,43 @@ export function PodDetail({ pod, allEvents = [], activeWatches = [], getSev, onE
     setWatchSource(active?.source || null);
   }, [activeWatches, pNS, pName]);
 
-  const fetchWatchEvents = async () => {
-    try {
-      const uid = pUID ? `&pod_uid=${encodeURIComponent(pUID)}` : '';
-      const container = pContainerID ? `&container_id=${encodeURIComponent(pContainerID)}` : '';
-      const res = await apiFetch(
-        `/v1/pod-syscall-events?ns=${encodeURIComponent(pNS)}&pod=${encodeURIComponent(pName)}${uid}${container}`,
-        { credentials: 'same-origin' },
-      );
-      if (res.ok) {
-        const data = await res.json();
-        setWatchEvents((data.events || []).map(e => (typeof e === 'string' ? JSON.parse(e) : e)));
-      }
-    } catch {}
-  };
-
   useEffect(() => {
-    if (watchedSyscalls.length === 0) {
-      setWatchEvents([]);
-      return;
-    }
-    fetchWatchEvents();
-    const t = setInterval(fetchWatchEvents, 30_000);
-    return () => clearInterval(t);
+    setWatchEvents([]);
+    setWatchStatus('');
+    if (!watchKey) return;
+    const controller = new AbortController();
+    const uid = pUID ? `&pod_uid=${encodeURIComponent(pUID)}` : '';
+    const container = pContainerID ? `&container_id=${encodeURIComponent(pContainerID)}` : '';
+    let timer;
+    const fetchWatchEvents = async () => {
+      let delay = 30000;
+      try {
+        const res = await apiFetch(
+          `/v1/pod-syscall-events?ns=${encodeURIComponent(pNS)}&pod=${encodeURIComponent(pName)}${uid}${container}`,
+          { credentials: 'same-origin', signal: controller.signal },
+        );
+        if (!res.ok) throw new Error();
+        const data = await res.json();
+        if (controller.signal.aborted) return;
+        setWatchEvents((data.events || []).map(e => (typeof e === 'string' ? JSON.parse(e) : e)));
+        if (data.replaying) delay = 3000;
+        setWatchStatus(
+          data.replaying
+            ? 'Restoring watched events from Kafka…'
+            : data.partial
+              ? 'Watch history is incomplete. Some older calls are unavailable.'
+              : '',
+        );
+      } catch {
+        if (!controller.signal.aborted) setWatchStatus('Could not refresh watched events. Retrying…');
+      }
+      if (!controller.signal.aborted) timer = setTimeout(fetchWatchEvents, delay);
+    };
+    void fetchWatchEvents();
+    return () => {
+      controller.abort();
+      clearTimeout(timer);
+    };
   }, [watchKey, pNS, pName, pUID, pContainerID]);
 
   useEffect(() => {
@@ -208,22 +223,18 @@ export function PodDetail({ pod, allEvents = [], activeWatches = [], getSev, onE
   };
 
   const clearEvents = async () => {
-    if (
-      !window.confirm(`Clear all runtime and anomaly events for pod "${pNS}/${pName}"?\n\nFS Diff will not be deleted.`)
-    )
-      return;
+    const target = pUID ? `pod UID ${pUID}` : `container ${pContainerID}`;
+    const scope = pUID ? 'runtime events and anomalies linked to this pod UID' : 'runtime events linked to this container';
+    if (!window.confirm(`Clear ${scope} for ${pNS}/${pName} (${target})?`)) return;
     setClearLoading(true);
     setClearError(null);
     try {
-      const res = await apiFetch(
-        `/v1/forensic-events/clear?ns=${encodeURIComponent(pNS)}&pod=${encodeURIComponent(pName)}`,
-        { method: 'POST', credentials: 'same-origin' },
-      );
+      const params = new URLSearchParams({ ns: pNS, pod: pName, pod_uid: pUID, container_id: pContainerID });
+      const res = await apiFetch(`/v1/forensic-events/clear?${params}`, { method: 'POST', credentials: 'same-origin' });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
-      pulled.clear();
-      setWatchEvents([]);
-      onEventsCleared?.(pName, pNS);
+      clearPodHistory(pNS, pName, pUID, pContainerID);
+      onEventsCleared?.();
     } catch (err) {
       setClearError(err.message || 'Failed to clear events');
     } finally {
@@ -333,14 +344,14 @@ export function PodDetail({ pod, allEvents = [], activeWatches = [], getSev, onE
           )}
         </div>
         <div className="fns-pod-hdr-right">
-          {isAdmin && (
+          {isAdmin && (pUID || pContainerID) && (
             <button className="fns-btn fns-btn--danger" disabled={clearLoading} onClick={clearEvents}>
               {clearLoading ? (
                 <>
                   <Icon name="loader" /> Clearing…
                 </>
               ) : (
-                'Clear all'
+                'Clear events'
               )}
             </button>
           )}
@@ -348,6 +359,7 @@ export function PodDetail({ pod, allEvents = [], activeWatches = [], getSev, onE
             <PodTerminal namespace={pNS} pod={pName} uid={pUID} preferred={activeContainer} />
           )}
           <LogsExport ns={pNS} pod={pName} container={activeContainer} gone={gone} />
+          {watchStatus && <span role="status">{watchStatus}</span>}
           {watchError && (
             <div role="alert" className="fns-snap-error">
               {watchError}

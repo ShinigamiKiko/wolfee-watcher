@@ -147,11 +147,5 @@ export function useForensicEvents({ ns, pod, podUID, containerID, gone, ready })
     };
   }, [ns, pod, podUID, containerID, gone, ready]);
 
-  const clear = () => {
-    setEvents([]);
-    cursorRef.current = 0;
-    seenRef.current = new Set();
-  };
-
-  return { events, coverage, clear, loadMore: () => run.current && loadOlder(run.current) };
+  return { events, coverage, loadMore: () => run.current && loadOlder(run.current) };
 }

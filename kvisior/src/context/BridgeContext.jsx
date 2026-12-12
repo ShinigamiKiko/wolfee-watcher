@@ -535,6 +535,17 @@ export function BridgeProvider({ children }) {
     return () => clearInterval(t);
   }, []);
 
+  const clearPodHistory = useCallback((ns, pod, podUID, containerID) => {
+    const keep = e => {
+      if (e.namespace !== ns || e.pod !== pod) return true;
+      const uid = e.podUID || e.pod_uid;
+      if (uid) return uid !== podUID;
+      return !containerID || (e.containerId || e.container_id) !== containerID;
+    };
+    pendingEventsRef.current = pendingEventsRef.current.filter(keep);
+    setEvents(prev => prev.filter(keep));
+  }, []);
+
   const clearTraceeEvents = useCallback(() => {
     pendingEventsRef.current = [];
     setEvents([]);
@@ -655,6 +666,7 @@ export function BridgeProvider({ children }) {
       k8sSeries,
       kafkaSeries,
       clearTraceeEvents,
+      clearPodHistory,
       clearAuditEvents,
       removeViolation,
       removeAuditViolation,
@@ -685,6 +697,7 @@ export function BridgeProvider({ children }) {
       k8sSeries,
       kafkaSeries,
       clearTraceeEvents,
+      clearPodHistory,
       clearAuditEvents,
       removeViolation,
       removeAuditViolation,

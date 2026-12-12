@@ -115,13 +115,8 @@ func (q *PushQueue[T]) diskLoop() {
 				backoff *= 2
 			}
 		}
-		for _, path := range files {
-			if err := os.Remove(path); err != nil {
-				q.LogErrOnce("remove acknowledged record: %v", err)
-			}
-		}
-		if err := syncDir(q.spool.dir); err != nil {
-			q.LogErrOnce("sync acknowledgement: %v", err)
+		if err := q.spool.acknowledge(files); err != nil {
+			q.LogErrOnce("remove acknowledged records: %v", err)
 		}
 		pending = pending[len(files):]
 	}

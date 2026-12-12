@@ -27,3 +27,21 @@ func TestHistoryWrapAndScope(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestHistoryByteLimitAndEdgeMode(t *testing.T) {
+	h := &Hub{}
+	data := make([]byte, historyByteLimit/3+1)
+	for i := byte(1); i <= 5; i++ {
+		data[0] = i
+		h.remember(data)
+	}
+	got := h.getHistory()
+	if len(got) != 2 || got[0][0] != 4 || got[1][0] != 5 || h.historyBytes != 2*len(data) {
+		t.Fatal("byte eviction lost ordering or retained old records")
+	}
+	edge := &Hub{historyDisabled: true}
+	edge.remember(data)
+	if edge.HistoryLen() != 0 || edge.memHistory != nil {
+		t.Fatal("unexpected local edge history")
+	}
+}

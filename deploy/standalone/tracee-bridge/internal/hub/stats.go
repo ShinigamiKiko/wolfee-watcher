@@ -40,7 +40,11 @@ func (h *Hub) ClientCount() int {
 func (h *Hub) HistoryLen() int {
 	h.mu.RLock()
 	defer h.mu.RUnlock()
-	return len(h.memHistory)
+	return h.historyCount
+}
+
+func (h *Hub) AlertRulesReady() bool {
+	return h.alerter == nil || (!h.PGMode() && !envBool("KVISIOR_EDGE_ALERTS", false)) || h.alerter.Ready()
 }
 
 func (h *Hub) PGMode() bool        { return h.pool != nil }

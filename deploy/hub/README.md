@@ -20,6 +20,20 @@ uses the cluster's existing TLS and service credentials.
 
 The hub Compose service defaults to 2 warm PostgreSQL connections and a maximum of 20. Override `HUB_DB_MIN_CONNS` and `HUB_DB_MAX_CONNS` to fit the database connection budget. For a custom deployment, use `pool_min_conns` and `pool_max_conns` in the hub DSN. The FS Diff handler limits acquisition and query execution together to three seconds.
 
+## Tracee delivery and Forensics
+
+The node relay journals the in-flight batch before handing it to the disk queue. Both relay and bridge limit queued files to 1 GiB each by default. Configure `TRACEE_SOURCE_SPOOL_MAX_BYTES` on Tracee and `TRACEE_INGEST_SPOOL_MAX_BYTES` on the bridge in bytes. Leave room for the active batch, quarantine, and filesystem overhead. When the bridge queue fills, its HTTP `/ready` probe on port 8080 fails and the relay retries. The HTTP `/health` response includes queue usage, oldest batch age, quarantine count and delivery counters. Sustained backpressure can exhaust upstream Tracee buffers. Events generated while the probe is down cannot be recovered from Kafka.
+
+For a hub with column-level grants, ensure its UI role can fill missing pod metadata before upgrading. Existing deployments with table-wide UPDATE on this table already have these permissions.
+
+```sql
+GRANT UPDATE (ns, pod, pod_uid, pod_ip) ON public.binary_exec_events TO ww_ui;
+```
+
+Only executions and policy-selected runtime events enter PostgreSQL. An invalid record rejected by PostgreSQL for a known input error goes to the Kafka quarantine topic. The hub waits for broker confirmation before advancing the source offset. Storage, permission and connection failures keep the offset pending. Monitor `tracee_consumer_stats` and compare the `event_id` on sampled `tracee_delivery_sample` entries across relay, bridge and hub. These counters restart with each process and can include redeliveries.
+
+Watch keeps up to 500 calls per pod instance and selected event type, with a 64 MiB payload budget per cluster. On restart it replays at most the last 24 hours within the active selection, 5,000 Kafka records per partition by default (`KVISIOR_WATCH_REPLAY_RECORDS`), 32 MiB expanded data and 45 seconds. The UI flags incomplete history. Clear uses pod UID and falls back to container ID for events with no UID. A cutoff in the watch settings keeps cleared calls out of subsequent replays.
+
 ## On-demand Kubernetes audit journal
 
 The Kubernetes audit log tab reads the selected control-plane node through the authenticated federation edge. The default window is 24 hours. Select 7 days or All available to include older files. The file selector jumps to an archive. Numbered pages share a snapshot of the retained files. The reader indexes offsets and time bounds in memory, then loads the requested 50, 100 or 150 events across file boundaries. Refresh opens a new snapshot. If a file expires, refresh the journal.

@@ -83,7 +83,7 @@ spec:
               value: {{ .Values.traceeBridge.components | default "" | quote }}
           readinessProbe:
             httpGet:
-              path: /health
+              path: /ready
               port: 8080
               scheme: HTTP
             initialDelaySeconds: 5

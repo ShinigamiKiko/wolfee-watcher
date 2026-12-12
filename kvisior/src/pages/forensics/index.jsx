@@ -62,6 +62,7 @@ export function Forensics() {
   const [view, setView] = useState('ns');
   const [activeNS, setActiveNS] = useState(null);
   const [activePod, setActivePod] = useState(null);
+  const [historyRevision, setHistoryRevision] = useState(0);
   const [sevModalOpen, setSevModalOpen] = useState(false);
 
   useEffect(() => {
@@ -112,7 +113,7 @@ export function Forensics() {
       controller.abort();
       clearTimeout(timer);
     };
-  }, [activePod, activeNS, view]);
+  }, [activePod, activeNS, view, historyRevision]);
 
   function openNS(ns) {
     setActiveNS(ns);
@@ -188,12 +189,14 @@ export function Forensics() {
       )}
       {view === 'detail' && activePod && (
         <PodDetail
+          key={historyRevision}
           pod={activePod}
           allEvents={anomalyEvents}
           activeWatches={activeWatches}
           getSev={getSev}
-          onEventsCleared={(name, namespace) => {
-            setAnomalies(prev => prev.filter(a => !(a.src_pod === name && a.src_namespace === namespace)));
+          onEventsCleared={() => {
+            setAnomalies([]);
+            setHistoryRevision(value => value + 1);
             overview.reload();
           }}
           onBack={() => goBack('pods')}

@@ -93,10 +93,23 @@ func (s *Server) handleTracee(w http.ResponseWriter, r *http.Request) {
 		deliveryErr = s.deliver(r.Context(), items)
 	}
 	if deliveryErr != nil {
+		s.eventsRejected.Add(int64(len(items)))
 		slog.Error("tracee_accept_failed", "error", deliveryErr)
 		w.Header().Set("Retry-After", "2")
 		http.Error(w, "event was not durably accepted", http.StatusServiceUnavailable)
 		return
+	}
+	s.durableAccepted.Add(int64(len(items)))
+	// Only return a bounded sample of mapper-generated IDs after durable acceptance.
+	samples := 0
+	for _, item := range items {
+		if deliverySample(item.Event.ID) {
+			w.Header().Add("X-Tracee-Sample", item.Event.ID)
+			samples++
+			if samples == 8 {
+				break
+			}
+		}
 	}
 	w.WriteHeader(http.StatusOK)
 }

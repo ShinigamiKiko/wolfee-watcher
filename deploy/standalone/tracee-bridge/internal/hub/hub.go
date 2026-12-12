@@ -26,19 +26,22 @@ const (
 )
 
 type Hub struct {
-	packRepeats    bool
-	groups         repeatGroups
-	packedSavings  atomic.Int64
-	mu             sync.RWMutex
-	clients        map[*client]struct{}
-	memHistory     [][]byte
-	historyStart   int
-	ctx            context.Context
-	producer       *kgo.Client
-	produceRecords func(context.Context, ...*kgo.Record) error
-	sseConsumer    *kgo.Client
-	kafkaTopic     string
-	pool           *pgxpool.Pool
+	packRepeats     bool
+	groups          repeatGroups
+	packedSavings   atomic.Int64
+	mu              sync.RWMutex
+	clients         map[*client]struct{}
+	memHistory      [][]byte
+	historyStart    int
+	historyCount    int
+	historyBytes    int
+	historyDisabled bool
+	ctx             context.Context
+	producer        *kgo.Client
+	produceRecords  func(context.Context, ...*kgo.Record) error
+	sseConsumer     *kgo.Client
+	kafkaTopic      string
+	pool            *pgxpool.Pool
 
 	cntReceived    atomic.Int64
 	cntPassed      atomic.Int64
@@ -79,12 +82,13 @@ func New(ctx context.Context, brokers []string, topic string, pgDSN string) *Hub
 		ctx = context.Background()
 	}
 	h := &Hub{
-		packRepeats:    envBool("TRACEE_KAFKA_PACK_REPEATS", false),
-		clients:        make(map[*client]struct{}),
-		maxClientDrops: int32(envInt("SSE_CLIENT_MAX_DROPS", int(defaultMaxDrops))),
-		debugLogs:      envBool("TRACEE_BRIDGE_DEBUG_LOGS", false),
-		ctx:            ctx,
-		kafkaTopic:     topic,
+		historyDisabled: !envBool("TRACEE_LOCAL_HISTORY", !envBool("KVISIOR_EDGE_ALERTS", false)),
+		packRepeats:     envBool("TRACEE_KAFKA_PACK_REPEATS", false),
+		clients:         make(map[*client]struct{}),
+		maxClientDrops:  int32(envInt("SSE_CLIENT_MAX_DROPS", int(defaultMaxDrops))),
+		debugLogs:       envBool("TRACEE_BRIDGE_DEBUG_LOGS", false),
+		ctx:             ctx,
+		kafkaTopic:      topic,
 	}
 
 	producer, err := kgo.NewClient(
@@ -121,6 +125,8 @@ func New(ctx context.Context, brokers []string, topic string, pgDSN string) *Hub
 				kgo.SeedBrokers(brokers...),
 				kgo.ConsumeTopics(topic),
 				kgo.ConsumeResetOffset(kgo.NewOffset().AtEnd()),
+				kgo.FetchMaxBytes(4<<20),
+				kgo.MaxConcurrentFetches(1),
 			)
 			if err != nil {
 				log.Fatalf("[hub] kafka sse consumer init: %v", err)

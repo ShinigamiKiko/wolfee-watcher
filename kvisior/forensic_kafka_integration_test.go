@@ -73,7 +73,7 @@ func TestForensicKafkaDeliveryAPI(t *testing.T) {
 		}
 	}
 	mux := http.NewServeMux()
-	registerForensicHistoryRoutes(mux, st, func(h http.Handler) http.Handler { return h })
+	registerForensicHistoryRoutes(mux, st, func(h http.Handler) http.Handler { return h }, nil)
 	query := func(path string, dest any) {
 		t.Helper()
 		w := httptest.NewRecorder()

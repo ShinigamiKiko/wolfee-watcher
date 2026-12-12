@@ -6,11 +6,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/wolfee-watcher/pkg/alerts/runtimewire"
 	"log/slog"
 	"time"
 
 	"github.com/twmb/franz-go/pkg/kgo"
+	"github.com/wolfee-watcher/pkg/alerts/runtimewire"
 	"github.com/wolfee-watcher/tracee-bridge/internal/mapper"
 )
 
@@ -18,6 +18,7 @@ import (
 func (h *Hub) runAlerts(brokers []string, topic string) {
 	client, err := kgo.NewClient(
 		kgo.SeedBrokers(brokers...), kgo.ConsumeTopics(topic),
+		kgo.FetchMaxBytes(4<<20), kgo.MaxConcurrentFetches(1),
 		kgo.ConsumerGroup("tracee-bridge-alerts"), kgo.DisableAutoCommit(),
 		kgo.BlockRebalanceOnPoll(), kgo.ConsumeResetOffset(kgo.NewOffset().AtStart()),
 	)
@@ -33,7 +34,7 @@ func (h *Hub) runAlerts(brokers []string, topic string) {
 		case <-time.After(time.Second):
 		}
 	}
-	consumeAlerts(h.ctx, client, func(ctx context.Context, record *kgo.Record) error {
+	consumeAlerts(h.ctx, client, h.alerter.WaitForRules, func(ctx context.Context, record *kgo.Record) error {
 		if h.alerter.RuleCount() == 0 {
 			return nil
 		}
@@ -47,7 +48,7 @@ func (h *Hub) runAlerts(brokers []string, topic string) {
 	})
 }
 
-func consumeAlerts(ctx context.Context, cl *kgo.Client, handle func(context.Context, *kgo.Record) error) {
+func consumeAlerts(ctx context.Context, cl *kgo.Client, waitForRules func(context.Context, time.Time) error, handle func(context.Context, *kgo.Record) error) {
 	// The client uses BlockRebalanceOnPoll. Finish commits and rewinds for this
 	// assignment before allowing a new owner to take any of these partitions.
 	defer cl.AllowRebalance()
@@ -82,6 +83,17 @@ func consumeAlerts(ctx context.Context, cl *kgo.Client, handle func(context.Cont
 		for _, e := range fetched.Errors() {
 			if !errors.Is(e.Err, context.DeadlineExceeded) {
 				slog.Warn("alert_fetch_failed", "partition", e.Partition, "error", e.Err)
+			}
+		}
+		if waitForRules != nil && !fetched.Empty() {
+			var newest time.Time
+			fetched.EachRecord(func(r *kgo.Record) {
+				if r.Timestamp.After(newest) {
+					newest = r.Timestamp
+				}
+			})
+			if err := waitForRules(ctx, newest); err != nil {
+				return
 			}
 		}
 		var completed, failed []*kgo.Record

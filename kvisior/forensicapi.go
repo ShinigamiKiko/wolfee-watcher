@@ -84,21 +84,24 @@ type forensicWatch interface {
 	GetWatch(context.Context, string, string) (store.PodWatchSelection, error)
 	SetWatch(context.Context, string, string, store.PodWatchSelection) error
 	DeleteWatch(context.Context, string, string) error
-	GetEvents(string, string, string, string) []json.RawMessage
+	WatchHistory(string, string, string, string) ([]json.RawMessage, bool, bool)
+	ClearEvents(string, string, string, string)
 }
 
 func registerForensicRoutes(mux *http.ServeMux, st *store.Store, localWatches forensicWatch, authed func(http.Handler) http.Handler, fed *federation, clusters map[string]bool, edgeWatches map[string]*podwatch.Manager) {
+	watchFor := func(r *http.Request) forensicWatch {
+		if p := edgeWatches[clusterctx.ForRead(r)]; p != nil {
+			return p
+		}
+		return localWatches
+	}
 	route := func(h func(http.ResponseWriter, *http.Request, forensicWatch)) http.Handler {
 		return fed.queueRoute(clusters, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			watches := localWatches
-			if p := edgeWatches[clusterctx.ForRead(r)]; p != nil {
-				watches = p
-			}
-			h(w, r, watches)
+			h(w, r, watchFor(r))
 		}))
 	}
 	if st != nil {
-		registerForensicHistoryRoutes(mux, st, authed)
+		registerForensicHistoryRoutes(mux, st, authed, watchFor)
 	}
 
 	mux.Handle("/v1/pod-watch", authed(mutationsRequireAdmin(route(func(w http.ResponseWriter, r *http.Request, watches forensicWatch) {
@@ -155,16 +158,16 @@ func registerForensicRoutes(mux *http.ServeMux, st *store.Store, localWatches fo
 			http.Error(w, `{"error":"ns and pod required"}`, http.StatusBadRequest)
 			return
 		}
-		evts := watches.GetEvents(ns, pod, podUID, containerID)
+		evts, replaying, partial := watches.WatchHistory(ns, pod, podUID, containerID)
 		if evts == nil {
 			evts = []json.RawMessage{}
 		}
 		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(map[string]any{"events": evts})
+		json.NewEncoder(w).Encode(map[string]any{"events": evts, "replaying": replaying, "partial": partial})
 	})))
 }
 
-func registerForensicHistoryRoutes(mux *http.ServeMux, st *store.Store, authed func(http.Handler) http.Handler) {
+func registerForensicHistoryRoutes(mux *http.ServeMux, st *store.Store, authed func(http.Handler) http.Handler, watchFor func(*http.Request) forensicWatch) {
 	var summaryCache forensicSummaryCache
 	mux.Handle("/v1/selected-runtime-events", authed(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet {
@@ -265,10 +268,21 @@ func registerForensicHistoryRoutes(mux *http.ServeMux, st *store.Store, authed f
 			http.Error(w, `{"error":"ns and pod required"}`, http.StatusBadRequest)
 			return
 		}
-		deleted, err := st.Cluster(clusterctx.ForRead(r)).DeletePodEvents(r.Context(), ns, pod)
+		podUID := r.URL.Query().Get("pod_uid")
+		containerID := r.URL.Query().Get("container_id")
+		if podUID == "" && containerID == "" {
+			http.Error(w, `{"error":"pod_uid or container_id required"}`, http.StatusBadRequest)
+			return
+		}
+		deleted, err := st.Cluster(clusterctx.ForRead(r)).DeletePodEvents(r.Context(), ns, pod, podUID, containerID)
 		if err != nil {
 			http.Error(w, `{"error":"database error"}`, http.StatusInternalServerError)
 			return
+		}
+		if watchFor != nil {
+			if watches := watchFor(r); watches != nil {
+				watches.ClearEvents(ns, pod, podUID, containerID)
+			}
 		}
 		summaryCache.invalidate(st.Cluster(clusterctx.ForRead(r)).ID())
 		w.Header().Set("Content-Type", "application/json")

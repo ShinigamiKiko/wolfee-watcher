@@ -3,12 +3,22 @@ function watchKey(event) {
   const ms = typeof ts === 'number' ? (ts < 1e12 ? ts * 1000 : ts) : Date.parse(ts);
   const container = event.containerId || event.container_id;
   if (!event.syscall || !container || !Number.isFinite(ms)) return null;
+  const execution = event.syscall === 'execve' || event.syscall === 'execveat';
+  const addr = event.args?.addr || event.args?.address || event.args?.sockaddr;
+  const peer =
+    event.syscall === 'connect'
+      ? [addr?.sin_addr ?? addr?.sin6_addr, String(addr?.sin_port ?? addr?.sin6_port ?? event.args?.port ?? '')]
+      : [];
   return JSON.stringify([
     Math.floor(ms / 300000),
     event.syscall,
     event.cmdline || event.execpath || '',
     event.process || '',
     container,
+    ...peer,
+    ...(execution
+      ? [event.execpath || event.binary || '', event.args?.argv, event.uid, event.source?.returnValue]
+      : []),
   ]);
 }
 
@@ -23,7 +33,7 @@ export function mergeWatchGroups(history, watched) {
   const receipts = new Map();
   const savedIDs = new Set(history.map(deliveryID));
   for (let i = 0; i < history.length; i++) {
-    if (history[i].forensicGroup?.startsWith('fg4:')) saved.set(watchKey(history[i]), i);
+    if (/^fg[45]:/.test(history[i].forensicGroup)) saved.set(watchKey(history[i]), i);
   }
   for (const event of watched) {
     const key = watchKey(event);

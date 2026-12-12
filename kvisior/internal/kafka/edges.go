@@ -113,6 +113,7 @@ func RunEdges(ctx context.Context, path string, pub hub.Publisher, st *store.Sto
 			break
 		}
 		c.captureEdgeWatch = true
+		c.warmWatch = func(ctx context.Context) { WarmWatchRing(ctx, seeds, edge.Topic, watch, kgo.Dialer(dial)) }
 		consumers[edge.Cluster] = c
 		if edge.AgentTopic != "" || edge.AgentKeyFile != "" {
 			var key []byte
