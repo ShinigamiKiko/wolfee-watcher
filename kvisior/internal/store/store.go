@@ -73,6 +73,11 @@ func NewFromPool(ctx context.Context, pool *pgxpool.Pool) (*Store, error) {
 		}
 		return nil, fmt.Errorf("store: schema not ready (run central-migrate): %w", err)
 	}
+	// A missing receipt migration would otherwise stall ingestion only
+	// when the first selected runtime event arrives.
+	if _, err := pool.Exec(ctx, "SELECT local_receipt_count FROM binary_exec_events LIMIT 0"); err != nil {
+		return nil, fmt.Errorf("store: runtime schema not ready (run central-migrate 0033 or later): %w", err)
+	}
 	slog.Info("schema_ready", "component", "kvisior/store")
 	return &Store{pool: pool}, nil
 }

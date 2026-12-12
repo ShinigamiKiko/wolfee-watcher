@@ -13,6 +13,7 @@ import (
 	"github.com/wolfee-watcher/kvisior/internal/podwatch"
 	"github.com/wolfee-watcher/kvisior/internal/rules"
 	"github.com/wolfee-watcher/kvisior/internal/store"
+	"github.com/wolfee-watcher/kvisior/internal/watchring"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -25,7 +26,7 @@ func TestForensicKafkaDeliveryAPI(t *testing.T) {
 	if broker == "" || topic == "" || dsn == "" {
 		t.Skip("requires source fixture in disposable Kafka and migrated PostgreSQL")
 	}
-	ctx, stop := context.WithTimeout(context.Background(), 90*time.Second)
+	ctx, stop := context.WithTimeout(context.Background(), 6*time.Minute)
 	defer stop()
 	pool, err := pgxpool.New(ctx, dsn)
 	if err != nil {
@@ -37,7 +38,22 @@ func TestForensicKafkaDeliveryAPI(t *testing.T) {
 		t.Fatal(err)
 	}
 	scope := st.Cluster(clusterctx.Local())
-	watch := podwatch.New(scope, nil)
+	// A watch only populates volatile history. A matching policy is required
+	// to persist connect, whereas execve is kept independently.
+	watch := podwatch.New(scope, watchring.New(ctx))
+	ruleID := "control-" + topic
+	if _, err := pool.Exec(ctx, `INSERT INTO runtime_policies (id,data,active_from)
+		VALUES ($1,jsonb_build_object('id',$1::text,'name','control connect','syscall','connect',
+		'namespace',$2::text,'enabled',true,'detType','Syscall','sev','low'),now()-interval '1 hour')`, ruleID, topic); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		cleanup, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if _, err := pool.Exec(cleanup, `DELETE FROM runtime_policies WHERE id=$1`, ruleID); err != nil {
+			t.Error(err)
+		}
+	}()
 	if err := watch.SetWatch(ctx, topic, "probe", store.PodWatchSelection{Syscalls: []string{"connect"}}); err != nil {
 		t.Fatal(err)
 	}
@@ -87,14 +103,24 @@ func TestForensicKafkaDeliveryAPI(t *testing.T) {
 	}
 	var summary forensicSummary
 	query("/v1/forensic-summary", &summary)
-	var groups int
+	var total int
 	for _, s := range summary.Events {
 		if s.Namespace == topic {
-			groups += s.Count
+			total += s.Count
 		}
 	}
-	if groups != 2501 {
-		t.Fatalf("namespace shows %d rows", groups)
+	if total != 5000 {
+		t.Fatalf("namespace shows %d events", total)
+	}
+	// This fixture falls into one five-minute window. The legacy layout
+	// predating cutover has one row per connection and one execution group.
+	var grouped bool
+	if err := pool.QueryRow(ctx, `SELECT min(ts) >= (SELECT starts_at FROM forensic_runtime_cutover WHERE singleton) FROM binary_exec_events WHERE cluster_id=$1 AND ns=$2 AND pod_uid='verify-uid'`, scope.ID(), topic).Scan(&grouped); err != nil {
+		t.Fatal(err)
+	}
+	wantRows := 2501
+	if grouped {
+		wantRows = 2
 	}
 	var cursor int64
 	ids := map[string]bool{}
@@ -120,7 +146,7 @@ func TestForensicKafkaDeliveryAPI(t *testing.T) {
 			case "execve":
 				execs += ev.RepeatCount
 			case "connect":
-				connections++
+				connections += max(1, ev.RepeatCount)
 			default:
 				t.Fatalf("unselected syscall %s", ev.Syscall)
 			}
@@ -133,8 +159,8 @@ func TestForensicKafkaDeliveryAPI(t *testing.T) {
 		}
 		cursor = page.Cursor
 	}
-	if len(ids) != groups || execs != 2500 || connections != 2500 {
-		t.Fatalf("summary=%d detail=%d executions=%d watched=%d", groups, len(ids), execs, connections)
+	if len(ids) != wantRows || execs+connections != total || execs != 2500 || connections != 2500 {
+		t.Fatalf("summary=%d detail=%d executions=%d selected=%d", total, len(ids), execs, connections)
 	}
-	t.Logf("Kafka offsets=10100; UI rows=%d; executions=%d; selected connect=%d; unselected read=0", groups, execs, connections)
+	t.Logf("Kafka offsets=10100; UI rows=%d; executions=%d; selected connect=%d; unselected read=0", len(ids), execs, connections)
 }

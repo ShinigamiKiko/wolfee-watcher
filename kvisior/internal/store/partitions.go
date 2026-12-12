@@ -25,21 +25,27 @@ const (
 
 func (s *Store) sweepExpiredRows(ctx context.Context, table string, ttl time.Duration) (int64, error) {
 	interval := fmt.Sprintf("%d seconds", int64(ttl.Seconds()))
+	batchSize := sweepBatchSize
+	if table == "binary_exec_events" {
+		// Deleting one group also deletes all of its delivery receipts.
+		// Keep transactions smaller without reducing the hourly row budget.
+		batchSize = 500
+	}
 	query := fmt.Sprintf(`
 		DELETE FROM %s
 		WHERE ctid IN (
 			SELECT ctid FROM %s WHERE ts < NOW() - $1::interval LIMIT %d
-		)`, table, table, sweepBatchSize)
+		)`, table, table, batchSize)
 
 	var total int64
-	for batch := 0; batch < sweepMaxBatches; batch++ {
+	for batch := 0; batch < sweepMaxBatches*sweepBatchSize/batchSize; batch++ {
 		tag, err := s.pool.Exec(ctx, query, interval)
 		if err != nil {
 			return total, err
 		}
 		n := tag.RowsAffected()
 		total += n
-		if n < sweepBatchSize {
+		if n < int64(batchSize) {
 			break
 		}
 		if ctx.Err() != nil {

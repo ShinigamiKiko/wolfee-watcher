@@ -71,7 +71,16 @@ var v0012DDL = []string{
 	`CREATE UNIQUE INDEX IF NOT EXISTS idx_kv_viol_fp
 	 ON kvisior_violations(cluster_id, fingerprint) WHERE fingerprint != ''`,
 
-	`DROP INDEX IF EXISTS idx_anomaly_events_ext_id`,
+	// Only replace the original single-column index. On subsequent runs
+	// the composite index backs the v0031 anomaly receipt foreign key.
+	`DO $$
+	BEGIN
+	  IF EXISTS (SELECT 1 FROM pg_index
+	             WHERE indexrelid = to_regclass('idx_anomaly_events_ext_id')
+	               AND indrelid = 'anomaly_events'::regclass AND indnkeyatts = 1) THEN
+	    DROP INDEX idx_anomaly_events_ext_id;
+	  END IF;
+	END $$`,
 	`CREATE UNIQUE INDEX IF NOT EXISTS idx_anomaly_events_ext_id
 	 ON anomaly_events(cluster_id, ext_id)`,
 

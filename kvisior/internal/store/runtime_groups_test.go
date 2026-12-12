@@ -63,13 +63,13 @@ func TestRuntimeGroupConcurrentReplay(t *testing.T) {
 			t.Error(err)
 		}
 	}
-	var rows, repeats, legacyReceipts int
+	var rows, repeats, receipts int
 	if err := pool.QueryRow(ctx, `SELECT count(*),coalesce(max((data->>'repeatCount')::int),0),
- (SELECT count(*) FROM binary_exec_receipts WHERE cluster_id=$1) FROM binary_exec_events WHERE cluster_id=$1`, cluster).Scan(&rows, &repeats, &legacyReceipts); err != nil {
+ (SELECT count(*) FROM binary_exec_receipts WHERE cluster_id=$1) FROM binary_exec_events WHERE cluster_id=$1`, cluster).Scan(&rows, &repeats, &receipts); err != nil {
 		t.Fatal(err)
 	}
-	if rows != 1 || repeats != n || legacyReceipts != 0 {
-		t.Fatalf("history rows=%d, repeats=%d, additional receipt rows=%d", rows, repeats, legacyReceipts)
+	if rows != 1 || repeats != n || receipts != n {
+		t.Fatalf("history rows=%d, repeats=%d, receipt rows=%d", rows, repeats, receipts)
 	}
 	if got, err := c.PersistSelectedRuntimeEvent(ctx, event(0)); err != nil || len(got) != 0 {
 		t.Fatalf("replayed SSE update=%s err=%v", got, err)
@@ -216,9 +216,16 @@ func TestExecutionGroupIdentityAndRepair(t *testing.T) {
 	if event.PodUID != "pod-1" || event.Pod != "p" || event.Namespace != "ns" || event.RepeatCount != 2 || !event.FirstSeen.Equal(at) || !event.Ts.Equal(at.Add(time.Second)) {
 		t.Fatalf("incorrect group: %+v", event)
 	}
-	// Simulate an existing pre-upgrade row with the original receipt set.
+	// Recreate the legacy layout, including its JSONB receipts, before
+	// replaying the execution under the more precise fg5 key.
 	old := runtimeGroupKey(at, "execve", "job", "job", "cid")
-	if _, err := pool.Exec(ctx, `UPDATE binary_exec_events SET event_hash=$2, data=jsonb_set(data,'{forensicGroup}',to_jsonb($2::text)) WHERE cluster_id=$1`, cluster, old); err != nil {
+	if _, err := pool.Exec(ctx, `WITH moved AS (
+		DELETE FROM binary_exec_receipts WHERE cluster_id=$1 RETURNING event_hash
+	)
+	UPDATE binary_exec_events SET event_hash=$2, data=jsonb_set(data,'{forensicGroup}',to_jsonb($2::text)),
+		seen_receipts=(SELECT jsonb_object_agg(right(event_hash,64),true) FROM moved)
+			|| jsonb_build_object('count',local_receipt_count), local_receipt_count=NULL
+	WHERE cluster_id=$1`, cluster, old); err != nil {
 		t.Fatal(err)
 	}
 	if got := write("first", time.Second, true); len(got) != 0 {

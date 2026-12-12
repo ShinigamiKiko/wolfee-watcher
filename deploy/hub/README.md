@@ -24,10 +24,11 @@ The hub Compose service defaults to 2 warm PostgreSQL connections and a maximum 
 
 The node relay journals the in-flight batch before handing it to the disk queue. Both relay and bridge limit queued files to 1 GiB each by default. Configure `TRACEE_SOURCE_SPOOL_MAX_BYTES` on Tracee and `TRACEE_INGEST_SPOOL_MAX_BYTES` on the bridge in bytes. Leave room for the active batch, quarantine, and filesystem overhead. When the bridge queue fills, its HTTP `/ready` probe on port 8080 fails and the relay retries. The HTTP `/health` response includes queue usage, oldest batch age, quarantine count and delivery counters. Sustained backpressure can exhaust upstream Tracee buffers. Events generated while the probe is down cannot be recovered from Kafka.
 
-For a hub with column-level grants, ensure its UI role can fill missing pod metadata before upgrading. Existing deployments with table-wide UPDATE on this table already have these permissions.
+After applying migration `0033-runtime-receipts` and before switching the hub, check that its UI role can update pod metadata and the local delivery count. For deployments with column-level permissions, grant the following access.
 
 ```sql
-GRANT UPDATE (ns, pod, pod_uid, pod_ip) ON public.binary_exec_events TO ww_ui;
+GRANT UPDATE (ns, pod, pod_uid, pod_ip, local_receipt_count) ON public.binary_exec_events TO ww_ui;
+GRANT SELECT, INSERT ON public.binary_exec_receipts TO ww_ui;
 ```
 
 Only executions and policy-selected runtime events enter PostgreSQL. An invalid record rejected by PostgreSQL for a known input error goes to the Kafka quarantine topic. The hub waits for broker confirmation before advancing the source offset. Storage, permission and connection failures keep the offset pending. Monitor `tracee_consumer_stats` and compare the `event_id` on sampled `tracee_delivery_sample` entries across relay, bridge and hub. These counters restart with each process and can include redeliveries.
@@ -36,7 +37,11 @@ Watch keeps up to 500 calls per pod instance and selected event type, with a 64 
 
 ### Forensic history and recovery
 
-Apply schema migration `0032-forensic-clear` before switching the hub. It adds `forensic_clear_cutoffs` with read/write privileges for `ww_ui` and read privileges for `ww_anomaly`. The hub remembers Clear per cluster, namespace, pod and UID or container ID for 30 days. It suppresses earlier execution and anomaly replays, including a write waiting behind the Clear transaction. Existing deletions have no retroactive cutoff. A new pod with the same name and a different UID keeps its own history.
+Apply `0033-runtime-receipts` before starting the new hub. Switch all runtime writers together. Each selected delivery adds a group-scoped hash to `binary_exec_receipts` in the same transaction as the group update. Existing `seen_receipts` sets stay readable and no longer grow. The local count is independent of the maximum reported by a federated snapshot. Clear and the 24-hour history sweep remove associated receipts by cascade.
+
+To roll back to a writer older than 0033, stop ingestion first. Run [the receipt rollback](rollback-runtime-receipts.sql) as the database owner while the writers are stopped, then start the old hub. This restores the older receipt sets for groups touched since the upgrade. It can generate substantial WAL on busy clusters. The additive column remains available for a later upgrade.
+
+Migration `0032-forensic-clear` adds `forensic_clear_cutoffs` with read/write privileges for `ww_ui` and read privileges for `ww_anomaly`. The hub remembers Clear per cluster, namespace, pod and UID or container ID for 30 days. It suppresses earlier execution and anomaly replays, including a write waiting behind the Clear transaction. Existing deletions have no retroactive cutoff. A new pod with the same name and a different UID keeps its own history.
 
 The summary, pod activity chart and history endpoint use a 24-hour window. A repeat group uses its latest timestamp. Each continuously enabled Watch event keeps its start time through selection changes. The UI retries unavailable history, including for terminated pods. UID takes precedence over container IDs. Historical records with only an IP still cannot distinguish reuse of the same address by a pod with the same name.
 

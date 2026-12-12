@@ -95,18 +95,33 @@ const earliestGroupTime = `LEAST(EXCLUDED.ts, binary_exec_events.ts,
       WHEN 'string' THEN ((` + priorTime + `) #>> '{}')::timestamptz
  END)`
 
-// An enriched replay may fill missing ownership even when its receipt has
-// already been recorded. Never increment the repeat count for that replay.
-const receiptCount = `coalesce((binary_exec_events.seen_receipts->>'count')::bigint,0)
- + CASE WHEN binary_exec_events.seen_receipts ? $15::text THEN 0 ELSE 1 END`
+// Federated snapshots can be ahead of local delivery. Only new local
+// receipts advance this counter. The old JSONB set is read-only after upgrade.
+const localReceiptCount = `coalesce(binary_exec_events.local_receipt_count,
+ (binary_exec_events.seen_receipts->>'count')::bigint,0) + EXCLUDED.local_receipt_count`
 
-const persistRuntimeGroup = `INSERT INTO binary_exec_events
- (cluster_id,event_id,event_hash,ts,ns,pod,pod_uid,pod_ip,container,node,"binary",process,cmdline,data,seen_receipts)
+// Receipts used to be scoped to a single group. Preserve that scope even
+// for sources that reuse an id across windows. The deferred FK guarantees
+// that the receipt and group commit together and that Clear removes both.
+// A conflict still reaches the parent so an enriched replay can repair it.
+const persistRuntimeGroup = `WITH legacy AS (
+ SELECT event_hash FROM binary_exec_events
+ WHERE cluster_id=$1 AND event_hash IN ($3,$16) AND seen_receipts ? $15::text
+), eligible AS (
+ SELECT 1 WHERE ` + runtimeWriteAllowed + `
+ AND NOT EXISTS (SELECT 1 FROM legacy WHERE event_hash<>$3)
+), accepted AS (
+ INSERT INTO binary_exec_receipts(cluster_id,event_hash,group_hash)
+ SELECT $1,$3::text||':'||$15::text,$3 FROM eligible
+ WHERE NOT EXISTS (SELECT 1 FROM legacy)
+ ON CONFLICT DO NOTHING RETURNING 1
+)
+ INSERT INTO binary_exec_events
+ (cluster_id,event_id,event_hash,ts,ns,pod,pod_uid,pod_ip,container,node,"binary",process,cmdline,data,local_receipt_count)
  SELECT $1,NULLIF($2,''),$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,
-         $14::jsonb||jsonb_build_object('forensicGroup',$3::text,'repeatCount',1,'firstSeen',$4::timestamptz),jsonb_build_object($15::text,true,'count',1)
- WHERE ` + runtimeWriteAllowed + ` AND NOT EXISTS (
-   SELECT 1 FROM binary_exec_events
-   WHERE $16::text <> $3::text AND cluster_id=$1 AND event_hash=$16 AND seen_receipts ? $15::text)
+         $14::jsonb||jsonb_build_object('forensicGroup',$3::text,'repeatCount',1,'firstSeen',$4::timestamptz),
+         CASE WHEN EXISTS (SELECT 1 FROM accepted) THEN 1 ELSE 0 END
+ FROM eligible
  ON CONFLICT(cluster_id,event_hash) DO UPDATE SET
  id=GREATEST(binary_exec_events.id,EXCLUDED.id),
  ts=GREATEST(binary_exec_events.ts,EXCLUDED.ts),
@@ -114,8 +129,7 @@ const persistRuntimeGroup = `INSERT INTO binary_exec_events
  pod=COALESCE(NULLIF(binary_exec_events.pod,''),EXCLUDED.pod),
  pod_uid=COALESCE(NULLIF(binary_exec_events.pod_uid,''),EXCLUDED.pod_uid),
  pod_ip=COALESCE(NULLIF(binary_exec_events.pod_ip,''),EXCLUDED.pod_ip),
- seen_receipts=coalesce(binary_exec_events.seen_receipts,'{}'::jsonb)||jsonb_build_object(
-   $15::text,true,'count',` + receiptCount + `),
+ local_receipt_count=` + localReceiptCount + `,
  data=binary_exec_events.data || jsonb_build_object(
    'ts',GREATEST(binary_exec_events.ts,EXCLUDED.ts),
    'firstSeen',` + earliestGroupTime + `,
@@ -123,8 +137,8 @@ const persistRuntimeGroup = `INSERT INTO binary_exec_events
    'pod',COALESCE(NULLIF(binary_exec_events.pod,''),EXCLUDED.pod),
    'podUID',COALESCE(NULLIF(binary_exec_events.pod_uid,''),EXCLUDED.pod_uid),
    'podIP',COALESCE(NULLIF(binary_exec_events.pod_ip,''),EXCLUDED.pod_ip),
-   'repeatCount',greatest((binary_exec_events.data->>'repeatCount')::bigint,` + receiptCount + `))
- WHERE NOT (coalesce(binary_exec_events.seen_receipts,'{}'::jsonb) ? $15::text)
+   'repeatCount',greatest((binary_exec_events.data->>'repeatCount')::bigint,` + localReceiptCount + `))
+ WHERE EXCLUDED.local_receipt_count=1
     OR (binary_exec_events.ns='' AND EXCLUDED.ns<>'')
     OR (binary_exec_events.pod='' AND EXCLUDED.pod<>'')
     OR (binary_exec_events.pod_uid='' AND EXCLUDED.pod_uid<>'')
