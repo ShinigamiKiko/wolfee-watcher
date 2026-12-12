@@ -31,7 +31,7 @@ func deliverySampleID(ev map[string]any) string {
 		return ""
 	}
 	for _, ch := range id[3:] {
-		if !(ch >= '0' && ch <= '9' || ch >= 'a' && ch <= 'f') {
+		if (ch < '0' || ch > '9') && (ch < 'a' || ch > 'f') {
 			return ""
 		}
 	}

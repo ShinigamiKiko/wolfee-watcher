@@ -242,7 +242,7 @@ func (h *Hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	control := http.NewResponseController(w)
 	write := func(data string) error {
 		_ = control.SetWriteDeadline(time.Now().Add(15 * time.Second))
-		defer control.SetWriteDeadline(time.Time{})
+		defer func() { _ = control.SetWriteDeadline(time.Time{}) }()
 		if data != "" {
 			if _, err := io.WriteString(w, data); err != nil {
 				return err

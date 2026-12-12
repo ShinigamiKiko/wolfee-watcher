@@ -141,7 +141,7 @@ func decodeAlertLog(body []byte) ([]alertLogReq, bool) {
 			return nil, false
 		}
 		for _, ch := range a.DeliveryID {
-			if !(ch >= '0' && ch <= '9' || ch >= 'a' && ch <= 'f') {
+			if (ch < '0' || ch > '9') && (ch < 'a' || ch > 'f') {
 				return nil, false
 			}
 		}

@@ -267,7 +267,7 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 			return err
 		}
 		_ = control.SetWriteDeadline(time.Now().Add(15 * time.Second))
-		defer control.SetWriteDeadline(time.Time{})
+		defer func() { _ = control.SetWriteDeadline(time.Time{}) }()
 		if _, err := io.WriteString(w, "data: "+string(b)+"\n\n"); err != nil {
 			return err
 		}
