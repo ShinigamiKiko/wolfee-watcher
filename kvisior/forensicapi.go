@@ -4,7 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"net/url"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -64,11 +66,16 @@ func (c *forensicSummaryCache) get(ctx context.Context, id string, load func(con
 	}
 	value, err, pending := e.value, e.err, e.pending
 	c.mu.Unlock()
-	if value != nil {
+	// Keep warm reads non-blocking during a refresh. Once a refresh has
+	// failed, report unavailability until a successful replacement exists.
+	if value != nil && err == nil {
 		return value, nil
 	}
 	if pending == nil {
-		return nil, err
+		if err != nil {
+			return nil, err
+		}
+		return value, nil
 	}
 	select {
 	case <-ctx.Done():
@@ -77,15 +84,39 @@ func (c *forensicSummaryCache) get(ctx context.Context, id string, load func(con
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return e.value, e.err
+	if e.err != nil {
+		return nil, e.err
+	}
+	return e.value, nil
+}
+
+// Include the original single-ID fields for older clients. Preserve order
+// when combining them with a pod's full list of container IDs.
+func podContainers(q url.Values) (string, []string) {
+	var ids []string
+	seen := map[string]bool{}
+	for _, id := range append([]string{q.Get("container_id"), q.Get("containerID")}, strings.Split(q.Get("container_ids"), ",")...) {
+		id = strings.TrimSpace(id)
+		if _, v, ok := strings.Cut(id, "://"); ok {
+			id = v
+		}
+		if id != "" && !seen[id] {
+			ids = append(ids, id)
+			seen[id] = true
+		}
+	}
+	if len(ids) == 0 {
+		return "", nil
+	}
+	return ids[0], ids[1:]
 }
 
 type forensicWatch interface {
 	GetWatch(context.Context, string, string) (store.PodWatchSelection, error)
 	SetWatch(context.Context, string, string, store.PodWatchSelection) error
 	DeleteWatch(context.Context, string, string) error
-	WatchHistory(string, string, string, string) ([]json.RawMessage, bool, bool)
-	ClearEvents(string, string, string, string)
+	WatchHistory(string, string, string, string, ...string) ([]json.RawMessage, bool, bool)
+	ClearEventsAt(string, string, string, string, time.Time, ...string)
 }
 
 func registerForensicRoutes(mux *http.ServeMux, st *store.Store, localWatches forensicWatch, authed func(http.Handler) http.Handler, fed *federation, clusters map[string]bool, edgeWatches map[string]*podwatch.Manager) {
@@ -153,12 +184,16 @@ func registerForensicRoutes(mux *http.ServeMux, st *store.Store, localWatches fo
 		ns := r.URL.Query().Get("ns")
 		pod := r.URL.Query().Get("pod")
 		podUID := r.URL.Query().Get("pod_uid")
-		containerID := r.URL.Query().Get("container_id")
+		containerID, more := podContainers(r.URL.Query())
 		if ns == "" || pod == "" {
 			http.Error(w, `{"error":"ns and pod required"}`, http.StatusBadRequest)
 			return
 		}
-		evts, replaying, partial := watches.WatchHistory(ns, pod, podUID, containerID)
+		var evts []json.RawMessage
+		var replaying, partial bool
+		if podUID != "" || containerID != "" {
+			evts, replaying, partial = watches.WatchHistory(ns, pod, podUID, containerID, more...)
+		}
 		if evts == nil {
 			evts = []json.RawMessage{}
 		}
@@ -229,7 +264,7 @@ func registerForensicHistoryRoutes(mux *http.ServeMux, st *store.Store, authed f
 			return &forensicSummary{Events: events, Anomalies: counts}, nil
 		})
 		if err != nil {
-			http.Error(w, `{"error":"database error"}`, http.StatusInternalServerError)
+			http.Error(w, "summary unavailable", http.StatusServiceUnavailable)
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
@@ -247,7 +282,8 @@ func registerForensicHistoryRoutes(mux *http.ServeMux, st *store.Store, authed f
 			http.Error(w, "invalid cursor", 400)
 			return
 		}
-		rows, err := st.Cluster(clusterctx.ForRead(r)).QueryPodAnomalies(r.Context(), q.Get("ns"), q.Get("pod"), q.Get("pod_uid"), q.Get("pod_ip"), before)
+		first, more := podContainers(q)
+		rows, err := st.Cluster(clusterctx.ForRead(r)).QueryPodAnomalies(r.Context(), q.Get("ns"), q.Get("pod"), q.Get("pod_uid"), q.Get("pod_ip"), before, append([]string{first}, more...)...)
 		if err != nil {
 			http.Error(w, "history unavailable", 500)
 			return
@@ -269,25 +305,25 @@ func registerForensicHistoryRoutes(mux *http.ServeMux, st *store.Store, authed f
 			return
 		}
 		podUID := r.URL.Query().Get("pod_uid")
-		containerID := r.URL.Query().Get("container_id")
+		containerID, more := podContainers(r.URL.Query())
 		if podUID == "" && containerID == "" {
 			http.Error(w, `{"error":"pod_uid or container_id required"}`, http.StatusBadRequest)
 			return
 		}
-		deleted, err := st.Cluster(clusterctx.ForRead(r)).DeletePodEvents(r.Context(), ns, pod, podUID, containerID)
+		deleted, err := st.Cluster(clusterctx.ForRead(r)).DeletePodEvents(r.Context(), ns, pod, podUID, containerID, more...)
 		if err != nil {
 			http.Error(w, `{"error":"database error"}`, http.StatusInternalServerError)
 			return
 		}
 		if watchFor != nil {
 			if watches := watchFor(r); watches != nil {
-				watches.ClearEvents(ns, pod, podUID, containerID)
+				watches.ClearEventsAt(ns, pod, podUID, containerID, deleted.ClearedAt, more...)
 			}
 		}
 		summaryCache.invalidate(st.Cluster(clusterctx.ForRead(r)).ID())
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{
-			"runtime_deleted": deleted.Runtime,
+			"runtime_deleted": deleted.Runtime, "cleared_at": deleted.ClearedAt,
 			"anomaly_deleted": deleted.Anomaly,
 		})
 	}))))
@@ -299,7 +335,7 @@ func registerForensicHistoryRoutes(mux *http.ServeMux, st *store.Store, authed f
 		}
 		ns, pod := r.URL.Query().Get("ns"), r.URL.Query().Get("pod")
 		podUID := r.URL.Query().Get("pod_uid")
-		containerID := r.URL.Query().Get("container_id")
+		containerID, more := podContainers(r.URL.Query())
 		if ns == "" || pod == "" {
 			http.Error(w, `{"error":"ns and pod required"}`, http.StatusBadRequest)
 			return
@@ -309,7 +345,7 @@ func registerForensicHistoryRoutes(mux *http.ServeMux, st *store.Store, authed f
 		sinceID, _ := strconv.ParseInt(r.URL.Query().Get("since_id"), 10, 64)
 		beforeID, _ := strconv.ParseInt(r.URL.Query().Get("before_id"), 10, 64)
 		page, err := scope.QueryFilteredBinaryEvents(r.Context(), store.ForensicEventQuery{
-			Namespace: ns, Pod: pod, PodUID: podUID, ContainerID: containerID,
+			Namespace: ns, Pod: pod, PodUID: podUID, ContainerID: containerID, ContainerIDs: more, PodIP: r.URL.Query().Get("pod_ip"),
 			SinceID: sinceID, BeforeID: beforeID,
 		})
 		if err != nil {

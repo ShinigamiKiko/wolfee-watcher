@@ -42,7 +42,7 @@ func quarantineRecord(r *kgo.Record, cluster, topic, reason string) *kgo.Record 
 }
 
 func (c *Consumer) handleRecord(ctx context.Context, r *kgo.Record) error {
-	err := c.processRecord(ctx, r.Value)
+	err := c.processRecordAt(ctx, r.Value, r.Timestamp)
 	if err == nil {
 		return nil
 	}

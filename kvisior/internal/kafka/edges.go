@@ -77,7 +77,7 @@ func (e edgeConfig) dialer() (func(context.Context, string, string) (net.Conn, e
 	}, nil
 }
 
-func RunEdges(ctx context.Context, path string, pub hub.Publisher, st *store.Store, pool *pgxpool.Pool, detectors map[string]http.Handler, readerKeys map[string]string, agentRoutes http.Handler, agentKeys, auditKeys map[string]string, watches map[string]*podwatch.Manager) error {
+func RunEdges(ctx context.Context, path string, pub hub.Publisher, st *store.Store, pool *pgxpool.Pool, detectors map[string]http.Handler, readerKeys map[string]string, agentRoutes http.Handler, agentKeys, auditKeys map[string]string, watches map[string]*podwatch.Manager, consumers map[string]*Consumer) error {
 	content, err := os.ReadFile(path)
 	if err != nil {
 		return err
@@ -89,7 +89,7 @@ func RunEdges(ctx context.Context, path string, pub hub.Publisher, st *store.Sto
 	if len(edges) == 0 {
 		return errors.New("no Kafka edges configured")
 	}
-	consumers := map[string]*Consumer{}
+
 	for _, edge := range edges {
 		if consumers[edge.Cluster] != nil {
 			err = fmt.Errorf("duplicate cluster %s", edge.Cluster)

@@ -137,10 +137,72 @@ func (r *Ring) dropFront(key string) {
 	}
 }
 
-func (r *Ring) Clear(ns, pod, uid, containerID string) {
+// Apply the persisted per-key boundaries as selections change or are
+// reloaded. Dropped keys release capacity and cannot reappear on re-enable.
+func (r *Ring) PruneSelection(ns, pod string, starts map[string]time.Time, cleared map[string]time.Time) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	prefix := ns + "/" + pod + "/"
+	for key, buf := range r.bufs {
+		if !strings.HasPrefix(key, prefix) {
+			continue
+		}
+		uid, selection, _ := strings.Cut(strings.TrimPrefix(key, prefix), "/")
+		start, selected := starts[selection]
+		kept := buf[:0]
+		for _, e := range buf {
+			cutoff := cleared["uid:"+uid]
+			if uid == "" && len(cleared) > 0 {
+				cutoff = cleared["container:"+rawContainerID(e.raw)]
+			}
+			if !selected || e.ts.Before(start) || !e.ts.After(cutoff) {
+				r.bytes -= len(e.raw)
+			} else {
+				kept = append(kept, e)
+			}
+		}
+		clear(buf[len(kept):])
+		if len(kept) == 0 {
+			delete(r.bufs, key)
+		} else {
+			r.bufs[key] = kept
+		}
+	}
+	for key, at := range r.truncated {
+		if !strings.HasPrefix(key, prefix) {
+			continue
+		}
+		_, selection, _ := strings.Cut(strings.TrimPrefix(key, prefix), "/")
+		if start, ok := starts[selection]; !ok || at.Before(start) {
+			delete(r.truncated, key)
+		}
+	}
+}
+
+func (r *Ring) Clear(ns, pod, uid, containerID string) {
+	r.ClearAt(ns, pod, uid, containerID, time.Now())
+}
+
+func containerFilter(first string, more []string) map[string]bool {
+	ids := make(map[string]bool, 1+len(more))
+	if first != "" {
+		ids[first] = true
+	}
+	for _, id := range more {
+		if id != "" {
+			ids[id] = true
+		}
+	}
+	return ids
+}
+
+// A new event can have arrived after the database cutoff but before the
+// HTTP handler invokes this method. Keep it even in the same five-minute group.
+func (r *Ring) ClearAt(ns, pod, uid, containerID string, at time.Time, additionalIDs ...string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	prefix := ns + "/" + pod + "/"
+	ids := containerFilter(containerID, additionalIDs)
 	for key, buf := range r.bufs {
 		if !strings.HasPrefix(key, prefix) {
 			continue
@@ -151,7 +213,7 @@ func (r *Ring) Clear(ns, pod, uid, containerID string) {
 		}
 		kept := buf[:0]
 		for _, e := range buf {
-			if recordUID != "" || (containerID != "" && rawContainerID(e.raw) == containerID) {
+			if !e.ts.After(at) && (recordUID != "" || ids[rawContainerID(e.raw)]) {
 				r.bytes -= len(e.raw)
 			} else {
 				kept = append(kept, e)
@@ -160,9 +222,13 @@ func (r *Ring) Clear(ns, pod, uid, containerID string) {
 		clear(buf[len(kept):])
 		if len(kept) == 0 {
 			delete(r.bufs, key)
-			delete(r.truncated, key)
 		} else {
 			r.bufs[key] = kept
+		}
+	}
+	for key, when := range r.truncated {
+		if uid != "" && strings.HasPrefix(key, prefix+uid+"/") && !when.After(at) {
+			delete(r.truncated, key)
 		}
 	}
 }
@@ -172,35 +238,28 @@ func (r *Ring) Get(ns, pod, podUID, containerID string, selection store.PodWatch
 	return out
 }
 
-func (r *Ring) Read(ns, pod, podUID, containerID string, selection store.PodWatchSelection) ([]json.RawMessage, bool) {
+func (r *Ring) Read(ns, pod, podUID, containerID string, selection store.PodWatchSelection, additionalIDs ...string) ([]json.RawMessage, bool) {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	cutoff := time.Now().Add(-retention)
+	now := time.Now()
+	cutoff := now.Add(-retention)
+	ids := containerFilter(containerID, additionalIDs)
 	var out []json.RawMessage
 	truncated := false
-	appendEvents := func(kind events.Kind, names []string) {
-		for _, name := range names {
-			key := ringKey(ns, pod, podUID, kind, name)
-			truncated = truncated || r.truncated[key].After(cutoff)
-			for _, e := range r.bufs[key] {
-				if !e.ts.Before(cutoff) {
-					out = append(out, e.raw)
-				}
-			}
-			if podUID != "" && containerID != "" {
-				key = ringKey(ns, pod, "", kind, name)
-				truncated = truncated || r.truncated[key].After(cutoff)
-				for _, e := range r.bufs[key] {
-					if !e.ts.Before(cutoff) && rawContainerID(e.raw) == containerID {
-						out = append(out, e.raw)
-					}
-				}
+	readKey := func(key string, filterContainers bool) {
+		truncated = truncated || r.truncated[key].After(cutoff)
+		for _, e := range r.bufs[key] {
+			if e.ts.After(cutoff) && !e.ts.After(now) && (!filterContainers || ids[rawContainerID(e.raw)]) {
+				out = append(out, e.raw)
 			}
 		}
 	}
-	appendEvents(events.Syscall, selection.Syscalls)
-	appendEvents(events.LSMHook, selection.LSMHooks)
-	appendEvents(events.Tracepoint, selection.Tracepoints)
+	selection.Each(func(kind events.Kind, name string) {
+		readKey(ringKey(ns, pod, podUID, kind, name), podUID == "" && len(ids) > 0)
+		if podUID != "" && len(ids) > 0 {
+			readKey(ringKey(ns, pod, "", kind, name), true)
+		}
+	})
 	return out, truncated
 }
 

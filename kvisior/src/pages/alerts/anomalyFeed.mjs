@@ -1,3 +1,5 @@
+import { clearedBy } from '../forensics/podEventIdentity.js';
+
 // PostgreSQL bigints arrive as strings. Never round a cursor through JS Number.
 export const storedAnomaly = e => !e._isDigest && !e._isHoneypot && /^[1-9]\d*$/.test(String(e.id));
 const compare = (a = '0', b = '0') => a.length - b.length || (a < b ? -1 : a > b ? 1 : 0);
@@ -26,7 +28,15 @@ export function mergeAnomalies(previous, incoming) {
 export const initialFeed = { events: [], before: '', ready: false, silent: [], silentBefore: '', hidden: new Map() };
 
 export function updateFeed(state, action) {
-  const { type, page } = action;
+  const { type } = action;
+  if (type === 'clearPod') {
+    const keep = e => !clearedBy(e, action.cutoff);
+    const cutoffs = [...(state.cutoffs || []).filter(c => c.at > action.cutoff.at - 86_400_000), action.cutoff];
+    return { ...state, cutoffs, events: state.events.filter(keep), silent: state.silent.filter(keep) };
+  }
+  const page = state.cutoffs?.length
+    ? { ...action.page, events: action.page.events.filter(e => !state.cutoffs.some(c => clearedBy(e, c))) }
+    : action.page;
   if (type === 'older' && action.before !== state.before) return state;
   if (type === 'silent' && action.before && action.before !== state.silentBefore) return state;
   const hidden = new Map(state.hidden);

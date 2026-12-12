@@ -70,7 +70,7 @@ func (c *Consumer) logDelivery(ctx context.Context) {
 				eventAge = max(0, now.Unix()-event)
 			}
 			slog.Info("tracee_consumer_stats", "cluster", c.cluster,
-				"processed_total", c.delivery.processed.Load(), "selected_total", c.delivery.selected.Load(),
+				"ready", c.RuntimeReady(), "assigned", c.progress.partitions.Load(), "processed_total", c.delivery.processed.Load(), "selected_total", c.delivery.selected.Load(),
 				"saved_total", c.delivery.saved.Load(), "quarantined_total", c.dlqDelivered.Load(),
 				"quarantine_failures_total", c.dlqFailed.Load(), "commit_errors_total", c.delivery.commitErrors.Load(),
 				"write_retries_total", c.delivery.retries.Load(), "last_processed_unix", last,

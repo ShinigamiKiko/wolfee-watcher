@@ -14,7 +14,7 @@ import (
 	"github.com/wolfee-watcher/kvisior/internal/store"
 )
 
-func healthHandler(st *store.Store, consumer *kafkaconsumer.Consumer, sources ...map[string]http.Handler) http.HandlerFunc {
+func healthHandler(st *store.Store, consumer *kafkaconsumer.Consumer, detectors map[string]http.Handler, runtimeConsumers map[string]*kafkaconsumer.Consumer) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		if os.Getenv("POSTGRES_DSN") != "" && st == nil {
@@ -32,23 +32,46 @@ func healthHandler(st *store.Store, consumer *kafkaconsumer.Consumer, sources ..
 			body["policy_stale_sec"] = consumer.RulesStaleFor().Seconds()
 		}
 		var ready, total int
-		for _, detectors := range sources {
-			for _, d := range detectors {
-				if reporter, ok := d.(interface{ DeliveryHealth() (bool, map[string]any) }); ok {
-					total++
-					if ok, _ := reporter.DeliveryHealth(); ok {
-						ready++
-					}
+
+		for _, d := range detectors {
+			if reporter, ok := d.(interface{ DeliveryHealth() (bool, map[string]any) }); ok {
+				total++
+				if ok, _ := reporter.DeliveryHealth(); ok {
+					ready++
 				}
 			}
 		}
+		degraded := false
 		if total > 0 {
 			body["anomaly_ready"], body["anomaly_total"] = ready, total
 			if ready < total {
 				body["status"] = "degraded"
 				body["reason"] = "anomaly consumer unavailable"
-				w.WriteHeader(http.StatusServiceUnavailable)
+				degraded = true
 			}
+		}
+		active, expected := 0, len(runtimeConsumers)
+		for _, c := range runtimeConsumers {
+			if c.RuntimeReady() {
+				active++
+			}
+		}
+		if consumer != nil {
+			expected++
+			if consumer.RuntimeReady() {
+				active++
+			}
+		}
+		if expected > 0 {
+			body["runtime_ready"], body["runtime_total"] = active, expected
+			if active < expected {
+				body["status"] = "degraded"
+				body["reason"] = "runtime consumer unavailable"
+				degraded = true
+			}
+		}
+		if degraded {
+			w.WriteHeader(http.StatusServiceUnavailable)
 		}
 		json.NewEncoder(w).Encode(body)
 	}

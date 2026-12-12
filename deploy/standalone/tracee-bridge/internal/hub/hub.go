@@ -26,22 +26,24 @@ const (
 )
 
 type Hub struct {
-	packRepeats     bool
-	groups          repeatGroups
-	packedSavings   atomic.Int64
-	mu              sync.RWMutex
-	clients         map[*client]struct{}
-	memHistory      [][]byte
-	historyStart    int
-	historyCount    int
-	historyBytes    int
-	historyDisabled bool
-	ctx             context.Context
-	producer        *kgo.Client
-	produceRecords  func(context.Context, ...*kgo.Record) error
-	sseConsumer     *kgo.Client
-	kafkaTopic      string
-	pool            *pgxpool.Pool
+	packRepeats        bool
+	groups             repeatGroups
+	packedSavings      atomic.Int64
+	mu                 sync.RWMutex
+	clients            map[*client]struct{}
+	memHistory         [][]byte
+	historyStart       int
+	historyCount       int
+	historyBytes       int
+	historyDisabled    bool
+	ctx                context.Context
+	producer           *kgo.Client
+	produceRecords     func(context.Context, ...*kgo.Record) error
+	produceResults     func(context.Context, ...*kgo.Record) kgo.ProduceResults
+	publishQuarantined atomic.Uint64
+	sseConsumer        *kgo.Client
+	kafkaTopic         string
+	pool               *pgxpool.Pool
 
 	cntReceived    atomic.Int64
 	cntPassed      atomic.Int64

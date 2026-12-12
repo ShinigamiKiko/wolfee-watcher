@@ -28,6 +28,9 @@ func (c *Consumer) emit(ctx context.Context, event *AnomalyEvent, r *kgo.Record)
 	var alert alertspkg.AlertLog
 	changed := false
 	err := history.Write(ctx, c.pool, cluster, func(tx pgx.Tx) error {
+		if cleared, err := event.clearedBeforeWrite(ctx, tx, cluster); err != nil || cleared {
+			return err
+		}
 		a := *event
 		var id int64
 		// The old single-topic consumer produced at most four results per record.

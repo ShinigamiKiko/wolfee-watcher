@@ -15,10 +15,20 @@ type PodActivity struct {
 }
 
 func (c *Scoped) PodStats(ctx context.Context, ns, pod string, from time.Time, uid *string, containerID string) ([]PodActivity, error) {
+	var identity string
+	if uid != nil {
+		identity = *uid
+	}
+	return c.PodStatsForInstance(ctx, ns, pod, from, identity, []string{containerID}, "")
+}
+
+func (c *Scoped) PodStatsForInstance(ctx context.Context, ns, pod string, from time.Time, uid string, containers []string, ip string) ([]PodActivity, error) {
+	args := []any{ns, pod, from, c.id}
+	match := PodHistoryPredicate(uid, containers, ip, &args)
 	rows, err := c.s.pool.Query(ctx, `SELECT date_bin(interval '5 minutes', ts, $3::timestamptz), coalesce(syscall,''),
  coalesce(data->>'execpath',''),coalesce(data->>'process',''),coalesce(data->>'container',''),sum(coalesce((data->>'repeatCount')::bigint,1))::bigint
- FROM binary_exec_events WHERE ns=$1 AND pod=$2 AND cluster_id=$5 AND (($4::text IS NULL AND $6='') OR (NULLIF($4,'') IS NOT NULL AND pod_uid=$4) OR (pod_uid='' AND $6<>'' AND coalesce(nullif(data->>'containerId',''),container)=$6) OR ($4::text IS NULL AND $6<>'' AND coalesce(nullif(data->>'containerId',''),container)=$6)) AND ts >= $3 AND ts<=now()
- GROUP BY 1,2,3,4,5 ORDER BY 1`, ns, pod, from, uid, c.id, containerID)
+ FROM binary_exec_events WHERE ns=$1 AND pod=$2 AND cluster_id=$4 AND ts >= $3 AND `+runtimeHistoryWindow+` AND `+match+`
+ GROUP BY 1,2,3,4,5 ORDER BY 1`, args...)
 	if err != nil {
 		return nil, err
 	}

@@ -575,13 +575,7 @@ type PodWatchSelection struct {
 }
 
 func (c *Scoped) SetPodWatch(ctx context.Context, ns, pod string, selection PodWatchSelection) error {
-	key := ns + "/" + pod
-	data, _ := json.Marshal(selection)
-	_, err := c.s.pool.Exec(ctx,
-		`INSERT INTO pod_syscall_watches(cluster_id,pod_key,namespace,pod,syscalls,updated_at)
-		 VALUES($1,$2,$3,$4,$5,NOW())
-		 ON CONFLICT(cluster_id,pod_key) DO UPDATE SET syscalls=$5, updated_at=NOW()`,
-		c.id, key, ns, pod, string(data))
+	_, err := c.UpdatePodWatch(ctx, ns, pod, selection)
 	return err
 }
 
@@ -623,8 +617,9 @@ func podWatchError(err error) (PodWatchSelection, error) {
 
 type PodWatchEntry struct {
 	PodWatchSelection
-	ClearedAt map[string]time.Time `json:"cleared_at"`
-	UpdatedAt time.Time
+	ClearedAt  map[string]time.Time `json:"cleared_at,omitempty"`
+	SinceByKey map[string]time.Time `json:"since_by_key,omitempty"`
+	UpdatedAt  time.Time            `json:"-"`
 }
 
 func (c *Scoped) ListPodWatches(ctx context.Context) (map[string]PodWatchEntry, error) {
@@ -641,15 +636,10 @@ func (c *Scoped) ListPodWatches(ctx context.Context) (map[string]PodWatchEntry, 
 		if err := rows.Scan(&key, &raw, &updatedAt); err != nil {
 			return nil, err
 		}
-		var selection PodWatchEntry
-		if len(raw) > 0 && raw[0] == '[' {
-			if err := json.Unmarshal([]byte(raw), &selection.Syscalls); err != nil {
-				return nil, fmt.Errorf("read watch %s: %w", key, err)
-			}
-		} else if err := json.Unmarshal([]byte(raw), &selection); err != nil {
+		selection, err := decodePodWatch(raw, updatedAt)
+		if err != nil {
 			return nil, fmt.Errorf("read watch %s: %w", key, err)
 		}
-		selection.UpdatedAt = updatedAt
 		m[key] = selection
 	}
 	return m, rows.Err()

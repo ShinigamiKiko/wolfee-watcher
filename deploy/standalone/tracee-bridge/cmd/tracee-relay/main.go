@@ -6,7 +6,6 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
-	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -20,7 +19,6 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -43,7 +41,7 @@ func capture(r io.Reader, persist func([]json.RawMessage) error) error {
 func captureWithQuarantine(ctx context.Context, r io.Reader, persist func([]json.RawMessage) error, quarantine func([]byte, string) error) error {
 	return captureJournaled(ctx, r, persist, quarantine, nil)
 }
-func captureJournaled(ctx context.Context, r io.Reader, persist func([]json.RawMessage) error, quarantine func([]byte, string) error, journal *captureJournal) error {
+func captureJournaled(ctx context.Context, r io.Reader, persist func([]json.RawMessage) error, quarantine func([]byte, string) error, journal *captureJournal, filters ...*podmanFilter) error {
 	lines := make(chan []byte)
 	done := make(chan struct{})
 	defer close(done)
@@ -114,6 +112,9 @@ func captureJournaled(ctx context.Context, r io.Reader, persist func([]json.RawM
 				log.Printf("tracee_record_quarantined reason=%s bytes=%d", reason, len(line))
 				continue
 			}
+			if len(filters) > 0 && filters[0].exclude(line) {
+				continue
+			}
 			if size+len(line) > batchBytes {
 				if err := flush(); err != nil {
 					return err
@@ -153,70 +154,19 @@ func retryStorage(ctx context.Context, operation string, write func() error) err
 	}
 }
 
-// Keep a separate allowance for unsendable input. Replaying a failed batch
-// must not create another copy of a record already quarantined.
-var quarantineMu sync.Mutex
-
-const quarantineBudget = 64 << 20
-
 func quarantineRecord(base string, raw []byte, reason string) error {
-	quarantineMu.Lock()
-	defer quarantineMu.Unlock()
-	dir := filepath.Join(base, "tracee-quarantine")
-	if err := os.MkdirAll(dir, 0700); err != nil {
-		return err
-	}
-	name := fmt.Sprintf("%s-%x.raw", reason, sha256.Sum256(raw))
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		return err
-	}
-	used := int64(0)
-	for _, entry := range entries {
-		if entry.Name() == name {
-			return syncQuarantine(dir)
-		}
-		info, err := entry.Info()
-		if err != nil {
-			return err
-		}
-		used += max(4096, (info.Size()+4095)&^4095)
-	}
-	if used+max(4096, (int64(len(raw))+4095)&^4095) > quarantineBudget {
-		return errors.New("tracee quarantine capacity reached")
-	}
-	f, err := os.CreateTemp(dir, ".pending-")
-	if err != nil {
-		return err
-	}
-	tmp := f.Name()
-	defer os.Remove(tmp)
-	if _, err = f.Write(raw); err == nil {
-		err = f.Sync()
-	}
-	closeErr := f.Close()
-	if err != nil {
-		return err
-	}
-	if closeErr != nil {
-		return closeErr
-	}
-
-	if err := os.Rename(tmp, filepath.Join(dir, name)); err != nil {
-		return err
-	}
-	return syncQuarantine(dir)
-}
-func syncQuarantine(dir string) error {
-	d, err := os.Open(dir)
-	if err != nil {
-		return err
-	}
-	defer d.Close()
-	return d.Sync()
+	return alerts.QuarantineRecord(filepath.Join(base, "tracee-quarantine"), raw, reason)
 }
 
 func deliverBatch(ctx context.Context, client *http.Client, endpoint string, batch []json.RawMessage, quarantine func([]byte, string) error) bool {
+	return deliverPending(ctx, client, endpoint, &batch, quarantine)
+}
+
+// The disk worker keeps this slice between attempts. Leave the original file
+// intact until the whole batch settles but never replay the successful prefix
+// on every retry of a bad member.
+func deliverPending(ctx context.Context, client *http.Client, endpoint string, pending *[]json.RawMessage, quarantine func([]byte, string) error) bool {
+	batch := *pending
 	data, err := json.Marshal(batch)
 	if err != nil {
 		return false
@@ -233,6 +183,7 @@ func deliverBatch(ctx context.Context, client *http.Client, endpoint string, bat
 		}
 	}
 	if status == http.StatusOK {
+		*pending = nil
 		return true
 	}
 	if status != http.StatusBadRequest && status != http.StatusRequestEntityTooLarge {
@@ -243,6 +194,7 @@ func deliverBatch(ctx context.Context, client *http.Client, endpoint string, bat
 			if !deliverBatch(ctx, client, endpoint, []json.RawMessage{record}, quarantine) {
 				return false
 			}
+			*pending = (*pending)[1:]
 		}
 		return true
 	}
@@ -251,6 +203,7 @@ func deliverBatch(ctx context.Context, client *http.Client, endpoint string, bat
 		log.Printf("tracee_quarantine_write_failed reason=%s error=%v", reason, err)
 		return false
 	}
+	*pending = nil
 	log.Printf("tracee_batch_quarantined reason=%s events=%d bytes=%d", reason, len(batch), len(data))
 	return true
 }
@@ -277,16 +230,16 @@ func run() error {
 	// Count events, not files or HTTP attempts. Settled may include batches
 	// recovered from the previous process; count a split batch only once.
 	var spooled, settled atomic.Uint64
+	external := &podmanFilter{path: os.Getenv("TRACEE_PODMAN_IDS_FILE")}
 	quarantine := func(raw []byte, reason string) error {
 		return quarantineRecord(os.Getenv("DELIVERY_SPOOL_DIR"), raw, reason)
 	}
 	queue := alerts.NewPushQueue("tracee-source", 1, 1, 1, time.Second, 2*time.Second,
 		func(ctx context.Context, batches [][]json.RawMessage) bool {
-			if !deliverBatch(ctx, client, endpoint.String(), batches[0], quarantine) {
-				return false
-			}
-			settled.Add(uint64(len(batches[0])))
-			return true
+			before := len(batches[0])
+			ok := deliverPending(ctx, client, endpoint.String(), &batches[0], quarantine)
+			settled.Add(uint64(before - len(batches[0])))
+			return ok
 		})
 	defer queue.Close()
 
@@ -302,7 +255,7 @@ func run() error {
 			case <-t.C:
 				stats := queue.Stats()
 				files, err := filepath.Glob(filepath.Join(os.Getenv("DELIVERY_SPOOL_DIR"), "tracee-quarantine", "*.raw"))
-				log.Printf("tracee_delivery_backlog records=%d bytes=%d oldest_seconds=%.0f quarantine_records=%d stats_error=%q used_bytes=%d capacity_bytes=%d full=%t spooled=%d settled=%d", stats.Records, stats.Bytes, stats.OldestAgeSeconds, len(files)+stats.Quarantined, stats.Error, stats.UsedBytes, stats.CapacityBytes, stats.Full, spooled.Load(), settled.Load())
+				log.Printf("tracee_delivery_backlog records=%d bytes=%d oldest_seconds=%.0f quarantine_records=%d stats_error=%q used_bytes=%d capacity_bytes=%d full=%t spooled=%d settled=%d podman_skipped=%d", stats.Records, stats.Bytes, stats.OldestAgeSeconds, len(files)+stats.Quarantined, stats.Error, stats.UsedBytes, stats.CapacityBytes, stats.Full, spooled.Load(), settled.Load(), external.skipped.Load())
 				if err != nil {
 					log.Printf("tracee_quarantine_scan_error: %v", err)
 				}
@@ -331,7 +284,7 @@ func run() error {
 	if err := cmd.Start(); err != nil {
 		return err
 	}
-	if err := captureJournaled(ctx, stdout, persist, quarantine, journal); err != nil {
+	if err := captureJournaled(ctx, stdout, persist, quarantine, journal, external); err != nil {
 		_ = cmd.Process.Kill()
 		_ = cmd.Wait()
 		return err

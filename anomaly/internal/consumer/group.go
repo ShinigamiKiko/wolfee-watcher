@@ -149,6 +149,9 @@ func (c *Consumer) emitGrouped(ctx context.Context, a *AnomalyEvent, r *kgo.Reco
 	var alert alertspkg.AlertLog
 	changed := false
 	err = history.Write(ctx, c.pool, cluster, func(tx pgx.Tx) error {
+		if cleared, err := sample.clearedBeforeWrite(ctx, tx, cluster); err != nil || cleared {
+			return err
+		}
 		var id, revision int64
 		var stored []byte
 		var silenced bool

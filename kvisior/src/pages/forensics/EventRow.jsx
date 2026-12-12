@@ -35,9 +35,11 @@ export function EventRow({ ev, podIP, getSev }) {
           {ev.repeatCount > 1 && (
             <span
               title={
-                ev.forensicGroup?.startsWith('fg1:')
-                  ? 'Executions in this 3-minute group'
-                  : 'Events in this 5-minute group'
+                ev._anomaly
+                  ? 'Occurrences in this anomaly group'
+                  : ev.forensicGroup?.startsWith('fg1:')
+                    ? 'Executions in this 3-minute group'
+                    : 'Events in this 5-minute group'
               }
             >
               {' '}

@@ -16,10 +16,12 @@ ui:
     pullPolicy: Never
   ingress:
     enabled: false
+tracee:
+  podmanInventory: true
 traceeBridge:
   image:
     repository: localhost/wolfee-watcher/tracee-bridge
-    tag: reliability-vip7e46n
+    tag: forensics-odbcyxov
     pullPolicy: Never
 centralMigrate:
   enabled: false

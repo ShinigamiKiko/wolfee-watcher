@@ -8,12 +8,24 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
-// Record per-instance replay boundaries in the existing watch settings.
-// Historical calls stay in Kafka; clearing a pod should survive a hub restart.
-func (c *Scoped) recordWatchClear(ctx context.Context, tx pgx.Tx, ns, pod, uid, containerID string) error {
+// A pod without an active Watch still has persisted execution history.
+// Record both boundaries atomically, before the delete releases the pod lock.
+func (c *Scoped) recordWatchClear(ctx context.Context, tx pgx.Tx, ns, pod, uid string, containerIDs []string, at time.Time) error {
+	keys := make([]string, 0, len(containerIDs)+1)
+	if uid != "" {
+		keys = append(keys, "uid:"+uid)
+	}
+	for _, id := range containerIDs {
+		keys = append(keys, "container:"+id)
+	}
+	_, err := tx.Exec(ctx, `INSERT INTO public.forensic_clear_cutoffs (cluster_id,ns,pod,identity_key,cleared_at)
+ SELECT $1,$2,$3,identity_key,$5 FROM unnest($4::text[]) AS ids(identity_key)
+ ON CONFLICT(cluster_id,ns,pod,identity_key) DO UPDATE SET cleared_at=GREATEST(forensic_clear_cutoffs.cleared_at,EXCLUDED.cleared_at)`, c.id, ns, pod, keys, at)
+	if err != nil {
+		return err
+	}
 	var raw string
-	var at time.Time
-	err := tx.QueryRow(ctx, `SELECT syscalls,clock_timestamp() FROM pod_syscall_watches WHERE cluster_id=$1 AND pod_key=$2 FOR UPDATE`, c.id, ns+"/"+pod).Scan(&raw, &at)
+	err = tx.QueryRow(ctx, `SELECT syscalls FROM pod_syscall_watches WHERE cluster_id=$1 AND pod_key=$2 FOR UPDATE`, c.id, ns+"/"+pod).Scan(&raw)
 	if err == pgx.ErrNoRows {
 		return nil
 	}
@@ -43,11 +55,10 @@ func (c *Scoped) recordWatchClear(ctx context.Context, tx pgx.Tx, ns, pod, uid, 
 	if cutoffs == nil {
 		cutoffs = make(map[string]time.Time)
 	}
-	if uid != "" {
-		cutoffs["uid:"+uid] = at
-	}
-	if containerID != "" {
-		cutoffs["container:"+containerID] = at
+	for _, key := range keys {
+		if cutoffs[key].Before(at) {
+			cutoffs[key] = at
+		}
 	}
 	data["cleared_at"], err = json.Marshal(cutoffs)
 	if err != nil {

@@ -183,6 +183,7 @@ func main() {
 	}
 
 	edgeWatches := map[string]*podwatch.Manager{}
+	runtimeConsumers := map[string]*kafkaconsumer.Consumer{}
 	agentKeys := map[string]string{}
 	auditKeys := map[string]string{}
 	agentRoutes := agentHandlers(pushH, st, auditEng)
@@ -190,7 +191,7 @@ func main() {
 		if !clusterctx.Hub() || len(brokers) > 0 {
 			fatal("edge_kafka_config_invalid", "reason", "requires hub mode without local brokers")
 		}
-		if err := kafkaconsumer.RunEdges(ctx, path, uiBus, st, pgPool, detectors, readerKeys, agentRoutes, agentKeys, auditKeys, edgeWatches); err != nil {
+		if err := kafkaconsumer.RunEdges(ctx, path, uiBus, st, pgPool, detectors, readerKeys, agentRoutes, agentKeys, auditKeys, edgeWatches, runtimeConsumers); err != nil {
 			fatal("edge_kafka_config_invalid", "error", err)
 		}
 	}
@@ -215,7 +216,7 @@ func main() {
 		registerStoreRoutes(mux, st, auditEng, authed)
 	}
 	registerBackendProxies(mux, scheme, baseTransport, authed, fed, detectors)
-	mux.HandleFunc("/health", healthHandler(st, policyConsumer, detectors))
+	mux.HandleFunc("/health", healthHandler(st, policyConsumer, detectors, runtimeConsumers))
 
 	ui, err := uiHandler()
 	if err != nil {

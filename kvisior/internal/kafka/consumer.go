@@ -32,6 +32,7 @@ const (
 
 type Consumer struct {
 	delivery         deliveryStats
+	progress         runtimeProgress
 	captureEdgeWatch bool
 	warmWatch        func(context.Context)
 	rejected         atomic.Int64
@@ -62,7 +63,16 @@ func newConsumer(cluster string, brokers []string, topic, group string, pub hub.
 	if st == nil {
 		return nil, fmt.Errorf("kafka processing requires persistent storage")
 	}
+	c := &Consumer{cluster: cluster, pub: pub, matcher: m, store: st, watch: watch, debugLogs: env.Bool("KVISIOR_KAFKA_DEBUG_LOGS", false)}
 	opts := append(FetchLimits(),
+		kgo.WithHooks(&c.progress),
+		kgo.OnPartitionsAssigned(func(_ context.Context, _ *kgo.Client, ps map[string][]int32) {
+			c.progress.partitions.Add(int64(len(ps[topic])))
+		}),
+		kgo.OnPartitionsRevoked(func(_ context.Context, _ *kgo.Client, ps map[string][]int32) {
+			c.progress.partitions.Add(-int64(len(ps[topic])))
+		}),
+		kgo.OnPartitionsLost(func(_ context.Context, _ *kgo.Client, _ map[string][]int32) { c.progress.partitions.Store(0) }),
 		kgo.SeedBrokers(brokers...),
 		kgo.ConsumerGroup(group),
 		kgo.ConsumeTopics(topic),
@@ -85,16 +95,8 @@ func newConsumer(cluster string, brokers []string, topic, group string, pub hub.
 		cl.Close()
 		return nil, fmt.Errorf("quarantine topic must differ from runtime topic")
 	}
-	return &Consumer{
-		cluster:   cluster,
-		client:    cl,
-		pub:       pub,
-		matcher:   m,
-		store:     st,
-		watch:     watch,
-		debugLogs: env.Bool("KVISIOR_KAFKA_DEBUG_LOGS", false),
-		dlqTopic:  dlqTopic,
-	}, nil
+	c.client, c.dlqTopic = cl, dlqTopic
+	return c, nil
 }
 
 var (
@@ -197,6 +199,8 @@ func RunLive(ctx context.Context, brokers []string, topic string, h *hub.Hub, pw
 func (c *Consumer) Run(ctx context.Context) {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
+	c.progress.running.Store(true)
+	defer c.progress.running.Store(false)
 	go c.logDelivery(ctx)
 	rulesTick := time.NewTicker(rulesRefreshEvery)
 	defer rulesTick.Stop()
@@ -247,6 +251,18 @@ func (c *Consumer) Run(ctx context.Context) {
 			return
 		}
 		fetches := c.client.PollRecords(ctx, 256)
+		if ctx.Err() != nil || fetches.IsClientClosed() {
+			c.client.AllowRebalance()
+			return
+		}
+		if !fetches.Empty() {
+			c.progress.pending.Store(time.Now().UnixNano())
+		}
+		if len(fetches.Errors()) > 0 {
+			c.progress.failedFetch.CompareAndSwap(0, time.Now().UnixNano())
+		} else {
+			c.progress.failedFetch.Store(0)
+		}
 		for !fetches.Empty() && !c.refreshRules(ctx) {
 			select {
 			case <-ctx.Done():
@@ -291,6 +307,7 @@ func (c *Consumer) Run(ctx context.Context) {
 			if processErr != nil {
 				return
 			}
+			c.progress.pending.Store(time.Now().UnixNano())
 			processErr = c.handleRecord(ctx, r)
 		})
 		if processErr != nil {
@@ -298,11 +315,18 @@ func (c *Consumer) Run(ctx context.Context) {
 			return
 		}
 
-		if err := c.client.CommitUncommittedOffsets(ctx); err != nil && ctx.Err() == nil {
-			c.delivery.commitErrors.Add(1)
-			slog.Warn("offset_commit_failed",
-				"component", "kvisior/kafka",
-				"error", err)
+		if !fetches.Empty() {
+			c.progress.pending.Store(time.Now().UnixNano())
+			if err := c.client.CommitUncommittedOffsets(ctx); err != nil && ctx.Err() == nil {
+				c.progress.failedCommit.CompareAndSwap(0, time.Now().UnixNano())
+				c.delivery.commitErrors.Add(1)
+				slog.Warn("offset_commit_failed",
+					"component", "kvisior/kafka",
+					"error", err)
+			} else {
+				c.progress.failedCommit.Store(0)
+			}
+			c.progress.pending.Store(0)
 		}
 		c.client.AllowRebalance()
 	}
@@ -314,6 +338,10 @@ type sysViolSSE struct {
 }
 
 func (c *Consumer) processRecord(ctx context.Context, raw []byte) error {
+	return c.processRecordAt(ctx, raw, time.Time{})
+}
+
+func (c *Consumer) processRecordAt(ctx context.Context, raw []byte, stamp time.Time) error {
 	var ev map[string]any
 	if err := json.Unmarshal(raw, &ev); err != nil || stringField(ev, "syscall") == "" {
 		return errMalformed
@@ -341,7 +369,7 @@ func (c *Consumer) processRecord(ctx context.Context, raw []byte) error {
 	if selected && c.store != nil {
 		if err := c.retryWrite(ctx, "binary_event_write_failed", []any{"namespace", ns, "pod", pod}, func(wCtx context.Context) error {
 			var err error
-			stored, err = c.store.Cluster(c.cluster).PersistSelectedRuntimeEvent(wCtx, raw)
+			stored, err = c.store.Cluster(c.cluster).PersistSelectedRuntimeEventAt(wCtx, raw, stamp)
 			return err
 		}); err != nil {
 			return err

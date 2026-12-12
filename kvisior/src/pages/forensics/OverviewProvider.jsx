@@ -7,7 +7,10 @@ export function ForensicOverviewProvider({ children }) {
   const cache = useMemo(
     () =>
       createOverviewCache(async () => {
-        const result = await apiFetch('/v1/forensic-summary');
+        const result = await apiFetch('/v1/forensic-summary', {
+          signal: AbortSignal.timeout(23000),
+          cache: 'no-store',
+        });
         if (!result.ok) throw new Error('Forensic history unavailable');
         return result.json();
       }),

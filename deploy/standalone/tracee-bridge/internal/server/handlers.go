@@ -77,6 +77,7 @@ func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
 		"queue_quarantined":    q.Quarantined,
 		"accepted":             s.durableAccepted.Load(),
 		"published":            s.eventsAccepted.Load(),
+		"publish_quarantined":  s.hub.PublishedQuarantineCount(),
 		"delivery_retries":     s.deliveryFailures.Load(),
 		"last_published_unix":  s.lastDelivery.Load(),
 		"service":              "tracee-bridge",
@@ -154,6 +155,7 @@ func (s *Server) handleStats(w http.ResponseWriter, _ *http.Request) {
 	json.NewEncoder(w).Encode(map[string]any{
 		"events_total":            s.eventsTotal.Load(),
 		"events_accepted":         s.eventsAccepted.Load(),
+		"publish_quarantined":     s.hub.PublishedQuarantineCount(),
 		"events_rejected":         s.eventsRejected.Load(),
 		"events_rate_limited":     s.eventsRateLimited.Load(),
 		"events_busy":             s.eventsBusy.Load(),

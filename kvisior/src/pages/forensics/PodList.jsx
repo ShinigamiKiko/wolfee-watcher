@@ -1,9 +1,9 @@
 import { useState, useMemo } from 'react';
-import { podName, podNS, podContainers, relTime } from '../../utils/format';
+import { podNS, podContainers, relTime } from '../../utils/format';
 import { Icon } from '../../components/Icon';
 import { Pager } from '../../components/Pager';
 import { usePaged } from '../../hooks/usePaged';
-import { anomaliesForPod } from './podEventIdentity';
+import { historyRows } from './podEventIdentity';
 
 export function PodList({
   ns,
@@ -18,97 +18,37 @@ export function PodList({
   const [search, setSearch] = useState('');
 
   const rows = useMemo(() => {
-    const byPod = new Map();
-    for (const e of eventSummary.filter(e => e.namespace === ns)) {
-      if (!e.pod) continue;
-      const key = `${e.pod}\0${e.pod_uid || e.container_id || ''}`;
-      const list = byPod.get(key);
-      if (list) list.push(e);
-      else byPod.set(key, [e]);
-    }
-    const anomalyByPod = new Map();
-    for (const e of anomalyEvents.filter(e => e.namespace === ns)) {
-      const key = `${e.pod}\0${e.podUID || e.podIP || ''}`;
-      const list = anomalyByPod.get(key) || [];
-      list.push(e);
-      anomalyByPod.set(key, list);
-    }
-
-    const mkRow = (p, pn, gone, podUID = '', containerID = '') => {
-      const identity = podUID || containerID;
-      const keys = new Set([identity]);
-      if (containerID) keys.add(containerID);
-      const evts = [...keys].flatMap(key => byPod.get(pn + '\0' + key) || []);
-      const summaryIP = evts.find(e => e.pod_ip)?.pod_ip || '';
-      const rowIP = p?.status?.podIP || p?.status?.podIPs?.[0]?.ip || summaryIP;
-      const anomalies = anomaliesForPod(anomalyByPod, pn, podUID, rowIP);
-      const critical = evts
-        .filter(e => getSev(e.syscall, e.binary, '') === 'critical')
-        .reduce((sum, e) => sum + e.count, 0);
-      const eventCount = evts.reduce((sum, e) => sum + e.count, 0) + anomalies.reduce((sum, e) => sum + e.count, 0);
-      const lastSeen = evts.reduce((m, e) => Math.max(m, new Date(e.last_ts).getTime()), 0);
-      return {
-        pod: p,
-        name: pn,
-        podUID,
-        containerID,
-        eventCount,
-        critical,
-        gone,
-        lastSeen,
-        containers: podContainers(p),
-        podIP: rowIP,
-        anomalyWatching: activeWatches.some(w => w.namespace === ns && w.pod === pn && w.source === 'anomaly'),
-      };
-    };
-
-    const live = pods.filter(p => podNS(p) === ns);
-    const liveKeys = new Set();
-    for (const p of live) {
-      const name = podName(p);
-      const uid = p?.metadata?.uid || p?.uid || '';
-      const containerID = p?.status?.containerStatuses?.[0]?.containerID?.replace(/^\w+:\/\//, '') || '';
-      if (p?.status?.podIP) liveKeys.add(name + '\0' + p.status.podIP);
-      if (uid) liveKeys.add(`${name}\0${uid}`);
-      if (containerID) liveKeys.add(`${name}\0${containerID}`);
-    }
-
-    const ghosts = [...new Set([...byPod.keys(), ...anomalyByPod.keys()])]
-      .map(key => key.split('\0'))
-      .filter(([pn, identity]) => !liveKeys.has(`${pn}\0${identity}`))
-      .map(([pn, identity]) => {
-        const event = byPod.get(`${pn}\0${identity}`)?.[0];
-        const anomaly = anomalyByPod.get(pn + '\0' + identity)?.[0];
-        const podUID = event?.pod_uid || anomaly?.podUID || '';
-        const containerID = event?.pod_uid ? '' : event?.container_id || '';
-        return mkRow(
-          {
-            name: pn,
-            namespace: ns,
-            uid: podUID,
-            _containerID: containerID,
-            status: { podIP: event?.pod_ip || anomaly?.podIP },
-            _gone: true,
-          },
-          pn,
-          true,
+    return historyRows(
+      pods.filter(p => podNS(p) === ns),
+      eventSummary.filter(e => e.namespace === ns),
+      anomalyEvents.filter(e => e.namespace === ns),
+    )
+      .map(({ pod, name: pn, uid: podUID, ids, ip: rowIP, events: evts, anomalies }) => {
+        const gone = !pod;
+        const p = {
+          ...(pod || { name: pn, namespace: ns, uid: podUID, _gone: true }),
+          status: { ...pod?.status, podIP: rowIP },
+          _containerIDs: ids,
+        };
+        const critical = evts
+          .filter(e => getSev(e.syscall, e.binary, '') === 'critical')
+          .reduce((sum, e) => sum + e.count, 0);
+        const eventCount = evts.reduce((sum, e) => sum + e.count, 0) + anomalies.reduce((sum, e) => sum + e.count, 0);
+        const lastSeen = [...evts, ...anomalies].reduce((m, e) => Math.max(m, Date.parse(e.last_ts) || 0), 0);
+        return {
+          pod: p,
+          name: pn,
           podUID,
-          containerID,
-        );
-      });
-
-    return [
-      ...live.map(p =>
-        mkRow(
-          p,
-          podName(p),
-          false,
-          p?.metadata?.uid || p?.uid || '',
-          p?.status?.containerStatuses?.[0]?.containerID?.replace(/^\w+:\/\//, '') || '',
-        ),
-      ),
-      ...ghosts,
-    ]
+          containerID: ids[0],
+          eventCount,
+          critical,
+          gone,
+          lastSeen,
+          containers: podContainers(p),
+          podIP: rowIP,
+          anomalyWatching: activeWatches.some(w => w.namespace === ns && w.pod === pn && w.source === 'anomaly'),
+        };
+      })
       .filter(r => search === '' || r.name.includes(search))
       .sort((a, b) => a.gone - b.gone || b.critical - a.critical || b.eventCount - a.eventCount);
   }, [ns, pods, eventSummary, anomalyEvents, activeWatches, search, getSev]);
@@ -139,7 +79,7 @@ export function PodList({
         <tbody>
           {pageRows.map(r => (
             <tr
-              key={`${ns}/${r.podUID || r.containerID || r.name}`}
+              key={`${ns}/${r.name}/${r.podUID || r.containerID || r.podIP || 'unknown'}`}
               className={`fns-prow${r.gone ? ' fns-prow--gone' : ''}`}
               onClick={() => onSelect(r.pod)}
             >
@@ -151,8 +91,11 @@ export function PodList({
                     <span className="fns-anomaly-dot" title="Anomaly watch active" aria-label="Anomaly watch active" />
                   )}
                   {r.gone && (
-                    <span className="fns-gone-badge" title={`Last event: ${new Date(r.lastSeen).toLocaleString()}`}>
-                      terminated · {relTime(r.lastSeen)}
+                    <span
+                      className="fns-gone-badge"
+                      title={r.lastSeen ? `Last event: ${new Date(r.lastSeen).toLocaleString()}` : undefined}
+                    >
+                      terminated{r.lastSeen ? ` · ${relTime(r.lastSeen)}` : ''}
                     </span>
                   )}
                 </div>

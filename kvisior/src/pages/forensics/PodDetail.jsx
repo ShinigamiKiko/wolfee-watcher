@@ -1,6 +1,8 @@
 import { useFsDiff } from './useFsDiff';
 import { usePodStats } from './usePodStats';
 import { sseUrl as clusterUrl } from '../../data/cluster';
+import { podIdentity, belongsToPod, historyParams } from './podEventIdentity';
+import { fetchHistoryPage } from './forensicHistory.mjs';
 import { mergeWatchGroups } from './watchGroups.mjs';
 import { apiFetch, getCluster } from '../../data/cluster';
 import { useBridge } from '../../context/BridgeContext';
@@ -39,7 +41,15 @@ const WATCH_TABS = [
   { id: 'watch-tracepoint', title: 'Tracepoint Watch', max: 5, groups: TP_GROUPS_UI, names: TP_NAME_SET },
 ];
 
-export function PodDetail({ pod, allEvents = [], activeWatches = [], getSev, onEventsCleared }) {
+export function PodDetail({
+  pod,
+  allEvents = [],
+  activeWatches = [],
+  getSev,
+  onEventsCleared,
+  anomalyError,
+  loadingAnomalies,
+}) {
   const { events: liveEvents, clearPodHistory } = useBridge();
   const [windowH, setWindowH] = useState(24);
   const [activeContainer, setActiveContainer] = useState(null);
@@ -68,20 +78,14 @@ export function PodDetail({ pod, allEvents = [], activeWatches = [], getSev, onE
     request: apiFetch,
   });
 
-  const pUID = pod?.metadata?.uid || pod?.uid || '';
-  const pContainerID =
-    pod?._containerID || pod?.status?.containerStatuses?.[0]?.containerID?.replace(/^\w+:\/\//, '') || '';
+  const identity = useMemo(() => podIdentity(pod), [pod]);
+  const { uid: pUID, ids: containerIDs, ip: podIP } = identity;
+  const pContainerID = containerIDs[0] || '';
+  const query = historyParams(pNS, pName, identity).toString();
   const gone = pod?._gone === true;
   const watchKey = watchedSyscalls.join(',');
-
-  const pulled = useForensicEvents({
-    ns: pNS,
-    pod: pName,
-    podUID: pUID,
-    containerID: pContainerID,
-    gone,
-    ready: Boolean(pName && pNS),
-  });
+  const identified = Boolean(pUID || pContainerID || podIP);
+  const pulled = useForensicEvents(query, Boolean(pNS && pName && identified));
 
   useEffect(() => {
     const active = activeWatches.find(w => w.namespace === pNS && w.pod === pName);
@@ -92,20 +96,13 @@ export function PodDetail({ pod, allEvents = [], activeWatches = [], getSev, onE
   useEffect(() => {
     setWatchEvents([]);
     setWatchStatus('');
-    if (!watchKey) return;
+    if (!watchKey || (!pUID && !pContainerID)) return;
     const controller = new AbortController();
-    const uid = pUID ? `&pod_uid=${encodeURIComponent(pUID)}` : '';
-    const container = pContainerID ? `&container_id=${encodeURIComponent(pContainerID)}` : '';
     let timer;
     const fetchWatchEvents = async () => {
       let delay = 30000;
       try {
-        const res = await apiFetch(
-          `/v1/pod-syscall-events?ns=${encodeURIComponent(pNS)}&pod=${encodeURIComponent(pName)}${uid}${container}`,
-          { credentials: 'same-origin', signal: controller.signal },
-        );
-        if (!res.ok) throw new Error();
-        const data = await res.json();
+        const data = await fetchHistoryPage(apiFetch, '/v1/pod-syscall-events?' + query, controller.signal);
         if (controller.signal.aborted) return;
         setWatchEvents((data.events || []).map(e => (typeof e === 'string' ? JSON.parse(e) : e)));
         if (data.replaying) delay = 3000;
@@ -126,7 +123,7 @@ export function PodDetail({ pod, allEvents = [], activeWatches = [], getSev, onE
       controller.abort();
       clearTimeout(timer);
     };
-  }, [watchKey, pNS, pName, pUID, pContainerID]);
+  }, [watchKey, query, pUID, pContainerID]);
 
   useEffect(() => {
     setWatchLoaded(false);
@@ -136,6 +133,7 @@ export function PodDetail({ pod, allEvents = [], activeWatches = [], getSev, onE
     let cancelled = false;
     apiFetch(`/v1/pod-watch?ns=${encodeURIComponent(pNS)}&pod=${encodeURIComponent(pName)}`, {
       credentials: 'same-origin',
+      signal: AbortSignal.timeout(15000),
     })
       .then(r => {
         if (r.status === 503) {
@@ -224,16 +222,19 @@ export function PodDetail({ pod, allEvents = [], activeWatches = [], getSev, onE
 
   const clearEvents = async () => {
     const target = pUID ? `pod UID ${pUID}` : `container ${pContainerID}`;
-    const scope = pUID ? 'runtime events and anomalies linked to this pod UID' : 'runtime events linked to this container';
+    const scope = pUID
+      ? 'runtime events and anomalies linked to this pod UID and its containers'
+      : 'runtime events and anomalies linked to this container';
     if (!window.confirm(`Clear ${scope} for ${pNS}/${pName} (${target})?`)) return;
     setClearLoading(true);
     setClearError(null);
     try {
-      const params = new URLSearchParams({ ns: pNS, pod: pName, pod_uid: pUID, container_id: pContainerID });
+      const params = new URLSearchParams(query);
+      params.delete('pod_ip');
       const res = await apiFetch(`/v1/forensic-events/clear?${params}`, { method: 'POST', credentials: 'same-origin' });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
-      clearPodHistory(pNS, pName, pUID, pContainerID);
+      clearPodHistory(pNS, pName, pUID, containerIDs, data.cleared_at);
       onEventsCleared?.();
     } catch (err) {
       setClearError(err.message || 'Failed to clear events');
@@ -242,25 +243,26 @@ export function PodDetail({ pod, allEvents = [], activeWatches = [], getSev, onE
     }
   };
 
+  const [now, setNow] = useState(Date.now);
+  useEffect(() => {
+    const timer = setInterval(() => setNow(Date.now()), 15_000);
+    return () => clearInterval(timer);
+  }, []);
   const podEvents = useMemo(() => {
     const windowMs = windowH * 60 * 60 * 1000;
-    const now = Date.now();
-    const binary = [...allEvents, ...pulled.events, ...liveEvents.filter(e => e.forensicGroup)].filter(e => {
-      if (e.pod !== pName || e.namespace !== pNS) return false;
-      if (e.podUID && pUID && e.podUID !== pUID) return false;
-      if (!e.podUID && e.containerId && pContainerID && e.containerId !== pContainerID) return false;
-      return isWithinWindow(e.ts, now, windowMs);
-    });
-    const watch = watchEvents.filter(e => {
-      if (e.podUID && pUID && e.podUID !== pUID) return false;
-      if (!e.podUID && e.containerId && pContainerID && e.containerId !== pContainerID) return false;
-      return isWithinWindow(e.ts, now, windowMs);
-    });
+    if (!identified) return [];
+    const asOf = Math.max(now, Date.now());
+    const inScope = e =>
+      e.pod === pName && e.namespace === pNS && belongsToPod(e, identity) && isWithinWindow(e.ts, asOf, windowMs);
+    const binary = dedupRuntimeEvents(
+      [...allEvents, ...pulled.events, ...liveEvents.filter(e => e.forensicGroup || e.event_id)].filter(inScope),
+    );
+    const watch = watchEvents.filter(inScope);
     return dedupRuntimeEvents(mergeWatchGroups(binary, watch)).map(e => ({
       ...e,
-      _sev: getSev(e.syscall, e.execpath, e.process),
+      _sev: e._anomaly ? 'anomaly' : getSev(e.syscall, e.execpath, e.process),
     }));
-  }, [allEvents, pulled.events, liveEvents, pName, pNS, pUID, pContainerID, windowH, watchEvents, getSev]);
+  }, [allEvents, pulled.events, liveEvents, pName, pNS, identity, identified, now, windowH, watchEvents, getSev]);
 
   const containers = useMemo(() => {
     const fromSpec = podContainers(pod);
@@ -276,7 +278,7 @@ export function PodDetail({ pod, allEvents = [], activeWatches = [], getSev, onE
   }, [pod, podEvents]);
 
   useEffect(() => {
-    if (containers.length > 0 && !activeContainer) setActiveContainer(containers[0]);
+    if (activeContainer && !containers.includes(activeContainer)) setActiveContainer(null);
   }, [containers, activeContainer]);
 
   const containerHasAlert = c =>
@@ -286,7 +288,7 @@ export function PodDetail({ pod, allEvents = [], activeWatches = [], getSev, onE
       return sev === 'critical' || sev === 'high';
     });
 
-  const stats = usePodStats(pNS, pName, pUID || null, pContainerID, windowH);
+  const stats = usePodStats(query, identified, windowH);
   const table = useEventTable({
     events: podEvents,
     activeContainer,
@@ -329,6 +331,13 @@ export function PodDetail({ pod, allEvents = [], activeWatches = [], getSev, onE
             <div className="fns-cs">
               <span className="fns-cs-label">Container:</span>
               <div className="fns-cs-pills">
+                <button
+                  type="button"
+                  className={`fns-cs-pill ${!activeContainer ? 'fns-cs-pill--active' : ''}`}
+                  onClick={() => setActiveContainer(null)}
+                >
+                  All
+                </button>
                 {containers.map(c => (
                   <div
                     key={c}
@@ -444,6 +453,8 @@ export function PodDetail({ pod, allEvents = [], activeWatches = [], getSev, onE
             windowH={windowH}
             setWindowH={setWindowH}
             coverage={pulled.coverage}
+            anomalyError={anomalyError}
+            loadingAnomalies={loadingAnomalies}
             onLoadOlder={pulled.loadMore}
             activeContainer={activeContainer}
             podIP={pod?.status?.podIP}

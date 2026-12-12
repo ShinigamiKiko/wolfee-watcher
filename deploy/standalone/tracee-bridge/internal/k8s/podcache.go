@@ -26,14 +26,16 @@ type PodInfo struct {
 }
 
 type PodCache struct {
-	mu      sync.RWMutex
-	cache   map[string]PodInfo
-	seen    map[string]time.Time
-	misses  map[string]time.Time
-	changed chan struct{}
-	cs      *kubernetes.Clientset
-	mc      *metricsclient.Clientset
-	restCfg *rest.Config
+	journal  *podJournal
+	prefixes map[string]string
+	mu       sync.RWMutex
+	cache    map[string]PodInfo
+	seen     map[string]time.Time
+	misses   map[string]time.Time
+	changed  chan struct{}
+	cs       *kubernetes.Clientset
+	mc       *metricsclient.Clientset
+	restCfg  *rest.Config
 }
 
 var systemNamespaces = map[string]bool{
@@ -50,6 +52,9 @@ var systemNamespaces = map[string]bool{
 func New(ctx context.Context) *PodCache {
 	pc := &PodCache{cache: make(map[string]PodInfo), seen: make(map[string]time.Time), misses: make(map[string]time.Time), changed: make(chan struct{})}
 
+	if base := os.Getenv("DELIVERY_SPOOL_DIR"); base != "" {
+		pc.restore(base)
+	}
 	cfg, err := rest.InClusterConfig()
 	if err != nil {
 		home, _ := os.UserHomeDir()
@@ -95,7 +100,7 @@ func New(ctx context.Context) *PodCache {
 			}
 			if pod, ok := obj.(*corev1.Pod); ok {
 				// Late runtime events may arrive after their pod was deleted.
-				pc.rememberPod(pod)
+				pc.remember(pod, true)
 			}
 		},
 	})
@@ -127,11 +132,11 @@ func (pc *PodCache) WaitForUnknown(ctx context.Context, ids []string, timeout ti
 	pc.mu.Lock()
 	waiting := make(map[string]struct{})
 	for _, raw := range ids {
-		id := shortID(raw)
+		id := containerKey(raw)
 		if id == "" {
 			continue
 		}
-		if _, ok := pc.cache[id]; ok {
+		if _, ok := pc.lookup(id); ok {
 			continue
 		}
 		if until := pc.misses[id]; now.Before(until) {
@@ -150,7 +155,7 @@ func (pc *PodCache) WaitForUnknown(ctx context.Context, ids []string, timeout ti
 		pc.mu.RLock()
 		remaining := 0
 		for id := range waiting {
-			if _, ok := pc.cache[id]; !ok {
+			if _, ok := pc.lookup(id); !ok {
 				remaining++
 			}
 		}
@@ -226,7 +231,7 @@ func (pc *PodCache) Lookup(containerID string) (PodInfo, bool) {
 		return PodInfo{}, false
 	}
 	pc.mu.RLock()
-	info, ok := pc.cache[shortID(containerID)]
+	info, ok := pc.lookup(containerKey(containerID))
 	pc.mu.RUnlock()
 	return info, ok
 }

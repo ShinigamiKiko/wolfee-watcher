@@ -87,6 +87,10 @@ func sweepIngested(ctx context.Context, db execer) error {
 }
 
 func (s *Store) sweepUnpartitioned(ctx context.Context) {
+	// Keep cutoffs for the longer anomaly replay horizon as well.
+	if _, err := s.pool.Exec(ctx, `DELETE FROM public.forensic_clear_cutoffs WHERE cleared_at < NOW() - INTERVAL '30 days'`); err != nil {
+		slog.Error("retention_sweep_failed", "component", "kvisior/store", "table", "forensic_clear_cutoffs", "error", err)
+	}
 	for _, t := range []struct {
 		table string
 		ttl   time.Duration

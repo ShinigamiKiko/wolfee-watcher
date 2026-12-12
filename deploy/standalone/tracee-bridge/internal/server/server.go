@@ -40,6 +40,7 @@ func defaultComponents() []string {
 var histBoundsMs = []int64{1, 2, 5, 10, 25, 50, 100, 250, 500, 1000}
 
 type queueItem struct {
+	settled  bool            // retained by the spool worker across retries, never serialized
 	Event    *mapper.UIEvent `json:"event"`
 	NodeName string          `json:"node"`
 	RawCtxID string          `json:"containerId"`
@@ -107,11 +108,7 @@ func New(ctx context.Context, h *hub.Hub, addr string) *Server {
 	if os.Getenv("DELIVERY_SPOOL_DIR") != "" {
 		s.durableQueue = alertspkg.NewPushQueue("tracee-ingest", queueSize, 16, 4, time.Second, 20*time.Second,
 			func(ctx context.Context, batches [][]queueItem) bool {
-				var items []queueItem
-				for _, batch := range batches {
-					items = append(items, batch...)
-				}
-				if err := s.deliver(ctx, items); err != nil {
+				if err := s.deliver(ctx, batches...); err != nil {
 					s.deliveryFailures.Add(1)
 					slog.Warn("tracee_delivery_retry", "error", err)
 					return false
@@ -133,10 +130,18 @@ func New(ctx context.Context, h *hub.Hub, addr string) *Server {
 	return s
 }
 
-func (s *Server) deliver(ctx context.Context, items []queueItem) error {
+func (s *Server) deliver(ctx context.Context, batches ...[]queueItem) error {
+	var items []*queueItem
+	for _, batch := range batches {
+		for i := range batch {
+			if !batch[i].settled {
+				items = append(items, &batch[i])
+			}
+		}
+	}
 	var unknown []string
 	for _, item := range items {
-		if item.Event != nil && (item.Event.Pod == "" || item.Event.Namespace == "") && item.RawCtxID != "" {
+		if item.Event != nil && (item.Event.Pod == "" || item.Event.Namespace == "" || item.Event.PodUID == "") && item.RawCtxID != "" {
 			unknown = append(unknown, item.RawCtxID)
 		}
 	}
@@ -157,17 +162,19 @@ func (s *Server) deliver(ctx context.Context, items []queueItem) error {
 	if unresolved > 0 {
 		slog.Warn("tracee_pod_enrichment_unresolved", "events", unresolved)
 	}
-	if err := s.hub.PublishBatch(ctx, events); err != nil {
-		return err
-	}
-	s.eventsAccepted.Add(int64(len(events)))
-	for _, ev := range events {
+	return s.hub.PublishTracked(ctx, events, func(i int, quarantined bool) {
+		items[i].settled = true
+		ev := events[i]
+		if quarantined {
+			slog.Warn("tracee_delivery_quarantined", "event_id", ev.ID)
+			return
+		}
+		s.eventsAccepted.Add(1)
 		if deliverySample(ev.ID) {
 			slog.Info("tracee_delivery_sample", "stage", "published", "event_id", ev.ID)
 		}
-	}
-	s.lastDelivery.Store(time.Now().Unix())
-	return nil
+		s.lastDelivery.Store(time.Now().Unix())
+	})
 }
 
 // Keep the predicate in sync with the hub consumer and relay.

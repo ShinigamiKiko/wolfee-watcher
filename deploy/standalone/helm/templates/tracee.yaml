@@ -243,6 +243,10 @@ spec:
           env:
             - name: DELIVERY_SPOOL_DIR
               value: /var/lib/wolfee-source
+            {{- if .Values.tracee.podmanInventory }}
+            - name: TRACEE_PODMAN_IDS_FILE
+              value: /var/lib/wolfee-source/podman.ids
+            {{- end }}
             - name: TRACEE_BRIDGE_URL
               value: "http://tracee-bridge.{{ include "kvisior.namespace" . }}.svc.cluster.local:8080/tracee/event"
             - name: NODE_NAME

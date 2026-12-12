@@ -3,6 +3,7 @@ import { createContext, useContext, useState, useEffect, useRef, useCallback, us
 import { fetchStats, fetchComponents, fetchK8sMetrics, fetchKafkaStats } from '../data/bridge';
 import { reconcileRules } from '../data/syscalls';
 import { useAnomalyFeed } from './useAnomalyFeed';
+import { clearedBy } from '../pages/forensics/podEventIdentity';
 import { useApp } from './AppContext';
 
 const BridgeCtx = createContext(null);
@@ -78,6 +79,7 @@ export function BridgeProvider({ children }) {
   }, [stats]);
 
   const pendingEventsRef = useRef([]);
+  const cutoffs = useRef([]);
   const flushTimerRef = useRef(null);
 
   const flushTraceeEvents = useCallback(() => {
@@ -98,6 +100,7 @@ export function BridgeProvider({ children }) {
 
   const queueTraceeEvent = useCallback(
     event => {
+      if (cutoffs.current.some(c => clearedBy(event, c))) return;
       pendingEventsRef.current.push(event);
       if (flushTimerRef.current === null) {
         flushTimerRef.current = setTimeout(flushTraceeEvents, 250);
@@ -504,16 +507,18 @@ export function BridgeProvider({ children }) {
     return () => clearInterval(t);
   }, []);
 
-  const clearPodHistory = useCallback((ns, pod, podUID, containerID) => {
-    const keep = e => {
-      if (e.namespace !== ns || e.pod !== pod) return true;
-      const uid = e.podUID || e.pod_uid;
-      if (uid) return uid !== podUID;
-      return !containerID || (e.containerId || e.container_id) !== containerID;
-    };
-    pendingEventsRef.current = pendingEventsRef.current.filter(keep);
-    setEvents(prev => prev.filter(keep));
-  }, []);
+  const clearAnomalies = anomalyFeed.clearPod;
+  const clearPodHistory = useCallback(
+    (ns, pod, uid, ids, clearedAt) => {
+      const cutoff = { ns, pod, uid, ids, at: Date.parse(clearedAt) || Date.now() };
+      cutoffs.current = [...cutoffs.current.filter(c => c.at > cutoff.at - 86_400_000), cutoff];
+      const keep = e => !clearedBy(e, cutoff);
+      pendingEventsRef.current = pendingEventsRef.current.filter(keep);
+      setEvents(prev => prev.filter(keep));
+      clearAnomalies(cutoff);
+    },
+    [clearAnomalies],
+  );
 
   const clearTraceeEvents = useCallback(() => {
     pendingEventsRef.current = [];

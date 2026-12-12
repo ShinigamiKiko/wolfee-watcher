@@ -34,6 +34,20 @@ Only executions and policy-selected runtime events enter PostgreSQL. An invalid 
 
 Watch keeps up to 500 calls per pod instance and selected event type, with a 64 MiB payload budget per cluster. On restart it replays at most the last 24 hours within the active selection, 5,000 Kafka records per partition by default (`KVISIOR_WATCH_REPLAY_RECORDS`), 32 MiB expanded data and 45 seconds. The UI flags incomplete history. Clear uses pod UID and falls back to container ID for events with no UID. A cutoff in the watch settings keeps cleared calls out of subsequent replays.
 
+### Forensic history and recovery
+
+Apply schema migration `0032-forensic-clear` before switching the hub. It adds `forensic_clear_cutoffs` with read/write privileges for `ww_ui` and read privileges for `ww_anomaly`. The hub remembers Clear per cluster, namespace, pod and UID or container ID for 30 days. It suppresses earlier execution and anomaly replays, including a write waiting behind the Clear transaction. Existing deletions have no retroactive cutoff. A new pod with the same name and a different UID keeps its own history.
+
+The summary, pod activity chart and history endpoint use a 24-hour window. A repeat group uses its latest timestamp. Each continuously enabled Watch event keeps its start time through selection changes. The UI retries unavailable history, including for terminated pods. UID takes precedence over container IDs. Historical records with only an IP still cannot distinguish reuse of the same address by a pod with the same name.
+
+Monitor `runtime_ready` and `runtime_total` alongside `anomaly_ready` on the hub. Failed writes, unavailable rules, missing Kafka fetch responses or repeated commit failures can make the runtime consumer unready. Compare `tracee_consumer_stats` with group lag. Bridge retries pending records independently, isolates individual broker rejections to disk, and exposes `publish_quarantined`. The relay reserves 128 MiB above the regular 64 MiB quarantine budget. If both fill, free space and review the rejected inputs before resuming. Bridge journals pod identity mappings on the delivery volume and restores entries seen within 24 hours. Containers never seen by the metadata cache may remain unidentified.
+
+### Nodes shared with Podman
+
+The k8s-test profile runs [the inventory helper](wolfee-podman-inventory.py) through [systemd](wolfee-podman-inventory.service) on its single node. For the same profile on a new node, install the helper in `/usr/local/libexec`, install its unit in `/etc/systemd/system`, run `systemctl daemon-reload` and enable the unit with `systemctl enable --now wolfee-podman-inventory.service`. The helper publishes full local Podman IDs to `/var/lib/wolfee-watcher/tracee-source/podman.ids`. If a custom spool directory is used, adjust the helper accordingly.
+
+Set `tracee.podmanInventory=true` only on clusters using that inventory. The relay skips exact matches without Kubernetes ownership metadata and logs `podman_skipped`. A stale, invalid or missing file preserves incoming events. Short-lived containers can still produce events before the node publishes their ID. This filter applies to new events. Historical rows expire normally.
+
 ## Anomaly delivery
 
 Run schema migration `0031-anomaly-delivery` before updating the external hub. The embedded detector reads each cluster's Tracee topic through its Kafka edge as group `anomaly-v1`. Its working profile is saved in `network_baselines`. Existing Deployment profiles keep their keys. StatefulSets, DaemonSets, Jobs and standalone pods use distinct owner or pod identities and learn for 24 hours when first seen under a new key.

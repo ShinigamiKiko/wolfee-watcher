@@ -120,8 +120,9 @@ export function useAnomalyFeed() {
     }
   }, []);
   const reload = useCallback(() => refresh.current?.(), []);
+  const clearPod = useCallback(cutoff => dispatch({ type: 'clearPod', cutoff }), []);
   return useMemo(
-    () => ({ ...feed, publish, loadPage, busy, status, reload }),
-    [feed, publish, loadPage, busy, status, reload],
+    () => ({ ...feed, publish, loadPage, busy, status, reload, clearPod }),
+    [feed, publish, loadPage, busy, status, reload, clearPod],
   );
 }

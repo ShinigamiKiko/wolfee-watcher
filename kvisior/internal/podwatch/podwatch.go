@@ -3,6 +3,8 @@ package podwatch
 import (
 	"context"
 	"encoding/json"
+	"maps"
+	"strings"
 	"sync"
 	"time"
 
@@ -14,6 +16,7 @@ import (
 type watchEntry struct {
 	selection store.PodWatchSelection
 	updatedAt time.Time
+	since     map[string]time.Time
 	cleared   map[string]time.Time
 }
 
@@ -35,20 +38,50 @@ func New(st *store.Scoped, ring *watchring.Ring) *Manager {
 	}
 }
 
+func (m *Manager) applyLocked(key string, row store.PodWatchEntry) {
+	selection := cloneSelection(row.PodWatchSelection)
+	entry := watchEntry{selection: selection, updatedAt: row.UpdatedAt, since: map[string]time.Time{}, cleared: row.ClearedAt}
+	selection.Each(func(kind events.Kind, name string) {
+		k := store.WatchKey(kind, name)
+		since := row.SinceByKey[k]
+		if since.IsZero() {
+			since = row.UpdatedAt
+		}
+		entry.since[k] = since
+		if since.Before(entry.updatedAt) {
+			entry.updatedAt = since
+		}
+	})
+	ns, pod, _ := strings.Cut(key, "/")
+	previous := m.watches[key]
+	if !maps.EqualFunc(previous.since, entry.since, time.Time.Equal) || !maps.EqualFunc(previous.cleared, entry.cleared, time.Time.Equal) {
+		m.ring.PruneSelection(ns, pod, entry.since, entry.cleared)
+	}
+	if len(entry.since) == 0 {
+		delete(m.watches, key)
+	} else {
+		m.watches[key] = entry
+	}
+}
+
 func (m *Manager) Load(ctx context.Context) error {
 	if m.store == nil {
 		return nil
 	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	rows, err := m.store.ListPodWatches(ctx)
 	if err != nil {
 		return err
 	}
-	m.mu.Lock()
-	m.watches = make(map[string]watchEntry, len(rows))
-	for k, e := range rows {
-		m.watches[k] = watchEntry{selection: e.PodWatchSelection, updatedAt: e.UpdatedAt, cleared: e.ClearedAt}
+	for key := range m.watches {
+		if _, ok := rows[key]; !ok {
+			m.applyLocked(key, store.PodWatchEntry{})
+		}
 	}
-	m.mu.Unlock()
+	for key, row := range rows {
+		m.applyLocked(key, row)
+	}
 	return nil
 }
 
@@ -97,7 +130,11 @@ func (m *Manager) Add(ns, pod, podUID string, kind events.Kind, name string, raw
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	watch, ok := m.watches[ns+"/"+pod]
-	if !ok || !Matches(watch.selection, kind, name) || ts.Before(watch.updatedAt) {
+	start := watch.since[store.WatchKey(kind, name)]
+	if start.IsZero() {
+		start = watch.updatedAt
+	}
+	if !ok || !Matches(watch.selection, kind, name) || ts.Before(start) {
 		return
 	}
 	if len(watch.cleared) > 0 {
@@ -136,19 +173,23 @@ func (m *Manager) SetReplayStatus(running, partial bool) {
 	m.replaying, m.partial = running, partial
 }
 
-func (m *Manager) WatchHistory(ns, pod, podUID, containerID string) ([]json.RawMessage, bool, bool) {
+func (m *Manager) WatchHistory(ns, pod, podUID, containerID string, additionalIDs ...string) ([]json.RawMessage, bool, bool) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	watch, ok := m.watches[ns+"/"+pod]
 	if !ok {
 		return nil, false, false
 	}
-	rows, truncated := m.ring.Read(ns, pod, podUID, containerID, watch.selection)
+	rows, truncated := m.ring.Read(ns, pod, podUID, containerID, watch.selection, additionalIDs...)
 	recovering := !watch.updatedAt.After(m.replayAt) && time.Since(m.replayAt) < 24*time.Hour
 	return rows, recovering && m.replaying, (recovering && m.partial) || truncated
 }
 
 func (m *Manager) ClearEvents(ns, pod, uid, containerID string) {
+	m.ClearEventsAt(ns, pod, uid, containerID, time.Now())
+}
+
+func (m *Manager) ClearEventsAt(ns, pod, uid, containerID string, at time.Time, additionalIDs ...string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	key := ns + "/" + pod
@@ -156,16 +197,22 @@ func (m *Manager) ClearEvents(ns, pod, uid, containerID string) {
 		if watch.cleared == nil {
 			watch.cleared = map[string]time.Time{}
 		}
-		now := time.Now()
-		if uid != "" {
-			watch.cleared["uid:"+uid] = now
+		mark := func(key string) {
+			if watch.cleared[key].Before(at) {
+				watch.cleared[key] = at
+			}
 		}
-		if containerID != "" {
-			watch.cleared["container:"+containerID] = now
+		if uid != "" {
+			mark("uid:" + uid)
+		}
+		for _, id := range append([]string{containerID}, additionalIDs...) {
+			if id != "" {
+				mark("container:" + id)
+			}
 		}
 		m.watches[key] = watch
 	}
-	m.ring.Clear(ns, pod, uid, containerID)
+	m.ring.ClearAt(ns, pod, uid, containerID, at, additionalIDs...)
 }
 
 func (m *Manager) GetWatch(ctx context.Context, ns, pod string) (store.PodWatchSelection, error) {
@@ -179,13 +226,13 @@ func (m *Manager) SetWatch(ctx context.Context, ns, pod string, selection store.
 	if m.store == nil {
 		return nil
 	}
-	if err := m.store.SetPodWatch(ctx, ns, pod, selection); err != nil {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	row, err := m.store.UpdatePodWatch(ctx, ns, pod, selection)
+	if err != nil {
 		return err
 	}
-	key := ns + "/" + pod
-	m.mu.Lock()
-	m.watches[key] = watchEntry{selection: cloneSelection(selection), updatedAt: time.Now()}
-	m.mu.Unlock()
+	m.applyLocked(ns+"/"+pod, row)
 	return nil
 }
 
@@ -201,12 +248,11 @@ func (m *Manager) DeleteWatch(ctx context.Context, ns, pod string) error {
 	if m.store == nil {
 		return nil
 	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	if err := m.store.DeletePodWatch(ctx, ns, pod); err != nil {
 		return err
 	}
-	key := ns + "/" + pod
-	m.mu.Lock()
-	delete(m.watches, key)
-	m.mu.Unlock()
+	m.applyLocked(ns+"/"+pod, store.PodWatchEntry{})
 	return nil
 }

@@ -1,0 +1,14 @@
+[Unit]
+Description=Publish local Podman container IDs for the Wolfee Tracee relay
+After=local-fs.target
+RequiresMountsFor=/var/lib/wolfee-watcher/tracee-source /var/lib/containers
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 /usr/local/libexec/wolfee-podman-inventory.py
+Restart=always
+RestartSec=10
+UMask=0022
+
+[Install]
+WantedBy=multi-user.target

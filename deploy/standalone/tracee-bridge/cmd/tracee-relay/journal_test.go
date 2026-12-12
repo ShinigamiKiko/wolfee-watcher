@@ -8,6 +8,8 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/wolfee-watcher/pkg/alerts"
 )
 
 func TestRelayRestartReplaysInFlightRecordsAndIsolatesTornTail(t *testing.T) {
@@ -53,7 +55,13 @@ func TestQuarantineRetriesCountOnceAndRespectCap(t *testing.T) {
 	if err != nil || len(files) != 1 {
 		t.Fatalf("files %v err %v", files, err)
 	}
-	if err = os.Truncate(filepath.Join(dir, files[0].Name()), quarantineBudget); err != nil {
+	if err = os.Truncate(filepath.Join(dir, files[0].Name()), 64<<20); err != nil {
+		t.Fatal(err)
+	}
+	if err = quarantineRecord(base, []byte("reserve"), "invalid_json"); err != nil {
+		t.Fatalf("reserve not available: %v", err)
+	}
+	if err = os.Truncate(filepath.Join(dir, files[0].Name()), alerts.QuarantineCapacity); err != nil {
 		t.Fatal(err)
 	}
 	if quarantineRecord(base, []byte("next"), "invalid_json") == nil {

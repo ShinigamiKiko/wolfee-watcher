@@ -2,10 +2,8 @@ package hub
 
 import (
 	"context"
-	"encoding/json"
-	"log/slog"
 
-	"github.com/twmb/franz-go/pkg/kgo"
+	"log/slog"
 
 	"github.com/wolfee-watcher/tracee-bridge/internal/mapper"
 )
@@ -23,28 +21,7 @@ func (h *Hub) Publish(ctx context.Context, ev *mapper.UIEvent) error {
 }
 
 func (h *Hub) PublishBatch(ctx context.Context, events []*mapper.UIEvent) error {
-	records := make([]*kgo.Record, 0, len(events))
-	for _, ev := range events {
-		data, err := json.Marshal(ev)
-		if err != nil {
-			return err
-		}
-		records = append(records, &kgo.Record{Value: data, Key: []byte(ev.Namespace + "/" + ev.Pod)})
-	}
-	h.cntReceived.Add(int64(len(events)))
-	var keys map[[32]byte]bool
-	if h.packRepeats {
-		records, keys = h.groups.pack(events, records)
-	}
-	if err := h.writeRecords(ctx, records...); err != nil {
-		return err
-	}
-	if keys != nil {
-		h.groups.remember(keys)
-		h.packedSavings.Add(int64(len(events) - len(records)))
-	}
-	h.cntPassed.Add(int64(len(events)))
-	return nil
+	return h.PublishTracked(ctx, events, func(int, bool) {})
 }
 
 func (h *Hub) sendToClient(c *client, data []byte) {
@@ -64,11 +41,4 @@ func (h *Hub) sendToClient(c *client, data []byte) {
 			h.cntSSEEvict.Add(1)
 		}
 	}
-}
-
-func (h *Hub) writeRecords(ctx context.Context, records ...*kgo.Record) error {
-	if h.produceRecords != nil {
-		return h.produceRecords(ctx, records...)
-	}
-	return h.producer.ProduceSync(ctx, records...).FirstErr()
 }

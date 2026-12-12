@@ -41,10 +41,8 @@ func TestRuntimeGroupConcurrentReplay(t *testing.T) {
 		t.Fatal(err)
 	}
 	c := st.Cluster(cluster)
-	var at time.Time
-	if err := pool.QueryRow(ctx, "SELECT starts_at FROM forensic_runtime_cutover WHERE singleton").Scan(&at); err != nil {
-		t.Fatal(err)
-	}
+	at := time.Now().UTC().Truncate(5 * time.Minute).Add(-5 * time.Minute)
+	st.runtimeGroupCutover.Store(&at)
 	event := func(i int) json.RawMessage {
 		raw, err := json.Marshal(map[string]any{"event_id": fmt.Sprint(i), "id": i, "pid": i, "ts": at.Add(time.Duration(i) * time.Millisecond), "namespace": "test", "pod": "controller", "containerId": "cid", "cmdline": "token", "syscall": "openat", "process": "reports-control", "args": map[string]int{"flags": i}})
 		if err != nil {
@@ -174,10 +172,10 @@ func TestExecutionGroupIdentityAndRepair(t *testing.T) {
 	if err := st.EnsureCluster(ctx, cluster); err != nil {
 		t.Fatal(err)
 	}
-	var at time.Time
-	if err := pool.QueryRow(ctx, "SELECT starts_at FROM forensic_runtime_cutover WHERE singleton").Scan(&at); err != nil {
-		t.Fatal(err)
-	}
+	// The production cutover can be in the future after migration; exercise
+	// the new grouping with data inside the visible history window.
+	at := time.Now().UTC().Truncate(5 * time.Minute).Add(-5 * time.Minute)
+	st.runtimeGroupCutover.Store(&at)
 	c := st.Cluster(cluster)
 	write := func(id string, offset time.Duration, enriched bool) json.RawMessage {
 		t.Helper()

@@ -1,11 +1,12 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import { eventTimeMs } from './events';
 import { usePageSize } from '../../hooks/usePaged';
 
 const SEV_RANK = { anomaly: 5, critical: 4, high: 3, medium: 2, low: 1, none: 0, syscall: 0 };
 
 export const baseContainer = c => (c && c.includes(':') ? c.split(':')[0] : c);
 
-export function useEventTable({ events, activeContainer, getSev, podIP, windowH }) {
+export function useEventTable({ events, activeContainer, podIP, windowH }) {
   const [filterSev, setFilterSev] = useState(new Set());
   const [filterBins, setFilterBins] = useState(new Set());
   const [page, setPage] = useState(1);
@@ -21,26 +22,29 @@ export function useEventTable({ events, activeContainer, getSev, podIP, windowH 
     }
   };
 
-  const sortVal = e => {
-    switch (sortCol) {
-      case 'sev':
-        return SEV_RANK[e._sev] ?? 0;
-      case 'syscall':
-        return e.syscall || '';
-      case 'cmdline':
-        return e.cmdline || '';
-      case 'process':
-        return e.process || '';
-      case 'container':
-        return e.containerId || '';
-      case 'pid':
-        return e.pid ?? 0;
-      case 'podIP':
-        return e.podIP || podIP || '';
-      default:
-        return new Date(e.ts).getTime() || 0;
-    }
-  };
+  const sortVal = useCallback(
+    e => {
+      switch (sortCol) {
+        case 'sev':
+          return SEV_RANK[e._sev] ?? 0;
+        case 'syscall':
+          return e.syscall || '';
+        case 'cmdline':
+          return e.cmdline || '';
+        case 'process':
+          return e.process || '';
+        case 'container':
+          return e.containerId || '';
+        case 'pid':
+          return e.pid ?? 0;
+        case 'podIP':
+          return e.podIP || podIP || '';
+        default:
+          return eventTimeMs(e.ts) || 0;
+      }
+    },
+    [sortCol, podIP],
+  );
 
   const visible = useMemo(() => {
     return events
@@ -59,11 +63,11 @@ export function useEventTable({ events, activeContainer, getSev, podIP, windowH 
         const cmp = typeof va === 'number' && typeof vb === 'number' ? va - vb : String(va).localeCompare(String(vb));
         return sortDir === 'asc' ? cmp : -cmp;
       });
-  }, [events, activeContainer, filterSev, filterBins, getSev, sortCol, sortDir]);
+  }, [events, activeContainer, filterSev, filterBins, sortVal, sortDir]);
 
   useEffect(() => {
     setPage(1);
-  }, [windowH, filterSev, filterBins, activeContainer, visible.length]);
+  }, [windowH, filterSev, filterBins, activeContainer, sortCol, sortDir]);
 
   const paged = useMemo(() => {
     const tp = Math.max(1, Math.ceil(visible.length / pageSize));

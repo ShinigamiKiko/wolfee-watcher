@@ -33,12 +33,12 @@ func podStatsHandler(st *store.Store) http.HandlerFunc {
 				from = since
 			}
 		}
-		var uid *string
-		if q.Has("podUID") {
-			v := q.Get("podUID")
-			uid = &v
+		uid := q.Get("podUID")
+		if uid == "" {
+			uid = q.Get("pod_uid")
 		}
-		items, err := st.Cluster(clusterctx.ForRead(r)).PodStats(r.Context(), ns, pod, from, uid, q.Get("containerID"))
+		first, more := podContainers(q)
+		items, err := st.Cluster(clusterctx.ForRead(r)).PodStatsForInstance(r.Context(), ns, pod, from, uid, append([]string{first}, more...), q.Get("pod_ip"))
 		if err != nil {
 			http.Error(w, "pod activity unavailable", http.StatusServiceUnavailable)
 			return

@@ -1,24 +1,25 @@
 import { useState, useEffect } from 'react';
 import { apiFetch } from '../../data/cluster';
 
-export function usePodStats(ns, pod, uid, containerID, windowH) {
+export function usePodStats(query, identified, windowH) {
   const [rows, setRows] = useState(null);
   useEffect(() => {
+    if (!identified) return;
     const controller = new AbortController();
     let timer;
     setRows(null);
     async function load() {
-      const q = new URLSearchParams({ ns, pod, from: new Date(Date.now() - windowH * 3600000).toISOString() });
-      if (uid != null) q.set('podUID', uid);
-      if (containerID) q.set('containerID', containerID);
+      const q = new URLSearchParams(query);
+      q.set('from', new Date(Date.now() - windowH * 3600000).toISOString());
       try {
-        const res = await apiFetch(`/v1/forensics/pod-stats?${q}`, { signal: controller.signal });
-        if (res.ok) {
-          const data = await res.json();
-          if (!controller.signal.aborted) setRows(data);
-        }
+        const res = await apiFetch(`/v1/forensics/pod-stats?${q}`, {
+          signal: AbortSignal.any([controller.signal, AbortSignal.timeout(15000)]),
+        });
+        if (!res.ok) throw new Error('Stats unavailable');
+        const data = await res.json();
+        if (!controller.signal.aborted) setRows(data);
       } catch {
-        /* The event list remains available. */
+        if (!controller.signal.aborted) setRows(null);
       }
       if (!controller.signal.aborted) timer = setTimeout(load, 30000);
     }
@@ -27,7 +28,7 @@ export function usePodStats(ns, pod, uid, containerID, windowH) {
       controller.abort();
       clearTimeout(timer);
     };
-  }, [ns, pod, uid, containerID, windowH]);
+  }, [query, identified, windowH]);
   return rows;
 }
 

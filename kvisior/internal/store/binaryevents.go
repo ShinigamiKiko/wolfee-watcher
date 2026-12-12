@@ -33,7 +33,7 @@ func (c *Scoped) QuerySelectedRuntimeEvents(ctx context.Context, limit int) ([]j
 	if limit <= 0 || limit > 10000 {
 		limit = 10000
 	}
-	return c.listJSONBlobs(ctx, `SELECT `+runtimeHistoryData+` FROM binary_exec_events WHERE cluster_id=$1 AND ts > NOW() - INTERVAL '24 hours' ORDER BY ts DESC, id DESC LIMIT $2`, c.id, limit)
+	return c.listJSONBlobs(ctx, `SELECT `+runtimeHistoryData+` FROM binary_exec_events WHERE cluster_id=$1 AND `+runtimeHistoryWindow+` ORDER BY ts DESC, id DESC LIMIT $2`, c.id, limit)
 }
 
 // The standalone SQL producer uses the same UTF-8 fields separated by NUL.
@@ -103,7 +103,7 @@ const persistRuntimeGroup = `INSERT INTO binary_exec_events
  (cluster_id,event_id,event_hash,ts,ns,pod,pod_uid,pod_ip,container,node,"binary",process,cmdline,data,seen_receipts)
  SELECT $1,NULLIF($2,''),$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,
          $14::jsonb||jsonb_build_object('forensicGroup',$3::text,'repeatCount',1,'firstSeen',$4::timestamptz),jsonb_build_object($15::text,true,'count',1)
- WHERE NOT EXISTS (
+ WHERE ` + runtimeWriteAllowed + ` AND NOT EXISTS (
    SELECT 1 FROM binary_exec_events
    WHERE $16::text <> $3::text AND cluster_id=$1 AND event_hash=$16 AND seen_receipts ? $15::text)
  ON CONFLICT(cluster_id,event_hash) DO UPDATE SET
@@ -130,6 +130,12 @@ const persistRuntimeGroup = `INSERT INTO binary_exec_events
     OR (binary_exec_events.pod_ip='' AND EXCLUDED.pod_ip<>'')`
 
 func (c *Scoped) PersistSelectedRuntimeEvent(ctx context.Context, raw json.RawMessage) (json.RawMessage, error) {
+	return c.PersistSelectedRuntimeEventAt(ctx, raw, time.Time{})
+}
+
+// The broker timestamp is stable across redelivery of a legacy record
+// lacking source time. Only non-Kafka callers fall back to ingestion time.
+func (c *Scoped) PersistSelectedRuntimeEventAt(ctx context.Context, raw json.RawMessage, fallbackTs time.Time) (json.RawMessage, error) {
 	var ev map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &ev); err != nil {
 		return nil, fmt.Errorf("binary event JSON: %w", err)
@@ -168,6 +174,9 @@ func (c *Scoped) PersistSelectedRuntimeEvent(ctx context.Context, raw json.RawMe
 	} else if data, ok := ev["timestamp"]; ok {
 		ts = parseTime(data)
 	}
+	if ts.IsZero() {
+		ts = fallbackTs
+	}
 	hasEventTime := !ts.IsZero()
 	if !hasEventTime {
 		ts = time.Now()
@@ -182,7 +191,20 @@ func (c *Scoped) PersistSelectedRuntimeEvent(ctx context.Context, raw json.RawMe
 	// RETURNING exposes the committed group to SSE. An unchanged delivery has no update to publish.
 	write := func(query string, values ...any) (json.RawMessage, error) {
 		var stored json.RawMessage
-		err := c.s.pool.QueryRow(ctx, query+" RETURNING data", values...).Scan(&stored)
+		// One round-trip, one implicit transaction. The second statement has a
+		// fresh READ COMMITTED snapshot after any concurrent Clear completed.
+		batch := &pgx.Batch{}
+		batch.Queue("SELECT pg_advisory_xact_lock_shared(hashtextextended($1, 0))", forensicClearLock(c.id, ns, pod))
+		batch.Queue(query+" RETURNING data", values...)
+		results := c.s.pool.SendBatch(ctx, batch)
+		if _, err := results.Exec(); err != nil {
+			_ = results.Close()
+			return nil, err
+		}
+		err := results.QueryRow().Scan(&stored)
+		if closeErr := results.Close(); closeErr != nil {
+			return nil, closeErr
+		}
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, nil
 		}
@@ -205,7 +227,7 @@ func (c *Scoped) PersistSelectedRuntimeEvent(ctx context.Context, raw json.RawMe
 		}
 		return write(`INSERT INTO binary_exec_events
  (cluster_id,event_id,event_hash,ts,ns,pod,pod_uid,pod_ip,container,node,"binary",process,cmdline,data)
- VALUES ($1,NULLIF($2,''),$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)
+ SELECT $1,NULLIF($2,''),$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14 WHERE `+runtimeWriteAllowed+`
  ON CONFLICT(cluster_id,event_hash) DO UPDATE SET id=GREATEST(binary_exec_events.id,EXCLUDED.id),data=EXCLUDED.data,ts=EXCLUDED.ts
  WHERE (binary_exec_events.data->>'repeatCount')::bigint < (EXCLUDED.data->>'repeatCount')::bigint`, args...)
 	}
@@ -241,7 +263,7 @@ func (c *Scoped) PersistSelectedRuntimeEvent(ctx context.Context, raw json.RawMe
 		args[2] = group
 		args = append(args, eventHash)
 		return write(`WITH accepted AS (
- INSERT INTO binary_exec_receipts(cluster_id,event_hash,group_hash) VALUES ($1,$15,$3)
+ INSERT INTO binary_exec_receipts(cluster_id,event_hash,group_hash) SELECT $1,$15,$3 WHERE `+runtimeWriteAllowed+`
  ON CONFLICT DO NOTHING RETURNING 1)
  INSERT INTO binary_exec_events (cluster_id,event_id,event_hash,ts,ns,pod,pod_uid,pod_ip,container,node,"binary",process,cmdline,data)
  SELECT $1,NULLIF($2,''),$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14::jsonb||jsonb_build_object('forensicGroup',$3::text,'repeatCount',1,'firstSeen',$4::timestamptz) FROM accepted
@@ -254,7 +276,7 @@ func (c *Scoped) PersistSelectedRuntimeEvent(ctx context.Context, raw json.RawMe
 	}
 	return write(`INSERT INTO binary_exec_events
  (cluster_id,event_id,event_hash,ts,ns,pod,pod_uid,pod_ip,container,node,"binary",process,cmdline,data)
- VALUES ($1,NULLIF($2,''),$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)
+ SELECT $1,NULLIF($2,''),$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14 WHERE `+runtimeWriteAllowed+`
  ON CONFLICT(cluster_id,event_hash) DO NOTHING`, args...)
 }
 
@@ -262,7 +284,7 @@ func (c *Scoped) QueryBinaryExecEvents(ctx context.Context, q BinaryExecQuery) (
 	if q.Limit <= 0 || q.Limit > 10000 {
 		q.Limit = 10000
 	}
-	query := `SELECT ` + runtimeHistoryData + ` FROM binary_exec_events WHERE cluster_id = $1 AND syscall IN ('execve', 'execveat') AND ts > NOW() - INTERVAL '24 hours'`
+	query := `SELECT ` + runtimeHistoryData + ` FROM binary_exec_events WHERE cluster_id = $1 AND syscall IN ('execve', 'execveat') AND ` + runtimeHistoryWindow
 	args := make([]any, 0, 5)
 	args = append(args, c.id)
 	if q.Namespace != "" {
@@ -297,14 +319,16 @@ type BinaryEventSummary struct {
 const cursorOverlap = 128
 
 type ForensicEventQuery struct {
-	Namespace   string
-	Pod         string
-	PodUID      string
-	ContainerID string
-	Syscalls    []string
-	SinceID     int64
-	BeforeID    int64
-	Limit       int
+	Namespace    string
+	Pod          string
+	PodUID       string
+	ContainerID  string
+	ContainerIDs []string
+	PodIP        string
+	Syscalls     []string
+	SinceID      int64
+	BeforeID     int64
+	Limit        int
 }
 
 func withRowID(data json.RawMessage, id int64) json.RawMessage {
@@ -351,53 +375,23 @@ func (c *Scoped) QueryFilteredBinaryEvents(ctx context.Context, q ForensicEventQ
 	if q.Syscalls == nil {
 		q.Syscalls = []string{}
 	}
+	args := []any{c.id, q.Namespace, q.Pod}
+	filter := ` FROM binary_exec_events WHERE cluster_id=$1 AND ns=$2 AND pod=$3 AND ` + runtimeHistoryWindow + ` AND ` +
+		PodHistoryPredicate(q.PodUID, historyContainerIDs(q.ContainerID, q.ContainerIDs), q.PodIP, &args)
+	if len(q.Syscalls) > 0 {
+		args = append(args, q.Syscalls)
+		filter += fmt.Sprintf(" AND syscall = ANY($%d::text[])", len(args))
+	}
 	watermark := q.SinceID
 	if initial {
-		watermarkQuery := `SELECT COALESCE(MAX(id), 0) FROM binary_exec_events WHERE cluster_id=$1 AND ns=$2 AND pod=$3`
-		watermarkArgs := []any{c.id, q.Namespace, q.Pod}
-		if q.PodUID != "" {
-			watermarkArgs = append(watermarkArgs, q.PodUID)
-			watermarkQuery += fmt.Sprintf(" AND (pod_uid=$%d", len(watermarkArgs))
-			if q.ContainerID != "" {
-				watermarkArgs = append(watermarkArgs, q.ContainerID)
-				watermarkQuery += fmt.Sprintf(" OR (pod_uid='' AND COALESCE(NULLIF(data->>'containerId',''),container)=$%d)", len(watermarkArgs))
-			}
-			watermarkQuery += ")"
-		} else if q.ContainerID != "" {
-			watermarkArgs = append(watermarkArgs, q.ContainerID)
-			watermarkQuery += fmt.Sprintf(" AND COALESCE(NULLIF(data->>'containerId',''),container)=$%d", len(watermarkArgs))
-		}
-		if err := c.s.pool.QueryRow(ctx, watermarkQuery, watermarkArgs...).Scan(&watermark); err != nil {
+		if err := c.s.pool.QueryRow(ctx, "SELECT COALESCE(MAX(id), 0)"+filter, args...).Scan(&watermark); err != nil {
 			return ForensicEventPage{}, err
 		}
 		if watermark == 0 {
 			return ForensicEventPage{Events: []json.RawMessage{}}, nil
 		}
 	}
-
-	query := `
-		SELECT id, ` + runtimeHistoryData + `
-		FROM binary_exec_events
-		WHERE cluster_id = $1
-		  AND ns = $2
-		  AND pod = $3`
-	args := []any{c.id, q.Namespace, q.Pod}
-	if len(q.Syscalls) > 0 {
-		args = append(args, q.Syscalls)
-		query += fmt.Sprintf(" AND syscall = ANY($%d::text[])", len(args))
-	}
-	if q.PodUID != "" {
-		args = append(args, q.PodUID)
-		query += fmt.Sprintf(" AND (pod_uid = $%d", len(args))
-		if q.ContainerID != "" {
-			args = append(args, q.ContainerID)
-			query += fmt.Sprintf(" OR (pod_uid = '' AND COALESCE(NULLIF(data->>'containerId',''),container) = $%d)", len(args))
-		}
-		query += ")"
-	} else if q.ContainerID != "" {
-		args = append(args, q.ContainerID)
-		query += fmt.Sprintf(" AND COALESCE(NULLIF(data->>'containerId',''),container) = $%d", len(args))
-	}
+	query := "SELECT id, " + runtimeHistoryData + filter
 	comparison, order := ">", "ASC"
 	bound := watermark
 	switch {
@@ -483,12 +477,14 @@ func WatchedSyscalls(selected PodWatchSelection) []string {
 }
 
 type PodEventDeleteResult struct {
-	Runtime int64
-	Anomaly int64
+	Runtime   int64
+	Anomaly   int64
+	ClearedAt time.Time
 }
 
-func (c *Scoped) DeletePodEvents(ctx context.Context, ns, pod, podUID, containerID string) (PodEventDeleteResult, error) {
-	if podUID == "" && containerID == "" {
+func (c *Scoped) DeletePodEvents(ctx context.Context, ns, pod, podUID, containerID string, additionalIDs ...string) (PodEventDeleteResult, error) {
+	ids := historyContainerIDs(containerID, additionalIDs)
+	if podUID == "" && len(ids) == 0 {
 		return PodEventDeleteResult{}, errors.New("pod UID or container ID required")
 	}
 	tx, err := c.s.pool.Begin(ctx)
@@ -498,9 +494,18 @@ func (c *Scoped) DeletePodEvents(ctx context.Context, ns, pod, podUID, container
 	defer tx.Rollback(ctx)
 
 	result := PodEventDeleteResult{}
+	if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", forensicClearLock(c.id, ns, pod)); err != nil {
+		return result, err
+	}
+	if err := tx.QueryRow(ctx, "SELECT clock_timestamp()").Scan(&result.ClearedAt); err != nil {
+		return result, err
+	}
+	if err := c.recordWatchClear(ctx, tx, ns, pod, podUID, ids, result.ClearedAt); err != nil {
+		return PodEventDeleteResult{}, err
+	}
 	tag, err := tx.Exec(ctx,
 		`DELETE FROM binary_exec_events WHERE cluster_id = $1 AND ns = $2 AND pod = $3
-		  AND (($4<>'' AND pod_uid=$4) OR (pod_uid='' AND $5<>'' AND summary_container_id=$5))`, c.id, ns, pod, podUID, containerID)
+		  AND (($4<>'' AND pod_uid=$4) OR (pod_uid='' AND summary_container_id=ANY($5::text[])))`, c.id, ns, pod, podUID, ids)
 	if err != nil {
 		return PodEventDeleteResult{}, err
 	}
@@ -510,15 +515,14 @@ func (c *Scoped) DeletePodEvents(ctx context.Context, ns, pod, podUID, container
 		DELETE FROM anomaly_events
 		WHERE cluster_id = $1
 		  AND data->>'src_namespace' = $2 AND data->>'src_pod' = $3
-		  AND $4<>'' AND COALESCE(NULLIF(data->>'src_pod_uid',''),NULLIF(data->>'pod_uid',''),data->>'podUID','')=$4`, c.id, ns, pod, podUID)
+		  AND ( ($4<>'' AND COALESCE(NULLIF(data->>'src_pod_uid',''),NULLIF(data->>'pod_uid',''),data->>'podUID','')=$4)
+		OR (COALESCE(NULLIF(data->>'src_pod_uid',''),NULLIF(data->>'pod_uid',''),data->>'podUID','')=''
+		AND COALESCE(NULLIF(data->>'src_container_id',''), NULLIF(data->>'container_id',''),data->>'containerId','')=ANY($5::text[])))`, c.id, ns, pod, podUID, ids)
 	if err != nil {
 		return PodEventDeleteResult{}, err
 	}
 	result.Anomaly = tag.RowsAffected()
 
-	if err := c.recordWatchClear(ctx, tx, ns, pod, podUID, containerID); err != nil {
-		return PodEventDeleteResult{}, err
-	}
 	if err := tx.Commit(ctx); err != nil {
 		return PodEventDeleteResult{}, err
 	}
@@ -538,7 +542,7 @@ func (c *Scoped) QueryBinaryEventSummary(ctx context.Context) ([]BinaryEventSumm
 			SUM(COALESCE((data->>'repeatCount')::bigint,1))::bigint,
 			MAX(ts)
 		FROM binary_exec_events
-		WHERE cluster_id = $1 AND ts > NOW() - INTERVAL '24 hours'
+		WHERE cluster_id = $1 AND `+runtimeHistoryWindow+`
 		GROUP BY ns, pod, pod_uid, container_id, sc, bin
 		ORDER BY ns, pod, MAX(ts) DESC`, c.id)
 	if err != nil {

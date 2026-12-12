@@ -2,7 +2,9 @@ import { apiFetch } from '../../data/cluster';
 import { useState, useEffect, useMemo } from 'react';
 import '../../styles/forensics/forensics.scss';
 import { useSensor } from '../../context/SensorContext';
-import { podName } from '../../utils/format';
+import { podName, podNS } from '../../utils/format';
+import { historyParams, podIdentity, containerIDs } from './podEventIdentity';
+import { loadAnomalyHistory } from './forensicHistory.mjs';
 import { useSeverityConfig } from './events';
 import { SeverityModal } from './SeverityModal';
 import { PodDetail } from './PodDetail';
@@ -16,7 +18,9 @@ function anomalyToForensic(a) {
   const dst = a.dst_ip ? `${a.dst_ip}${a.dst_port ? ':' + a.dst_port : ''}` : a.dst_service || '';
   return {
     id: `fanomaly-${a.id}`,
-    ts: a.ts,
+    ts: a.last_seen || a.ts,
+    repeatCount: a.occurrences || 1,
+    containerId: a.src_container_id || a.container_id || a.containerId,
     namespace: a.src_namespace,
     pod: a.src_pod,
     process: a.src_process,
@@ -31,7 +35,7 @@ function anomalyToForensic(a) {
 }
 
 export function Forensics() {
-  const { namespaces, pods } = useSensor();
+  const { namespaces, pods, snapshot } = useSensor();
   const { config, save, getSev } = useSeverityConfig();
 
   const [anomalies, setAnomalies] = useState([]);
@@ -45,7 +49,10 @@ export function Forensics() {
     let alive = true;
     const load = async () => {
       try {
-        const res = await apiFetch('/v1/forensic-watches', { credentials: 'same-origin' });
+        const res = await apiFetch('/v1/forensic-watches', {
+          credentials: 'same-origin',
+          signal: AbortSignal.timeout(9000),
+        });
         if (!res.ok) return;
         const data = await res.json();
         if (alive) setActiveWatches(data.watches || []);
@@ -61,59 +68,54 @@ export function Forensics() {
 
   const [view, setView] = useState('ns');
   const [activeNS, setActiveNS] = useState(null);
-  const [activePod, setActivePod] = useState(null);
+  const [selectedPod, setActivePod] = useState(null);
+  const [anomalyError, setAnomalyError] = useState(false);
+  const [loadingAnomalies, setLoadingAnomalies] = useState(false);
+  const activePod = useMemo(() => {
+    const uid = podIdentity(selectedPod).uid;
+    if (!selectedPod || !uid || !snapshot) return selectedPod;
+    const current = pods.find(p => podNS(p) === activeNS && (p.metadata?.uid || p.uid) === uid);
+    if (!current) return { ...selectedPod, _gone: true };
+    return { ...current, _containerIDs: containerIDs(selectedPod) };
+  }, [selectedPod, activeNS, pods, snapshot]);
+  const identity = podIdentity(activePod);
+  const query =
+    activePod && (identity.uid || identity.ids.length || identity.ip)
+      ? historyParams(activeNS, podName(activePod), identity).toString()
+      : '';
   const [historyRevision, setHistoryRevision] = useState(0);
   const [sevModalOpen, setSevModalOpen] = useState(false);
 
   useEffect(() => {
-    if (!activePod || view !== 'detail') return;
+    setAnomalies([]);
+    setAnomalyError(false);
+    setLoadingAnomalies(Boolean(query && view === 'detail'));
+    if (!query || view !== 'detail') return;
     const controller = new AbortController();
     const { signal } = controller;
-    const params = new URLSearchParams({
-      ns: activeNS,
-      pod: podName(activePod),
-      pod_uid: activePod.metadata?.uid || activePod.uid || '',
-      pod_ip: activePod.status?.podIP || '',
-    });
-    let head;
     let timer;
-    setAnomalies([]);
-    // Move the watermark only after all pages up to the previous head have arrived.
     async function refresh() {
-      let before;
-      let nextHead;
       try {
-        for (;;) {
-          if (before) params.set('before', before);
-          else params.delete('before');
-          const res = await apiFetch('/v1/forensic-anomalies?' + params, { signal });
-          if (!res.ok) throw new Error('Forensic anomalies unavailable');
-          const { events } = await res.json();
-          if (signal.aborted) return;
-          nextHead ??= events[0]?.id;
-          const stop = head ? events.findIndex(e => e.id === head) : -1;
-          const page = stop < 0 ? events : events.slice(0, stop);
-          if (page.length)
-            setAnomalies(prev => {
-              const ids = new Set(prev.map(e => e.id));
-              return prev.concat(page.filter(e => !ids.has(e.id)));
-            });
-          if (stop >= 0 || events.length < 200) break;
-          before = events[events.length - 1].id;
+        const next = await loadAnomalyHistory(apiFetch, query, signal);
+        if (!signal.aborted) {
+          setAnomalies(next);
+          setAnomalyError(false);
         }
-        head = nextHead || head;
       } catch {
-        // Retry from the last completed watermark.
+        if (!signal.aborted) setAnomalyError(true);
       } finally {
-        if (!signal.aborted) timer = setTimeout(refresh, 15_000);
+        if (!signal.aborted) {
+          setLoadingAnomalies(false);
+          timer = setTimeout(refresh, 15_000);
+        }
       }
     }
-    refresh();
+    void refresh();
     return () => {
       controller.abort();
       clearTimeout(timer);
     };
-  }, [activePod, activeNS, view, historyRevision]);
+  }, [query, view, historyRevision]);
 
   function openNS(ns) {
     setActiveNS(ns);
@@ -192,6 +194,8 @@ export function Forensics() {
           key={historyRevision}
           pod={activePod}
           allEvents={anomalyEvents}
+          anomalyError={anomalyError}
+          loadingAnomalies={loadingAnomalies}
           activeWatches={activeWatches}
           getSev={getSev}
           onEventsCleared={() => {

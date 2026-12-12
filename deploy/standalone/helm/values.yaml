@@ -303,6 +303,7 @@ tracee:
     pullPolicy: IfNotPresent
   perfBufferSize: 4096
   spoolHostPath: /var/lib/wolfee-watcher/tracee-source
+  podmanInventory: false
   # Defaults to the bridge image containing /tracee-relay.
   relayImage: {}
   resources:

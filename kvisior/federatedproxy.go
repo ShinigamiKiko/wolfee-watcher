@@ -88,6 +88,6 @@ func serveFederatedProxy(ctx context.Context, addr string, backend backendTLS) e
 	m.Handle(blockpolicy.Path+"/", policy)
 	drain := registerPodTerminal(ctx, m, mgr, fed)
 	defer drain()
-	m.HandleFunc("GET /health", healthHandler(nil, nil))
+	m.HandleFunc("GET /health", healthHandler(nil, nil, nil, nil))
 	return serve(ctx, addr, m)
 }
