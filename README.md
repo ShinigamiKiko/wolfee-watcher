@@ -5,7 +5,7 @@
     <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache_2.0-blue.svg" alt="License: Apache 2.0"></a>
     <img src="https://img.shields.io/badge/Go-1.25-00ADD8?logo=go&amp;logoColor=white" alt="Go 1.25">
     <img src="https://img.shields.io/badge/Kubernetes-runtime_security-326CE5?logo=kubernetes&amp;logoColor=white" alt="Kubernetes runtime security">
-    <img src="https://img.shields.io/badge/Helm_chart-1.3.1-0F1689?logo=helm&amp;logoColor=white" alt="Helm chart 1.3.1">
+    <img src="https://img.shields.io/badge/Helm_chart-1.3.2-0F1689?logo=helm&amp;logoColor=white" alt="Helm chart 1.3.2">
   </p>
 
   <h3>Runtime security for Kubernetes, from one console</h3>

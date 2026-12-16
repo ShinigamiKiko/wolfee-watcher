@@ -1,5 +1,10 @@
 # Changelog
 
+## 3.4.2 - 2026-12-16
+
+- Anomaly now updates repeat counts and timestamps in place, keeping the selected row visible.
+- Audit Logs now show the full local date and time in `DD.MM.YYYY HH:mm:ss` format.
+
 ## 3.4.1 - 2026-12-16
 
 ### Violations
