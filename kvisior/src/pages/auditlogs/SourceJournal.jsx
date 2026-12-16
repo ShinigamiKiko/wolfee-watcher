@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { apiFetch } from '../../data/cluster';
 import { Pager } from '../../components/Pager';
-import { EventTable, EventDetail, normalizeEvent } from './shared';
+import { EventTable, EventDetail, fmtDate, normalizeEvent } from './shared';
 
 const periods = [
   ['24h', '24 hours'],
@@ -196,7 +196,7 @@ export function SourceJournal({ ruleNames, canEdit, onInvestigate, onCreateRule,
       {result && (
         <p className="aul-stats">
           Source: {result.node} · Oldest available record:{' '}
-          {result.oldest && !result.oldest.startsWith('0001') ? new Date(result.oldest).toLocaleString() : 'unknown'}
+          {result.oldest && !result.oldest.startsWith('0001') ? fmtDate(result.oldest) : 'unknown'}
           {result.skipped > 0 && ' · Unreadable records skipped: ' + result.skipped}
         </p>
       )}

@@ -32,7 +32,7 @@ export const fmtTime = ts => {
 };
 export const fmtDate = ts => {
   const d = new Date(ts);
-  return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${fmtTime(ts)}`;
+  return `${pad(d.getDate())}.${pad(d.getMonth() + 1)}.${d.getFullYear()} ${fmtTime(ts)}`;
 };
 export const num = n => Number(n || 0).toLocaleString('en-US');
 
