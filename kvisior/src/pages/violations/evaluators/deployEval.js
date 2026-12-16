@@ -6,6 +6,7 @@ const push = (arr, v) => {
 };
 
 export function evalDeployViolations(deployPolicies, workloads, snapshot) {
+  const detectedAt = Date.now();
   const viols = [];
   const netpols = snapshot?.network_policies || [];
   const namespaces = snapshot?.namespaces || [];
@@ -269,7 +270,7 @@ export function evalDeployViolations(deployPolicies, workloads, snapshot) {
             check: checkId,
             action: policy.action,
             _policyId: policy.id,
-            _detectedAt: Date.now(),
+            _detectedAt: detectedAt,
           });
         }
       }
@@ -298,7 +299,7 @@ export function evalDeployViolations(deployPolicies, workloads, snapshot) {
             check: 'ns-no-netpol-rt',
             action: policy.action,
             _policyId: policy.id,
-            _detectedAt: Date.now(),
+            _detectedAt: detectedAt,
           });
         }
       }
@@ -319,7 +320,7 @@ export function evalDeployViolations(deployPolicies, workloads, snapshot) {
             check: 'allow-all-ingress-rt',
             action: policy.action,
             _policyId: policy.id,
-            _detectedAt: Date.now(),
+            _detectedAt: detectedAt,
           });
         }
       }
@@ -340,7 +341,7 @@ export function evalDeployViolations(deployPolicies, workloads, snapshot) {
             check: 'allow-all-egress-rt',
             action: policy.action,
             _policyId: policy.id,
-            _detectedAt: Date.now(),
+            _detectedAt: detectedAt,
           });
         }
       }
@@ -361,7 +362,7 @@ export function evalDeployViolations(deployPolicies, workloads, snapshot) {
             check: 'nodeport-exposed-rt',
             action: policy.action,
             _policyId: policy.id,
-            _detectedAt: Date.now(),
+            _detectedAt: detectedAt,
           });
         }
       }

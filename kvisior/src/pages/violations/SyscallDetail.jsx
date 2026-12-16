@@ -86,6 +86,8 @@ export function SyscallDetail({ v, onClose, onFp, onResolve, getMatchedRules, ru
             <KV
               items={[
                 ['Syscall', v.syscall],
+                ['First seen', v._firstSeenMs != null ? new Date(v._firstSeenMs).toLocaleString() : '—'],
+                ['Last seen', v.ts ? new Date(v.ts).toLocaleString() : '—'],
                 ['Severity', v._matchedRule?.sev || v.sev],
                 ['Policy', v._matchedRule?.name || '—'],
                 ['Pod', originText || pick(v, 'pod')],

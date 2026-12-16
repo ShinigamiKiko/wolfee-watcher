@@ -7,6 +7,7 @@ const push = (arr, v) => {
 const MAX_PATTERN_LENGTH = 256;
 
 export function evalBuildViolations(buildPolicies, clusterImages, histories) {
+  const detectedAt = Date.now();
   const histByRef = {};
   histories.forEach(h => {
     histByRef[h.image] = h;
@@ -45,7 +46,7 @@ export function evalBuildViolations(buildPolicies, clusterImages, histories) {
             action: policy.action,
             _policyId: policy.id,
             _check: 'registry',
-            _detectedAt: Date.now(),
+            _detectedAt: detectedAt,
           });
         }
       }
@@ -79,7 +80,7 @@ export function evalBuildViolations(buildPolicies, clusterImages, histories) {
           _policyId: policy.id,
           _pending: true,
           _check: 'history',
-          _detectedAt: Date.now(),
+          _detectedAt: detectedAt,
         });
         continue;
       }
@@ -104,7 +105,7 @@ export function evalBuildViolations(buildPolicies, clusterImages, histories) {
           action: policy.action,
           _policyId: policy.id,
           _check: 'layer',
-          _detectedAt: Date.now(),
+          _detectedAt: detectedAt,
         });
       }
     }

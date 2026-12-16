@@ -1,6 +1,13 @@
 import { apiFetch, sseUrl } from '../data/cluster';
 import { subscribeEvents } from '../data/eventStream.mjs';
-import { appendViolation, readViolationHistory, reconcileHistory, honeypotIdentity } from './violationHistory.mjs';
+import {
+  appendViolation,
+  normalizeAuditViolation,
+  normalizeRuntimeViolation,
+  readViolationHistory,
+  reconcileHistory,
+  honeypotIdentity,
+} from './violationHistory.mjs';
 import { createContext, useContext, useState, useEffect, useRef, useCallback, useMemo } from 'react';
 import { fetchStats, fetchComponents, fetchK8sMetrics, fetchKafkaStats } from '../data/bridge';
 import { reconcileRules } from '../data/syscalls';
@@ -12,50 +19,6 @@ const BridgeCtx = createContext(null);
 export const useBridge = () => useContext(BridgeCtx);
 
 const MAX_EVENTS = 10_000;
-function normalizeViolation(row) {
-  const raw = row.data && typeof row.data === 'object' ? row.data : {};
-  return {
-    ...raw,
-    ts: row.lastSeen || raw.ts || row.ts,
-    sev: (row.sev || 'medium').toUpperCase(),
-    _matchedRule: { id: row.ruleId, name: row.ruleName, sev: row.sev },
-    _ruleId: row.ruleId,
-    _ruleName: row.ruleName,
-    _fp: row.fingerprint || '',
-  };
-}
-
-function normalizeAuditViolation(row) {
-  const raw = row.data && typeof row.data === 'object' ? row.data : {};
-  return {
-    _eventId: raw.id,
-    policy: row.ruleName,
-    ruleId: row.ruleId,
-    sev: (row.sev || 'HIGH').toUpperCase(),
-    kind: raw.kind,
-    resource: raw.resource,
-    webhookType: raw.webhookType,
-    ns: row.ns || raw.namespace,
-    name: row.pod || raw.name,
-    user: raw.user,
-    serviceAccount: raw.serviceAccount,
-    timestamp: row.lastSeen || raw.timestamp || row.ts,
-    uid: raw.uid,
-    resourceVersion: raw.resourceVersion,
-    source: raw.source,
-    groups: raw.groups,
-    sourceIPs: raw.sourceIPs,
-    userAgent: raw.userAgent,
-    commands: raw.commands,
-    container: raw.container,
-    ports: raw.ports,
-    hits: row.hits,
-    _matchedRule: { id: row.ruleId, name: row.ruleName, sev: row.sev },
-    _ruleId: row.ruleId,
-    _ruleName: row.ruleName,
-    _fp: row.fingerprint || '',
-  };
-}
 
 function normalizeTraceeEvent(data) {
   const parsed = data.ts ? new Date(data.ts) : null;
@@ -171,7 +134,7 @@ export function BridgeProvider({ children }) {
         apply(previous => reconcileHistory(loaded, previous, since));
       };
       const results = await Promise.allSettled([
-        restore('syscall', normalizeViolation, setViolations),
+        restore('syscall', normalizeRuntimeViolation, setViolations),
         restore('audit', normalizeAuditViolation, setAuditViolations),
         request('/v1/selected-runtime-events?limit=' + MAX_EVENTS).then(data => {
           if (alive && !signal.aborted) (data.events || []).forEach(e => queueTraceeEvent(normalizeTraceeEvent(e)));
@@ -281,14 +244,8 @@ export function BridgeProvider({ children }) {
 
             case 'violation': {
               if (msg.replay && restored.has('syscall')) return;
-              const raw = typeof data.event === 'object' ? data.event : {};
               const v = {
-                ...raw,
-                sev: (data.sev || 'medium').toUpperCase(),
-                _matchedRule: { id: data.ruleId, name: data.rule, sev: data.sev },
-                _ruleId: data.ruleId,
-                _ruleName: data.rule,
-                _fp: data.fingerprint || '',
+                ...normalizeRuntimeViolation(data),
                 _arrival: msg.replay ? 0 : ++arrival,
               };
               setViolations(prev => appendViolation(prev, v));
@@ -308,14 +265,8 @@ export function BridgeProvider({ children }) {
             case 'audit_violation': {
               if (msg.replay && restored.has('audit')) return;
               const v = {
-                ...data,
-                sev: (data.sev || 'HIGH').toUpperCase(),
-                _matchedRule: { id: data.ruleId, name: data.policy, sev: data.sev },
-                _ruleId: data.ruleId,
-                _ruleName: data.policy,
-                _fp: data.fingerprint || '',
+                ...normalizeAuditViolation(data),
                 _arrival: msg.replay ? 0 : ++arrival,
-                _eventId: data.eventId,
               };
               setAuditViolations(prev => appendViolation(prev, v));
               break;

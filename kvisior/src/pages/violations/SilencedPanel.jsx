@@ -82,10 +82,12 @@ export function SilencedPanel({
     return d > 0 ? `${d}d ${h}h` : `${h}h`;
   };
 
-  const entries = [...silenced.entries()].map(([key, { type, expiresAt }]) => {
-    const { tab, parts } = parseKey(key);
-    return { key, kind: type === 'fp' ? 'FP' : 'Silent', tab, parts, expiresAt };
-  });
+  const entries = [...silenced.entries()]
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([key, { type, expiresAt }]) => {
+      const { tab, parts } = parseKey(key);
+      return { key, kind: type === 'fp' ? 'FP' : 'Silent', tab, parts, expiresAt };
+    });
   const { pageItems: pageEntries, pager } = usePaged(entries, 'violations.silenced');
   return (
     <>

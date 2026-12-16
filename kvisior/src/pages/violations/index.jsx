@@ -3,6 +3,7 @@ import { postureState } from './postureState.mjs';
 import { useState, useMemo, useEffect, useRef } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useBridge } from '../../context/BridgeContext';
+import { compareViolations, postureRows, violationKey } from '../../context/violationHistory.mjs';
 import { usePerms } from '../../context/PermissionsContext';
 import { useScanner } from '../../context/ScannerContext';
 import { useSensor } from '../../context/SensorContext';
@@ -41,6 +42,21 @@ const POSTURE_REFRESH_MS = 60_000;
 
 const LSM_SET = new Set(LSM_NAMES);
 const TP_SET = new Set(TRACEPOINT_NAMES);
+const SEARCH_FIELDS = {
+  Build: ['policy', 'image'],
+  Deploy: ['policy', 'workload', 'ns'],
+  Audit: ['policy', 'resource', 'ns', 'kind', 'user', 'name'],
+};
+const RUNTIME_FIELDS = ['syscall', 'pod', 'namespace', 'process'];
+
+function usePostureRows(findings) {
+  const previous = useRef();
+  const current = useMemo(() => postureRows(findings, previous.current), [findings]);
+  useEffect(() => {
+    previous.current = current.firstSeen;
+  }, [current]);
+  return current.rows;
+}
 
 export function Violations() {
   const {
@@ -58,7 +74,7 @@ export function Violations() {
   const navigate = useNavigate();
 
   const [outerTab, setOuterTab] = useState('Syscalls');
-  const [selected, setSelected] = useState(null);
+  const [selectedKey, setSelectedKey] = useState(null);
   const [search, setSearch] = useState('');
   const [sevChecked, setSevChecked] = useState(['CRITICAL', 'HIGH', 'MEDIUM', 'LOW']);
   const [sortDir, setSortDir] = useState('desc');
@@ -70,11 +86,6 @@ export function Violations() {
   const [silenced, setSilenced] = useState(new Map());
 
   const [suppressedRows, setSuppressedRows] = useState(new Map());
-  const dismissedFps = useMemo(() => {
-    const s = new Set();
-    for (const [fp, e] of suppressedRows) if (e.state === 'DISMISSED') s.add(fp);
-    return s;
-  }, [suppressedRows]);
 
   const loadCategoryAcks = () => {
     apiFetch('/api/acks', { credentials: 'same-origin' })
@@ -146,7 +157,7 @@ export function Violations() {
       credentials: 'same-origin',
       body: JSON.stringify({ key, type: 'silent', expiresAt }),
     }).catch(() => {});
-    if (selected === v) setSelected(null);
+    if (selected === v) setSelectedKey(null);
   };
 
   const doFp = (v, tab) => {
@@ -161,12 +172,12 @@ export function Violations() {
       }),
     );
     postState(fp, 'FP').catch(() => {});
-    if (selected === v) setSelected(null);
+    if (selected === v) setSelectedKey(null);
   };
 
   const dismiss = (v, tab) => {
     const fp = v._fp || fpKey(v, tab);
-    if (selected === v) setSelected(null);
+    if (selected === v) setSelectedKey(null);
     if (RUNTIME_TABS.includes(tab) && fp) removeViolation(fp);
     if (tab === 'Audit' && fp) removeAuditViolation(fp);
     if (fp) {
@@ -205,18 +216,6 @@ export function Violations() {
       postState(key, 'ACTIVE').catch(() => {});
     }
   };
-
-  const isSilenced = (v, tab) => {
-    const entry = silenced.get(ackKey(v, tab));
-    if (entry?.type !== 'silent') return false;
-    return entry.expiresAt === null || entry.expiresAt > Date.now();
-  };
-
-  const isFp = v => {
-    const entry = suppressedRows.get(v._fp);
-    return entry?.state === 'FP' || entry?.state === 'ACK';
-  };
-  const isDismissed = v => dismissedFps.has(v._fp);
 
   const recordedRef = useRef(new Set());
   const recordBuildDeploy = (v, tab) => {
@@ -331,7 +330,6 @@ export function Violations() {
   const deployNotice = posture.deploy ? posture.deploy.message : 'Loading the deployment assessment…';
 
   const q = search.toLowerCase();
-  const bySev = v => sevChecked.includes(v.sev);
 
   const sevRank = s => ({ critical: 4, high: 3, medium: 2, low: 1 })[String(s || '').toLowerCase()] ?? 0;
   const toggleSort = col => {
@@ -341,9 +339,10 @@ export function Violations() {
       setSortDir(col === 'time' ? 'desc' : 'asc');
     }
   };
-  const sortRows = (rows, cols, timeOf) => {
-    const col = sortCol === 'time' ? null : cols.find(c => c.key === sortCol);
-    const get = col ? col.val : timeOf;
+  const sortRows = (rows, cols) => {
+    // The filtered lists already have a stable first-seen order for ties.
+    const get = cols.find(c => c.key === sortCol)?.val;
+    if (!get) return rows;
     return [...rows].sort((a, b) => {
       const va = get(a),
         vb = get(b);
@@ -354,8 +353,6 @@ export function Violations() {
   const sortTh = col => (
     <SortTh key={col.key} col={col.key} label={col.label} sort={sortCol} dir={sortDir} onSort={toggleSort} />
   );
-  const buildDeployTimeOf = v => v._detectedAt || 0;
-  const auditTimeOf = v => (v.timestamp ? new Date(v.timestamp).getTime() : 0);
   const buildCols = [
     { key: 'policy', label: 'Policy', val: v => v.policy || '' },
     { key: 'sev', label: 'Severity', val: v => sevRank(v.sev) },
@@ -373,7 +370,7 @@ export function Violations() {
     { key: 'action', label: 'Action', val: v => v.action || 'alert' },
   ];
   const auditCols = [
-    { key: 'time', label: 'Time', val: auditTimeOf },
+    { key: 'time', label: 'First seen' },
     { key: 'policy', label: 'Policy', val: v => v.policy || '' },
     { key: 'sev', label: 'Severity', val: v => sevRank(v.sev) },
     { key: 'kind', label: 'Action', val: v => v.kind || '' },
@@ -384,96 +381,33 @@ export function Violations() {
     { key: 'user', label: 'User', val: v => v.user || '' },
   ];
 
-  const sortByTime = (arr, getTime) =>
-    [...arr].sort((a, b) => {
-      const ta = getTime(a) || 0,
-        tb = getTime(b) || 0;
-      return sortDir === 'desc' ? tb - ta : ta - tb;
-    });
-
-  const filterRuntime = (list, tab) =>
-    sortByTime(
-      list.filter(
-        v =>
-          !isSilenced(v, tab) &&
-          !isFp(v) &&
-          bySev(v) &&
-          (!q ||
-            (v.syscall || '').toLowerCase().includes(q) ||
-            (v.pod || '').toLowerCase().includes(q) ||
-            (v.namespace || '').toLowerCase().includes(q) ||
-            (v.process || '').toLowerCase().includes(q)),
-      ),
-      v => (v.ts ? new Date(v.ts).getTime() : v._detectedAt || 0),
-    );
-
-  const filteredSyscalls = useMemo(
-    () => filterRuntime(byFamily['Syscalls'], 'Syscalls'),
-    [byFamily, sevChecked, q, sortDir, silenced, suppressedRows],
-  );
-  const filteredTracepoints = useMemo(
-    () => filterRuntime(byFamily['Tracepoints'], 'Tracepoints'),
-    [byFamily, sevChecked, q, sortDir, silenced, suppressedRows],
-  );
-  const filteredLsm = useMemo(
-    () => filterRuntime(byFamily['LSM Hooks'], 'LSM Hooks'),
-    [byFamily, sevChecked, q, sortDir, silenced, suppressedRows],
-  );
-
-  const filteredBuild = useMemo(
-    () =>
-      sortByTime(
-        buildViolations.filter(
-          v =>
-            !isSilenced(v, 'Build') &&
-            !isFp(v) &&
-            !isDismissed(v) &&
-            bySev(v) &&
-            (!q || (v.policy || '').toLowerCase().includes(q) || (v.image || '').toLowerCase().includes(q)),
-        ),
-        v => v._detectedAt || 0,
-      ),
-    [buildViolations, sevChecked, q, sortDir, silenced, suppressedRows, dismissedFps],
-  );
-
-  const filteredDeploy = useMemo(
-    () =>
-      sortByTime(
-        deployViolations.filter(
-          v =>
-            !isSilenced(v, 'Deploy') &&
-            !isFp(v) &&
-            !isDismissed(v) &&
-            bySev(v) &&
-            (!q ||
-              (v.policy || '').toLowerCase().includes(q) ||
-              (v.workload || '').toLowerCase().includes(q) ||
-              (v.ns || '').toLowerCase().includes(q)),
-        ),
-        v => v._detectedAt || 0,
-      ),
-    [deployViolations, sevChecked, q, sortDir, silenced, suppressedRows, dismissedFps],
-  );
-
-  const filteredAudit = useMemo(
-    () =>
-      sortByTime(
-        auditViolations.filter(
-          v =>
-            !isSilenced(v, 'Audit') &&
-            !isFp(v) &&
-            bySev(v) &&
-            (!q ||
-              (v.policy || '').toLowerCase().includes(q) ||
-              (v.resource || '').toLowerCase().includes(q) ||
-              (v.ns || '').toLowerCase().includes(q) ||
-              (v.kind || '').toLowerCase().includes(q) ||
-              (v.user || '').toLowerCase().includes(q) ||
-              (v.name || '').toLowerCase().includes(q)),
-        ),
-        v => (v.timestamp ? new Date(v.timestamp).getTime() : 0),
-      ),
-    [auditViolations, sevChecked, q, sortDir, silenced],
+  const buildRows = usePostureRows(buildViolations);
+  const deployRows = usePostureRows(deployViolations);
+  const sourceRows = { ...byFamily, Build: buildRows, Deploy: deployRows, Audit: auditViolations }[outerTab];
+  const activeRows = useMemo(() => {
+    const fields = SEARCH_FIELDS[outerTab] ?? RUNTIME_FIELDS;
+    const now = Date.now();
+    return sourceRows
+      .filter(v => {
+        if (!sevChecked.includes(v.sev)) return false;
+        const silent = silenced.get(ackKey(v, outerTab));
+        if (silent?.type === 'silent' && (silent.expiresAt === null || silent.expiresAt > now)) return false;
+        const state = suppressedRows.get(v._fp)?.state;
+        if (state === 'FP' || state === 'ACK' || state === 'DISMISSED') return false;
+        return (
+          !q ||
+          fields.some(field =>
+            String(v[field] || '')
+              .toLowerCase()
+              .includes(q),
+          )
+        );
+      })
+      .sort(sortDir === 'asc' ? compareViolations : (a, b) => compareViolations(b, a));
+  }, [sourceRows, outerTab, sevChecked, silenced, suppressedRows, q, sortDir]);
+  const selected = useMemo(
+    () => (selectedKey == null ? null : (activeRows.find(v => violationKey(v) === selectedKey) ?? null)),
+    [activeRows, selectedKey],
   );
 
   const paginate = arr => {
@@ -483,7 +417,7 @@ export function Violations() {
 
   const toggleSev = s => setSevChecked(p => (p.includes(s) ? p.filter(x => x !== s) : [...p, s]));
   useEffect(() => {
-    setSelected(null);
+    setSelectedKey(null);
     setSortCol('time');
   }, [outerTab]);
 
@@ -522,7 +456,7 @@ export function Violations() {
   );
   const rowProps = v => ({
     className: selected === v ? 'selected' : '',
-    onClick: () => setSelected(selected === v ? null : v),
+    onClick: () => setSelectedKey(selected === v ? null : violationKey(v)),
   });
   const actions = (v, tab) => (
     <td className="row-actions-cell" onClick={e => e.stopPropagation()}>
@@ -533,7 +467,7 @@ export function Violations() {
     </td>
   );
   const when = iso =>
-    iso ? (
+    iso || iso === 0 ? (
       <>
         <div>{new Date(iso).toLocaleDateString('ru-RU')}</div>
         <div>{new Date(iso).toLocaleTimeString()}</div>
@@ -542,10 +476,15 @@ export function Violations() {
       '—'
     );
 
+  const detectionTimeCell = (v, lastSeen) => (
+    <td className="t-xs t-muted" title={lastSeen ? `Last seen: ${new Date(lastSeen).toLocaleString()}` : undefined}>
+      {v._firstSeenMs != null ? when(v._firstSeenMs) : v.time || '—'}
+    </td>
+  );
+
   const renderRuntimeTab = (tab, rows, eventLabel) => {
-    const timeOf = v => (v.ts ? new Date(v.ts).getTime() : v._detectedAt || 0);
     const cols = [
-      { key: 'time', label: 'Time', val: timeOf },
+      { key: 'time', label: 'First seen' },
       { key: 'pod', label: 'Pod', val: v => v.pod || '' },
       { key: 'namespace', label: 'Namespace', val: v => v.namespace || '' },
       { key: 'binary', label: 'Binary', val: v => v.process || '' },
@@ -568,9 +507,9 @@ export function Violations() {
             {rows.length === 0 ? (
               <EmptyRow cols={10}>{runtimeEmptyText(tab)}</EmptyRow>
             ) : (
-              paginate(sortRows(rows, cols, timeOf)).map((v, i) => (
-                <tr key={i} {...rowProps(v)}>
-                  <td className="t-xs t-muted">{v.ts ? when(v.ts) : v.time || '—'}</td>
+              paginate(sortRows(rows, cols)).map(v => (
+                <tr key={violationKey(v)} {...rowProps(v)}>
+                  {detectionTimeCell(v, v.ts)}
                   <td className="t-sm">
                     <PodCell v={v} />
                   </td>
@@ -681,17 +620,15 @@ export function Violations() {
             />
           )}
 
-          {!showSilenced && outerTab === 'Syscalls' && renderRuntimeTab('Syscalls', filteredSyscalls, 'Syscall')}
-          {!showSilenced &&
-            outerTab === 'Tracepoints' &&
-            renderRuntimeTab('Tracepoints', filteredTracepoints, 'Tracepoint')}
-          {!showSilenced && outerTab === 'LSM Hooks' && renderRuntimeTab('LSM Hooks', filteredLsm, 'LSM Hook')}
+          {!showSilenced && outerTab === 'Syscalls' && renderRuntimeTab('Syscalls', activeRows, 'Syscall')}
+          {!showSilenced && outerTab === 'Tracepoints' && renderRuntimeTab('Tracepoints', activeRows, 'Tracepoint')}
+          {!showSilenced && outerTab === 'LSM Hooks' && renderRuntimeTab('LSM Hooks', activeRows, 'LSM Hook')}
 
           {!showSilenced && outerTab === 'Build' && (
             <DataWindow
               label="Build violations"
               deps={[outerTab, showSilenced, !!selected]}
-              footer={pager(filteredBuild.length)}
+              footer={pager(activeRows.length)}
             >
               <table className="data-table">
                 <thead>
@@ -701,7 +638,7 @@ export function Violations() {
                   </tr>
                 </thead>
                 <tbody>
-                  {filteredBuild.length === 0 ? (
+                  {activeRows.length === 0 ? (
                     <EmptyRow cols={6}>
                       {buildNotice ||
                         (posture.build?.disabled || buildRules.length === 0
@@ -709,8 +646,8 @@ export function Violations() {
                           : 'No build violations detected in scanned images')}
                     </EmptyRow>
                   ) : (
-                    paginate(sortRows(filteredBuild, buildCols, buildDeployTimeOf)).map((v, i) => (
-                      <tr key={i} {...rowProps(v)}>
+                    paginate(sortRows(activeRows, buildCols)).map(v => (
+                      <tr key={violationKey(v)} {...rowProps(v)}>
                         <td className="td-primary">{v.policy}</td>
                         <td>
                           <SevBadge sev={v.sev} />
@@ -733,7 +670,7 @@ export function Violations() {
             <DataWindow
               label="Deploy violations"
               deps={[outerTab, showSilenced, !!selected]}
-              footer={pager(filteredDeploy.length)}
+              footer={pager(activeRows.length)}
             >
               <table className="data-table">
                 <thead>
@@ -743,7 +680,7 @@ export function Violations() {
                   </tr>
                 </thead>
                 <tbody>
-                  {filteredDeploy.length === 0 ? (
+                  {activeRows.length === 0 ? (
                     <EmptyRow cols={8}>
                       {deployNotice ||
                         (posture.deploy?.disabled || deployRules.length === 0
@@ -751,8 +688,8 @@ export function Violations() {
                           : 'No deploy violations in current workloads')}
                     </EmptyRow>
                   ) : (
-                    paginate(sortRows(filteredDeploy, deployCols, buildDeployTimeOf)).map((v, i) => (
-                      <tr key={i} {...rowProps(v)}>
+                    paginate(sortRows(activeRows, deployCols)).map(v => (
+                      <tr key={violationKey(v)} {...rowProps(v)}>
                         <td className="td-primary">{v.policy}</td>
                         <td>
                           <SevBadge sev={v.sev} />
@@ -775,7 +712,7 @@ export function Violations() {
             <DataWindow
               label="Audit violations"
               deps={[outerTab, showSilenced, !!selected]}
-              footer={pager(filteredAudit.length)}
+              footer={pager(activeRows.length)}
             >
               <table className="data-table">
                 <thead>
@@ -785,14 +722,14 @@ export function Violations() {
                   </tr>
                 </thead>
                 <tbody>
-                  {filteredAudit.length === 0 ? (
+                  {activeRows.length === 0 ? (
                     <EmptyRow cols={10}>
                       No audit violations. Audit rules are managed in Audit logs, on the Rules tab.
                     </EmptyRow>
                   ) : (
-                    paginate(sortRows(filteredAudit, auditCols, auditTimeOf)).map((v, i) => (
-                      <tr key={v._eventId ? `${v._eventId}-${v.check}` : i} {...rowProps(v)}>
-                        <td className="t-xs t-muted">{when(v.timestamp)}</td>
+                    paginate(sortRows(activeRows, auditCols)).map(v => (
+                      <tr key={violationKey(v)} {...rowProps(v)}>
+                        {detectionTimeCell(v, v.timestamp)}
                         <td className="td-primary">{v.policy}</td>
                         <td>
                           <SevBadge sev={v.sev} />
@@ -818,16 +755,16 @@ export function Violations() {
         {RUNTIME_TABS.includes(outerTab) && (
           <SyscallDetail
             v={selected}
-            onClose={() => setSelected(null)}
+            onClose={() => setSelectedKey(null)}
             onFp={() => doFp(selected, outerTab)}
             onResolve={() => doResolve(selected, outerTab)}
             getMatchedRules={getMatchedRules}
             rulesVersion={rulesVersion}
           />
         )}
-        {outerTab === 'Build' && <BuildDetail v={selected} onClose={() => setSelected(null)} />}
-        {outerTab === 'Deploy' && <DeployDetail v={selected} onClose={() => setSelected(null)} />}
-        {outerTab === 'Audit' && <AuditDetail v={selected} onClose={() => setSelected(null)} />}
+        {outerTab === 'Build' && <BuildDetail v={selected} onClose={() => setSelectedKey(null)} />}
+        {outerTab === 'Deploy' && <DeployDetail v={selected} onClose={() => setSelectedKey(null)} />}
+        {outerTab === 'Audit' && <AuditDetail v={selected} onClose={() => setSelectedKey(null)} />}
       </div>
     </div>
   );

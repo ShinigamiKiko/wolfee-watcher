@@ -89,7 +89,8 @@ export function AuditDetail({ v, onClose }) {
       <DetailSection title="Event details">
         <KV
           items={[
-            ['Time', ts],
+            ['First seen', v._firstSeenMs != null ? new Date(v._firstSeenMs).toLocaleString() : '—'],
+            ['Last seen', ts],
             opt('User', v.user),
             opt('ServiceAccount', v.serviceAccount),
             opt('Groups', v.groups?.join(', ')),
