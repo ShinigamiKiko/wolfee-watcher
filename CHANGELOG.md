@@ -1,5 +1,17 @@
 # Changelog
 
+## 3.4.1 - 2026-12-16
+
+### Violations
+
+- Repeated events in Syscalls, Tracepoints, LSM Hooks and Audit now update the existing row in place when sorted by First seen. The open details panel follows the same finding and shows its latest event.
+- Build and Deploy keep the original detection time across refreshes while a finding remains present. Deploy distinguishes workloads of different kinds that share a name and namespace.
+- Dismissed findings stay hidden when the live stream reconnects or saved history arrives late.
+
+### Upgrading from 3.4.0
+
+Update Kvisior and reload any open browser tabs. The root Helm chart is now `1.3.1`. The database schema remains `0033-runtime-receipts`. No database migration or agent update is required.
+
 ## 3.4.0 - 2026-12-12
 
 ### Event delivery and recovery
