@@ -67,12 +67,19 @@
   width: 16px;
   text-align: center;
 }
+.al-kind-line,
 .al-kind-label {
   font-size: 12px;
   font-weight: 600;
   color: var(--text-secondary);
-  width: 140px;
-  flex-shrink: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.al-kind-line {
+  display: flex;
+  gap: 4px;
+  font-variant-numeric: tabular-nums;
 }
 .al-src {
   color: var(--accent);

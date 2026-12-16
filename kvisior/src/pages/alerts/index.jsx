@@ -11,7 +11,7 @@ import { apiGetSilents, apiPostSilent, apiDeleteSilent, apiSilenceAnomaly, apiUn
 import { apiList as apiHoneypotList } from '../honeypot/honeypotApi';
 import { BucketsPanel, KindReference } from './AlertsUi';
 import { AlertDetail } from './AlertDetail';
-import { groupAnomalies } from './groupAnomalies.mjs';
+import { anomalyKey, anomalySelection, anomalyView } from './groupAnomalies.mjs';
 import { AlertsList } from './AlertsList';
 
 function honeypotTs(ts) {
@@ -25,7 +25,9 @@ export function Alerts() {
   const { honeypotEvents, anomalyEvents, anomalyFeed, connected } = useBridge();
   const { silent: silentEvents, publish, loadPage, before, silentBefore, busy, status } = anomalyFeed;
   const pagingError = useCallback(e => toast('error', 'Could not load anomalies', e.message), [toast]);
-  const [selected, setSelected] = useState(null);
+  const [selectedKey, setSelectedKey] = useState(null);
+  const order = useRef(new Map());
+  const select = ev => setSelectedKey(ev ? anomalyKey(ev) : null);
   const [kindFilter, setKindFilter] = useState('all');
   const [groupFilter, setGroupFilter] = useState('all');
   const [stats, setStats] = useState(null);
@@ -115,7 +117,7 @@ export function Alerts() {
         ...(type === 'ack' ? { pattern: key } : { id: key }),
       };
       setBuckets(b => ({ ...b, [type]: { ...b[type], [key]: item } }));
-      setSelected(s => (s?.id === ev.id ? null : s));
+      setSelectedKey(current => (current === anomalyKey(ev) ? null : current));
     });
   };
   const ackEvent = ev => suppress(ev, 'ack');
@@ -125,7 +127,7 @@ export function Alerts() {
     write(ev.id, async () => {
       const revision = await apiSilenceAnomaly(ev.id);
       publish({ ...ev, revision }, true);
-      setSelected(s => (s?.id === ev.id ? null : s));
+      setSelectedKey(current => (current === anomalyKey(ev) ? null : current));
     });
 
   const restoreEvent = ev =>
@@ -217,15 +219,19 @@ export function Alerts() {
     [buckets, hasPatterns],
   );
 
-  const liveEvents = useMemo(() => {
+  const { rows: liveEvents, order: nextOrder } = useMemo(() => {
     const merged = new Map();
     for (const event of [...digestEvents, ...honeypotAlerts, ...anomalyEvents]) {
       if (isBucketed(event)) continue;
       const key = event.id || event.ts;
       if ((merged.get(key)?.occurrences || 0) <= (event.occurrences || 1)) merged.set(key, event);
     }
-    return groupAnomalies([...merged.values()]);
+    return anomalyView(merged.values(), order.current);
   }, [digestEvents, honeypotAlerts, anomalyEvents, isBucketed]);
+
+  useEffect(() => {
+    order.current = nextOrder;
+  }, [nextOrder]);
 
   const networkCount = liveEvents.filter(e => NETWORK_KINDS.has(e.kind)).length;
   const evilCount = liveEvents.filter(e => EVIL_KINDS.has(e.kind)).length;
@@ -258,6 +264,8 @@ export function Alerts() {
       });
     return list.map(resolveHoneypotIP);
   }, [liveEvents, groupFilter, kindFilter, resolveHoneypotIP]);
+
+  const { row: selectedRow, detail } = useMemo(() => anomalySelection(visible, selectedKey), [visible, selectedKey]);
 
   return (
     <div className="al-page">
@@ -413,8 +421,8 @@ export function Alerts() {
           kindFilter={kindFilter}
           loadingOlder={busy.older}
           loadOlder={before ? () => loadPage(false, before).catch(pagingError) : null}
-          selected={selected}
-          setSelected={setSelected}
+          selected={selectedRow}
+          setSelected={select}
           ackEvent={ackEvent}
           fpEvent={fpEvent}
           deleteEvent={deleteEvent}
@@ -439,13 +447,9 @@ export function Alerts() {
             onAck={ackEvent}
             onFp={fpEvent}
             onDelete={deleteEvent}
-            selected={
-              selected &&
-              (visible.find(e => e.id === selected.id && e.occurrences && selected.occurrences) ||
-                visible.flatMap(e => e.members || [e]).find(e => e.id === selected.id))
-            }
+            selected={detail}
             bucketsOpen={bucketsOpen}
-            setSelected={setSelected}
+            setSelected={select}
           />
         )}
       </div>

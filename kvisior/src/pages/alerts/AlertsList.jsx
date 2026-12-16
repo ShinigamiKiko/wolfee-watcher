@@ -1,3 +1,4 @@
+import { anomalyKey } from './groupAnomalies.mjs';
 import { kindMeta } from './eventFormat';
 import { RowActions } from './AlertsUi';
 import { fmtDateOnly, fmtClock } from '../../utils/format';
@@ -35,13 +36,15 @@ export function AlertsList({
         )}
         {pageItems.map(ev => {
           const m = kindMeta(ev.kind);
+          const active = selected === ev;
+          const toggle = () => setSelected(active ? null : ev);
 
           if (ev._isDigest) {
             return (
               <div
-                key={ev.id}
-                className={`al-row al-row--danger${selected?.id === ev.id ? ' al-row--sel' : ''}`}
-                onClick={() => setSelected(s => (s?.id === ev.id ? null : ev))}
+                key={anomalyKey(ev)}
+                className={`al-row al-row--danger${active ? ' al-row--sel' : ''}`}
+                onClick={toggle}
               >
                 <span className="al-time">
                   {fmtDateOnly(ev.ts)}
@@ -71,9 +74,9 @@ export function AlertsList({
                 : trap;
             return (
               <div
-                key={ev.id}
-                className={`al-row al-row--${m.color}${selected?.id === ev.id ? ' al-row--sel' : ''}`}
-                onClick={() => setSelected(s => (s?.id === ev.id ? null : ev))}
+                key={anomalyKey(ev)}
+                className={`al-row al-row--${m.color}${active ? ' al-row--sel' : ''}`}
+                onClick={toggle}
               >
                 <span className="al-time">
                   {fmtDateOnly(ev.ts)}
@@ -99,13 +102,14 @@ export function AlertsList({
             );
           }
 
+          const label = ev.syscall ? `${ev.syscall} · ${m.label}` : m.label;
           const pod = ev.src_pod || `${ev.src_deployment}`;
           const dest = ev.dst_ip ? `${ev.dst_ip}${ev.dst_port ? ':' + ev.dst_port : ''}` : '—';
           return (
             <div
-              key={ev.id}
-              className={`al-row al-row--${m.color}${selected?.id === ev.id ? ' al-row--sel' : ''}`}
-              onClick={() => setSelected(s => (s?.id === ev.id ? null : ev))}
+              key={anomalyKey(ev)}
+              className={`al-row al-row--${m.color}${active ? ' al-row--sel' : ''}`}
+              onClick={toggle}
             >
               <span className="al-time">
                 {fmtDateOnly(ev.ts)}
@@ -122,9 +126,11 @@ export function AlertsList({
                   <span className="al-dest">{dest}</span>
                   {ev.protocol && <span className="al-proto">{ev.protocol}</span>}
                 </span>
-                <span className="al-kind-label">
-                  {ev.syscall ? `${ev.syscall} · ${m.label}` : m.label}
-                  {ev.occurrences > 1 && ` · ×${ev.occurrences} · last ${fmtClock(ev.last_seen)}`}
+                <span className="al-kind-line">
+                  <span className="al-kind-label" title={label}>
+                    {label}
+                  </span>
+                  {ev.occurrences > 1 && <span>{` · ×${ev.occurrences} · last ${fmtClock(ev.last_seen)}`}</span>}
                 </span>
               </div>
               {!(ev.members?.length > 1) && (
