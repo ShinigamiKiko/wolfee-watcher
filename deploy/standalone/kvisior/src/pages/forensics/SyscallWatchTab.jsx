@@ -1,5 +1,5 @@
 import { useState, useEffect, useCallback } from 'react';
-import { SYSCALL_GROUPS } from './watchableSyscalls';
+import { SYSCALL_GROUPS, WATCH_LIMIT } from './watchableSyscalls';
 
 export function SyscallWatchTab({ ns, pod, onSelectedChange }) {
   const [selected, setSelected] = useState([]);
@@ -26,7 +26,7 @@ export function SyscallWatchTab({ ns, pod, onSelectedChange }) {
 
   const toggleSyscall = async (sc) => {
     const isOn = selected.includes(sc);
-    if (!isOn && selected.length >= 3) return;
+    if (!isOn && selected.length >= WATCH_LIMIT) return;
     const next = isOn ? selected.filter(s => s !== sc) : [...selected, sc];
     setSaving(true);
     try {
@@ -64,7 +64,7 @@ export function SyscallWatchTab({ ns, pod, onSelectedChange }) {
       <div className="fns-syscall-watch-hdr">
         <span className="fns-section-title">Syscall Watch</span>
         <span className="fns-section-count">
-          Captured events appear in the Binary Calls tab · {selected.length}/3 selected
+          Captured events appear in the Binary Calls tab · {selected.length}/{WATCH_LIMIT} selected
           {saving && ' · saving…'}
         </span>
       </div>
@@ -75,13 +75,13 @@ export function SyscallWatchTab({ ns, pod, onSelectedChange }) {
           <div className="fns-syscall-chips">
             {group.items.map(({ name, desc }) => {
               const on       = selected.includes(name);
-              const disabled = !on && selected.length >= 3;
+              const disabled = !on && selected.length >= WATCH_LIMIT;
               return (
                 <div
                   key={name}
                   className={`fns-syscall-chip${on ? ' fns-syscall-chip--on' : ''}${disabled ? ' fns-syscall-chip--disabled' : ''}`}
                   onClick={() => !disabled && toggleSyscall(name)}
-                  title={disabled ? 'Max 3 syscalls selected — deselect one first' : desc}
+                  title={disabled ? `Max ${WATCH_LIMIT} syscalls selected — deselect one first` : desc}
                 >
                   {name}
                 </div>

@@ -1,3 +1,5 @@
+export const WATCH_LIMIT = 6;
+
 export const SYSCALL_GROUPS = [
   {
     label: 'Process & Memory',

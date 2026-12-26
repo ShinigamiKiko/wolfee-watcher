@@ -36,7 +36,7 @@ GRANT SELECT, INSERT ON public.binary_exec_receipts TO ww_ui;
 
 Only executions and policy-selected runtime events enter PostgreSQL. An invalid record rejected by PostgreSQL for a known input error goes to the Kafka quarantine topic. The hub waits for broker confirmation before advancing the source offset. Storage, permission and connection failures keep the offset pending. Monitor `tracee_consumer_stats` and compare the `event_id` on sampled `tracee_delivery_sample` entries across relay, bridge and hub. These counters restart with each process and can include redeliveries.
 
-Watch keeps up to 500 calls per pod instance and selected event type, with a 64 MiB payload budget per cluster. On restart it replays at most the last 24 hours within the active selection, 5,000 Kafka records per partition by default (`KVISIOR_WATCH_REPLAY_RECORDS`), 32 MiB expanded data and 45 seconds. The UI flags incomplete history. Clear uses pod UID and falls back to container ID for events with no UID. A cutoff in the watch settings keeps cleared calls out of subsequent replays.
+Each pod can watch up to six syscalls, six LSM hooks and six tracepoints simultaneously. Watch keeps up to 500 calls per pod instance and selected event type, with a 64 MiB payload budget per cluster. On restart it replays at most the last 24 hours within the active selection, 5,000 Kafka records per partition by default (`KVISIOR_WATCH_REPLAY_RECORDS`), 32 MiB expanded data and 45 seconds. The UI flags incomplete history. Clear uses pod UID and falls back to container ID for events with no UID. A cutoff in the watch settings keeps cleared calls out of subsequent replays.
 
 ### Forensic history and recovery
 

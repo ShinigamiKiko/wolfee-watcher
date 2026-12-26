@@ -1,4 +1,6 @@
-export function WatchPicker({ title, captureHint, groups, selected, max = 3, noStore, onToggle }) {
+import { WATCH_LIMIT as max } from './watchableSyscalls';
+
+export function WatchPicker({ title, captureHint, groups, selected, noStore, onToggle }) {
   if (noStore) {
     return <div className="fns-empty" style={{ marginTop: 32 }}>{title} requires PostgreSQL</div>;
   }

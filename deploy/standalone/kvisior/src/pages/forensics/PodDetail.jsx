@@ -7,7 +7,7 @@ import { TimelineBars }   from './TimelineBars';
 import { EventRow }       from './EventRow';
 import { BinaryFilter }   from './BinaryFilter';
 import { WatchPicker }     from './WatchPicker';
-import { SYSCALL_GROUPS }  from './watchableSyscalls';
+import { SYSCALL_GROUPS, WATCH_LIMIT } from './watchableSyscalls';
 import { LSM_HOOKS, LSM_GROUPS, LSM_NAMES } from '../lsm/lsmCatalog';
 import { TRACEPOINTS, TRACEPOINT_GROUPS, TRACEPOINT_NAMES } from '../tracepoints/tracepointsCatalog';
 
@@ -234,9 +234,9 @@ export function PodDetail({ pod, ns, getSev, onBack }) {
       setWatchedSyscalls(next); setHistoryError('');
     } catch { setHistoryError('Не удалось сохранить наблюдение за событиями'); }
   };
-  const toggleWatch = (name, famSet, max) => {
+  const toggleWatch = (name, famSet) => {
     const isOn = watchedSyscalls.includes(name);
-    if (!isOn && watchedSyscalls.filter(n => famSet.has(n)).length >= max) return;
+    if (!isOn && watchedSyscalls.filter(n => famSet.has(n)).length >= WATCH_LIMIT) return;
     saveWatch(isOn ? watchedSyscalls.filter(n => n !== name) : [...watchedSyscalls, name]);
   };
 
@@ -528,18 +528,18 @@ export function PodDetail({ pod, ns, getSev, onBack }) {
 
         {contentTab === 'watch-syscall' && (
           <WatchPicker title="Syscall Watch" captureHint="Captured events appear in the Binary Calls tab"
-            max={3} groups={SYSCALL_GROUPS} selected={watchedSyscalls.filter(n => SYSCALL_NAME_SET.has(n))}
-            noStore={watchNoStore} onToggle={(n) => toggleWatch(n, SYSCALL_NAME_SET, 3)} />
+            groups={SYSCALL_GROUPS} selected={watchedSyscalls.filter(n => SYSCALL_NAME_SET.has(n))}
+            noStore={watchNoStore} onToggle={(n) => toggleWatch(n, SYSCALL_NAME_SET)} />
         )}
         {contentTab === 'watch-lsm' && (
           <WatchPicker title="LSM Watch" captureHint="Captured events appear in the Binary Calls tab"
-            max={5} groups={LSM_GROUPS_UI} selected={watchedSyscalls.filter(n => LSM_NAME_SET.has(n))}
-            noStore={watchNoStore} onToggle={(n) => toggleWatch(n, LSM_NAME_SET, 5)} />
+            groups={LSM_GROUPS_UI} selected={watchedSyscalls.filter(n => LSM_NAME_SET.has(n))}
+            noStore={watchNoStore} onToggle={(n) => toggleWatch(n, LSM_NAME_SET)} />
         )}
         {contentTab === 'watch-tracepoint' && (
           <WatchPicker title="Tracepoint Watch" captureHint="Captured events appear in the Binary Calls tab"
-            max={5} groups={TP_GROUPS_UI} selected={watchedSyscalls.filter(n => TP_NAME_SET.has(n))}
-            noStore={watchNoStore} onToggle={(n) => toggleWatch(n, TP_NAME_SET, 5)} />
+            groups={TP_GROUPS_UI} selected={watchedSyscalls.filter(n => TP_NAME_SET.has(n))}
+            noStore={watchNoStore} onToggle={(n) => toggleWatch(n, TP_NAME_SET)} />
         )}
 
         {contentTab === 'syscalls' && <>

@@ -17,7 +17,7 @@ import { RuntimeEventsTab } from './RuntimeEventsTab';
 import { useForensicEvents } from './useForensicEvents';
 import { useEventTable, baseContainer } from './useEventTable';
 import { dedupRuntimeEvents, isWithinWindow } from './events';
-import { SYSCALL_GROUPS } from './watchableSyscalls';
+import { SYSCALL_GROUPS, WATCH_LIMIT } from './watchableSyscalls';
 import { LSM_HOOKS, LSM_GROUPS, LSM_NAMES } from '../lsm/lsmCatalog';
 import { TRACEPOINTS, TRACEPOINT_GROUPS, TRACEPOINT_NAMES } from '../tracepoints/tracepointsCatalog';
 import { Icon } from '../../components/Icon';
@@ -36,9 +36,9 @@ const TP_NAME_SET = new Set(TRACEPOINT_NAMES);
 const LIVE_ONLY_HINT = 'Unavailable: the pod was removed from the cluster';
 
 const WATCH_TABS = [
-  { id: 'watch-syscall', title: 'Syscall Watch', max: 3, groups: SYSCALL_GROUPS, names: SYSCALL_NAME_SET },
-  { id: 'watch-lsm', title: 'LSM Watch', max: 5, groups: LSM_GROUPS_UI, names: LSM_NAME_SET },
-  { id: 'watch-tracepoint', title: 'Tracepoint Watch', max: 5, groups: TP_GROUPS_UI, names: TP_NAME_SET },
+  { id: 'watch-syscall', title: 'Syscall Watch', groups: SYSCALL_GROUPS, names: SYSCALL_NAME_SET },
+  { id: 'watch-lsm', title: 'LSM Watch', groups: LSM_GROUPS_UI, names: LSM_NAME_SET },
+  { id: 'watch-tracepoint', title: 'Tracepoint Watch', groups: TP_GROUPS_UI, names: TP_NAME_SET },
 ];
 
 export function PodDetail({
@@ -193,9 +193,9 @@ export function PodDetail({
     }
   };
 
-  const toggleWatch = (name, famSet, max) => {
+  const toggleWatch = (name, famSet) => {
     const isOn = watchedSyscalls.includes(name);
-    if (!isOn && watchedSyscalls.filter(n => famSet.has(n)).length >= max) return;
+    if (!isOn && watchedSyscalls.filter(n => famSet.has(n)).length >= WATCH_LIMIT) return;
     saveWatch(isOn ? watchedSyscalls.filter(n => n !== name) : [...watchedSyscalls, name]);
   };
 
@@ -450,11 +450,10 @@ export function PodDetail({
             key={t.id}
             title={t.title}
             captureHint="Captured events appear in the Runtime Events tab"
-            max={t.max}
             groups={t.groups}
             selected={watchedSyscalls.filter(n => t.names.has(n))}
             noStore={watchNoStore}
-            onToggle={n => toggleWatch(n, t.names, t.max)}
+            onToggle={n => toggleWatch(n, t.names)}
           />
         ))}
 

@@ -4,6 +4,7 @@
 
 ### Forensics
 
+- Each pod now supports up to six syscalls, six LSM hooks and six tracepoints at the same time. Each Watch tab has its own limit.
 - FS Diff now shows files added, modified or deleted in a watched pod's writable container layer. This includes `/tmp` when it is part of that layer.
 - Only a successful manual **Watch** starts recording. **Anomaly Watch** leaves FS Diff off. **Unwatch** stops new writes and keeps earlier changes visible until they expire.
 - The external hub keeps paths, operations and file metadata for 24 hours in PostgreSQL. File contents and container logs are excluded.

@@ -364,8 +364,8 @@ func main() {
 				return
 			}
 
-			if len(body.Syscalls) > 13 {
-				http.Error(w, `{"error":"max 13 watch events"}`, http.StatusBadRequest)
+			if !podwatch.WithinLimits(body.Syscalls) {
+				http.Error(w, `{"error":"select up to 6 syscalls, 6 LSM hooks and 6 tracepoints per pod"}`, http.StatusBadRequest)
 				return
 			}
 			if err := podWatchMgr.SetWatch(r.Context(), ns, pod, body.Syscalls); err != nil {

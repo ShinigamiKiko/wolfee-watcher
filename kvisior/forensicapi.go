@@ -160,8 +160,9 @@ func registerForensicRoutes(mux *http.ServeMux, st *store.Store, localWatches fo
 				return
 			}
 
-			if len(body.Syscalls)+len(body.LSMHooks)+len(body.Tracepoints) > 13 {
-				http.Error(w, `{"error":"max 13 watch events"}`, http.StatusBadRequest)
+			const perFamily = 6
+			if len(body.Syscalls) > perFamily || len(body.LSMHooks) > perFamily || len(body.Tracepoints) > perFamily {
+				http.Error(w, `{"error":"select up to 6 syscalls, 6 LSM hooks and 6 tracepoints per pod"}`, http.StatusBadRequest)
 				return
 			}
 			if err := watches.SetWatch(r.Context(), ns, pod, body); err != nil {
