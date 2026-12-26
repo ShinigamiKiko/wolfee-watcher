@@ -69,9 +69,10 @@ export function PodDetail({
 
   const pName = podName(pod);
   const pNS = podNS(pod);
+  const recordingDiff = watching && watchSource === 'manual';
   const { diff, nextDiff, diffLoading, diffError, fetchDiff } = useFsDiff({
     active: contentTab === 'fsdiff',
-    watching,
+    watching: recordingDiff,
     ns: pNS,
     pod: pName,
     cluster: getCluster(),
@@ -199,25 +200,35 @@ export function PodDetail({
   };
 
   const doWatch = async () => {
+    setWatchError(null);
     try {
       const res = await apiFetch(`/sensor/api/forensic/watch/${pNS}/${pName}`, {
         method: 'POST',
         credentials: 'same-origin',
       });
-      if (res.ok) {
-        setWatching(true);
-        setWatchSource('manual');
-        setContentTab('fsdiff');
-      }
-    } catch {}
+      if (!res.ok) throw new Error();
+      setWatching(true);
+      setWatchSource('manual');
+      setContentTab('fsdiff');
+    } catch {
+      setWatchError('Could not start Watch. Retry to enable FS Diff.');
+    }
   };
 
   const doUnwatch = async () => {
+    setWatchError(null);
     try {
-      await apiFetch(`/sensor/api/forensic/watch/${pNS}/${pName}`, { method: 'DELETE', credentials: 'same-origin' });
+      const res = await apiFetch(`/sensor/api/forensic/watch/${pNS}/${pName}`, {
+        method: 'DELETE',
+        credentials: 'same-origin',
+      });
+      if (!res.ok) throw new Error();
       setWatching(false);
       setWatchSource(null);
-    } catch {}
+      if (contentTab === 'fsdiff') void fetchDiff();
+    } catch {
+      setWatchError('Could not stop Watch. Please retry.');
+    }
   };
 
   const clearEvents = async () => {
@@ -399,7 +410,7 @@ export function PodDetail({
             className={`fns-ctab${contentTab === 'fsdiff' ? ' active' : ''}`}
             onClick={() => setContentTab('fsdiff')}
           >
-            FS Diff {watching && <span className="fns-ctab-dot" />}
+            FS Diff {recordingDiff && <span className="fns-ctab-dot" />}
             {diff.length > 0 && <span className="fns-ctab-cnt">{diff.length}</span>}
           </button>
           {WATCH_TABS.map(t => (
@@ -421,7 +432,8 @@ export function PodDetail({
               diff={diff}
               loading={diffLoading}
               error={diffError}
-              watching={watching}
+              watching={recordingDiff}
+              anomalyWatch={watching && watchSource === 'anomaly'}
               gone={gone}
               onRefresh={() => fetchDiff()}
             />

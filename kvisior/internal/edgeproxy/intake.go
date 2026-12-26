@@ -76,7 +76,7 @@ func ServeIntake(ctx context.Context, addr string) error {
 				_, _ = io.WriteString(w, `{"cursors":{}}`)
 			}
 			return
-		case "POST /internal/push/logs", "POST /internal/push/logs-v3", "POST /internal/push/logs-v4", "POST /internal/push/forensic", "POST /internal/push/forensic-v2":
+		case "POST /internal/push/logs", "POST /internal/push/logs-v3", "POST /internal/push/logs-v4":
 			// Retired archive protocols still have delivery spools on older agents.
 			w.Header().Set("X-Log-Delivery-Protocol", "2")
 			w.WriteHeader(http.StatusNoContent)

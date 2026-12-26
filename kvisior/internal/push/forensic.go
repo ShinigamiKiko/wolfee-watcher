@@ -28,7 +28,17 @@ func (h *Handler) HandleForensicEvents(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, `{"error":"ns, pod and entries required"}`, http.StatusBadRequest)
 		return
 	}
-	// Acknowledge legacy agents without archiving the payload.
+	for _, entry := range body.Entries {
+		if _, err := time.Parse(time.RFC3339Nano, entry.SnappedAt); err != nil || entry.Path == "" || entry.Op == "" {
+			http.Error(w, "invalid forensic entry", http.StatusBadRequest)
+			return
+		}
+	}
+	if !h.syncWrite(w, r, "FS Diff", func(ctx context.Context) error {
+		return h.cluster(r).InsertForensicEvents(ctx, body.NS, body.Pod, body.Entries)
+	}) {
+		return
+	}
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -41,9 +51,10 @@ func (h *Handler) HandleForensicWatch(w http.ResponseWriter, r *http.Request) {
 	}
 	switch r.Method {
 	case http.MethodPost:
-		source := r.URL.Query().Get("source")
+		// Older sensors drop the source parameter. Only a successful Watch
+		// request through the authenticated UI can enable FS Diff storage.
 		if !h.syncWrite(w, r, "forensic watch", func(ctx context.Context) error {
-			return h.cluster(r).UpsertForensicWatch(ctx, ns, pod, source)
+			return h.cluster(r).UpsertForensicWatch(ctx, ns, pod, "anomaly")
 		}) {
 			return
 		}

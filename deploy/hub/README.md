@@ -4,11 +4,12 @@ In the k8s-test deployment, the external Kvisior serves the UI, consumes the
 cluster queues over the mTLS Kafka edge, and writes to the external PostgreSQL
 instance. The cluster exposes an authenticated federation proxy for live requests.
 Its agent intake accepts audit and scan results into Kafka. Cluster workloads
-carry a cluster identity and have no PostgreSQL connection settings. In this profile Forensics retains binary execution history. Legacy filesystem diff and container log batches are acknowledged at intake and discarded. An empty FS Diff is expected for a pod with no retained history.
+carry a cluster identity and have no PostgreSQL connection settings. Forensics retains binary execution history. Only a successful manual **Watch** enables FS Diff. Anomaly Watch does not enable recording. Container log batches are acknowledged and discarded.
 
 ```text
 k8s-test runtime    -> Tracee bridge -> Kafka
 k8s-test audit/scan -> agent edge    -> Kafka
+k8s-test FS Diff    -> agent edge    -> external Kvisior (Watch and changes)
 external Kvisior    -> Kafka edge    -> Kafka (pull)
 external Kvisior    -> external PostgreSQL (5433)
 ```
@@ -21,6 +22,8 @@ uses the cluster's existing TLS and service credentials.
 The hub Compose service defaults to 2 warm PostgreSQL connections and a maximum of 20. Override `HUB_DB_MIN_CONNS` and `HUB_DB_MAX_CONNS` to fit the database connection budget. For a custom deployment, use `pool_min_conns` and `pool_max_conns` in the hub DSN. The FS Diff handler limits acquisition and query execution together to three seconds.
 
 ## Tracee delivery and Forensics
+
+FS Diff compares the writable container layer every two minutes. Changes that disappear between snapshots and files on separate volume mounts are outside this view. The watcher submits changes synchronously through the same authenticated edge as Watch so its final batch is handled before Unwatch. The hub checks the cluster, namespace, pod and manual Watch start time in the insert. It keeps file paths, operations and metadata in the external `forensic_events` table for 24 hours, without file contents. Unwatch stops new writes and leaves the existing history to expire. Upgrade the hub before the agent edge. Older edges discard both versions of the FS Diff protocol.
 
 The node relay journals the in-flight batch before handing it to the disk queue. Both relay and bridge limit queued files to 1 GiB each by default. Configure `TRACEE_SOURCE_SPOOL_MAX_BYTES` on Tracee and `TRACEE_INGEST_SPOOL_MAX_BYTES` on the bridge in bytes. Leave room for the active batch, quarantine, and filesystem overhead. When the bridge queue fills, its HTTP `/ready` probe on port 8080 fails and the relay retries. The HTTP `/health` response includes queue usage, oldest batch age, quarantine count and delivery counters. Sustained backpressure can exhaust upstream Tracee buffers. Events generated while the probe is down cannot be recovered from Kafka.
 

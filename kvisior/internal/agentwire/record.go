@@ -28,7 +28,9 @@ func ValidWrite(method, path string) bool {
 const AuditPolicyInputPath = "/internal/push/audit-policy-input"
 
 func ValidControl(method, path string) bool {
-	if method == http.MethodPost && path == AuditPolicyInputPath {
+	// Serialize the final FS Diff with Unwatch. The watcher keeps its
+	// pending batch until the hub acknowledges this request.
+	if method == http.MethodPost && (path == AuditPolicyInputPath || path == "/internal/push/forensic" || path == "/internal/push/forensic-v2") {
 		return true
 	}
 	return (method == "GET" && ValidRead(path)) || (path == "/internal/push/forensic-watch" && (method == "POST" || method == "DELETE"))

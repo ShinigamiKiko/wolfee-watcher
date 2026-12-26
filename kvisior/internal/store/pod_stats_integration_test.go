@@ -39,6 +39,22 @@ func TestPodActivityAndDiffPages(t *testing.T) {
 	if err != nil || len(rows) != 1 || rows[0].Count != 5 {
 		t.Fatalf("stats %+v, %v", rows, err)
 	}
+	if err := db.UpsertForensicWatch(ctx, ns, "pod", "manual"); err != nil {
+		t.Fatal(err)
+	}
+	// A delayed retry must not restart the 24-hour retention clock.
+	if _, err := pool.Exec(ctx, "UPDATE forensic_watches SET started_at=now()-interval '2 days' WHERE cluster_id=$1 AND ns=$1 AND pod='pod'", ns); err != nil {
+		t.Fatal(err)
+	}
+	old := time.Now().UTC().Add(-25 * time.Hour).Format(time.RFC3339Nano)
+	if err := db.InsertForensicEvents(ctx, ns, "pod", []ForensicEntry{{Path: "/tmp/expired", Op: "added", Mtime: old, SnappedAt: old}}); err != nil {
+		t.Fatal(err)
+	}
+	var count int
+	if err := pool.QueryRow(ctx, "SELECT count(*) FROM forensic_events WHERE cluster_id=$1 AND ns=$1 AND pod='pod'", ns).Scan(&count); err != nil || count != 0 {
+		t.Fatalf("expired events stored: %d, err %v", count, err)
+	}
+	at = time.Now().UTC()
 	for i := 0; i < 3; i++ {
 		err = db.InsertForensicEvents(ctx, ns, "pod", []ForensicEntry{{Path: fmt.Sprint(i), Op: "modified", Mtime: at.Format(time.RFC3339Nano), SnappedAt: at.Format(time.RFC3339Nano)}})
 		if err != nil {

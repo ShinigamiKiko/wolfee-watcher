@@ -91,6 +91,11 @@ func registerBackendProxies(mux *http.ServeMux, scheme string, baseTransport htt
 		}
 
 		handler := fed.route(proxy)
+		if prefix == "/sensor/" && fed != nil && fed.st != nil {
+			// Only the UI tier owns user intent. A federated proxy has no store.
+			mux.Handle("POST /sensor/api/forensic/watch/{ns}/{pod}",
+				authed(mutationsRequireAdmin(manualWatchHandler(fed.st, handler))))
+		}
 		if prefix == "/anomaly/" && len(detectors) > 0 {
 			fallback := handler
 			handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

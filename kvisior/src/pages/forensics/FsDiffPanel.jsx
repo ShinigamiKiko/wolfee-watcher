@@ -17,7 +17,7 @@ function Loading() {
   );
 }
 
-export function FsDiffPanel({ diff, loading, error, watching, gone, onRefresh }) {
+export function FsDiffPanel({ diff, loading, error, watching, anomalyWatch, gone, onRefresh }) {
   return (
     <div className="fns-fsdiff">
       {error && (
@@ -28,19 +28,26 @@ export function FsDiffPanel({ diff, loading, error, watching, gone, onRefresh })
           </button>
         </div>
       )}
-      {!error && !watching && diff.length === 0 && (
+      {!gone && anomalyWatch && (
+        <div className="fns-empty">
+          Anomaly Watch does not record FS Diff. Stop it, then press Watch to start recording.
+        </div>
+      )}
+      {!error && !watching && (gone || !anomalyWatch) && diff.length === 0 && (
         <div className="fns-empty">
           {loading ? (
             <Loading />
           ) : gone ? (
             'No file system changes were recorded for this pod'
           ) : (
-            'Press Watch to start tracking file system changes'
+            'Press Watch to record file changes. History is kept for 24 hours.'
           )}
         </div>
       )}
       {!error && watching && diff.length === 0 && (
-        <div className="fns-empty">{loading ? <Loading /> : 'No changes yet - checked every 2 minutes'}</div>
+        <div className="fns-empty">
+          {loading ? <Loading /> : 'No changes yet. Checked every 2 minutes. History is kept for 24 hours.'}
+        </div>
       )}
       {diff.length > 0 && (
         <>

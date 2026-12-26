@@ -1,5 +1,19 @@
 # Changelog
 
+## 3.4.3 - 2026-12-27
+
+### Forensics
+
+- FS Diff now shows files added, modified or deleted in a watched pod's writable container layer. This includes `/tmp` when it is part of that layer.
+- Only a successful manual **Watch** starts recording. **Anomaly Watch** leaves FS Diff off. **Unwatch** stops new writes and keeps earlier changes visible until they expire.
+- The external hub keeps paths, operations and file metadata for 24 hours in PostgreSQL. File contents and container logs are excluded.
+
+The watcher compares snapshots every two minutes. Files created and removed between snapshots and changes on separate volume mounts can go unseen.
+
+### Upgrade
+
+Update the external Kvisior hub first, then the cluster's agent edge. Reload open browser tabs. The Helm chart is `1.3.3`. No database migration or watcher update is required.
+
 ## 3.4.2 - 2026-12-16
 
 - Anomaly now updates repeat counts and timestamps in place, keeping the selected row visible.

@@ -41,8 +41,13 @@ func (c *Scoped) InsertForensicEvents(ctx context.Context, ns, pod string, entri
 		}
 	}
 	_, err := c.s.pool.Exec(ctx,
-		`INSERT INTO forensic_events (cluster_id, ns, pod, path, op, size, mtime, sha256, snapped_at, container_id, baseline, metadata)
-		 SELECT $1, $2, $3, u.path, u.op, u.size, u.mtime, u.sha, u.snap, u.container, u.baseline, u.metadata::jsonb FROM unnest($4::text[], $5::text[], $6::bigint[], $7::text[], $8::text[], $9::text[], $10::text[], $11::bool[], $12::text[]) AS u(path, op, size, mtime, sha, snap, container, baseline, metadata)
+		`INSERT INTO forensic_events (cluster_id, ns, pod, path, op, size, mtime, sha256, snapped_at, container_id, baseline, metadata, ts)
+		 SELECT $1, $2, $3, u.path, u.op, u.size, u.mtime, u.sha, u.snap, u.container, u.baseline, u.metadata::jsonb, LEAST(u.snap::timestamptz, NOW())
+		 FROM forensic_watches w
+		 CROSS JOIN unnest($4::text[], $5::text[], $6::bigint[], $7::text[], $8::text[], $9::text[], $10::text[], $11::bool[], $12::text[]) AS u(path, op, size, mtime, sha, snap, container, baseline, metadata)
+		 WHERE w.cluster_id=$1 AND w.key=$2 || '/' || $3 AND w.ns=$2 AND w.pod=$3
+		   AND w.active AND w.source='manual' AND NOT u.baseline
+		   AND u.snap::timestamptz >= w.started_at AND u.snap::timestamptz > NOW() - INTERVAL '24 hours'
 		 ON CONFLICT (cluster_id, ns, pod, path, op, snapped_at) DO NOTHING`,
 		c.id, ns, pod, paths, ops, sizes, mtimes, shas, snaps, containers, baselines, metadata)
 	return err
@@ -97,7 +102,7 @@ func (c *Scoped) QueryForensicEvents(ctx context.Context, ns, pod string) ([]For
 		var e ForensicEntry
 		var sha *string
 		if err := rows.Scan(&e.Path, &e.Op, &e.Size, &e.Mtime, &sha, &e.SnappedAt, &e.ContainerID, &e.Baseline, &e.Metadata); err != nil {
-			continue
+			return nil, err
 		}
 		if sha != nil {
 			e.SHA256 = *sha
@@ -108,13 +113,14 @@ func (c *Scoped) QueryForensicEvents(ctx context.Context, ns, pod string) ([]For
 }
 
 func (c *Scoped) UpsertForensicWatch(ctx context.Context, ns, pod, source string) error {
-	if source != "anomaly" {
-		source = "manual"
+	if source != "manual" {
+		source = "anomaly"
 	}
 	_, err := c.s.pool.Exec(ctx, `
 		INSERT INTO forensic_watches (cluster_id, key, ns, pod, started_at, active, source)
 		VALUES ($1,$2,$3,$4,NOW(),TRUE,$5)
-		ON CONFLICT (cluster_id, key) DO UPDATE SET active=TRUE, started_at=NOW(), source=$5`,
+		ON CONFLICT (cluster_id, key) DO UPDATE SET active=TRUE, started_at=NOW(), source=$5
+		WHERE NOT forensic_watches.active OR (forensic_watches.source <> 'manual' AND EXCLUDED.source='manual')`,
 		c.id, ns+"/"+pod, ns, pod, source)
 	return err
 }

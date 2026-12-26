@@ -13,6 +13,8 @@ import (
 
 func agentHandlers(p *push.Handler, st *store.Store, engine *auditengine.Engine) *http.ServeMux {
 	m := http.NewServeMux()
+	m.HandleFunc("POST /internal/push/forensic", p.HandleForensicEvents)
+	m.HandleFunc("POST /internal/push/forensic-v2", p.HandleForensicEvents)
 	m.HandleFunc("POST /internal/push/forensic-watch", p.HandleForensicWatch)
 	m.HandleFunc("DELETE /internal/push/forensic-watch", p.HandleForensicWatch)
 	receiver := newAuditReceiver(st, engine)

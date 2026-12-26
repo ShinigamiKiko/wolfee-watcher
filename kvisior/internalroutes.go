@@ -54,6 +54,7 @@ func registerInternalRoutes(mux *http.ServeMux, pushH *push.Handler, st *store.S
 		"/internal/push/scanner-state":      pushH.HandleScannerStatePush,
 		"/internal/pull/scanner-state":      pushH.HandleScannerStatePull,
 		"/internal/push/forensic":           pushH.HandleForensicEvents,
+		"/internal/push/forensic-v2":        pushH.HandleForensicEvents,
 		"/internal/push/forensic-watch":     pushH.HandleForensicWatch,
 		"/internal/pull/forensic":           pushH.HandleForensicDiff,
 		"/internal/pull/forensic-watches":   pushH.HandleForensicWatchesPull,
