@@ -34,7 +34,8 @@ type TraceeEvent struct {
 
 	Kubernetes  *TraceeK8sContext `json:"kubernetes"`
 	EventName   string            `json:"eventName"`
-	ReturnValue int               `json:"returnValue"`
+	Syscall     string            `json:"syscall"`
+	ReturnValue *int              `json:"returnValue"`
 	Args        []TraceeArg       `json:"args"`
 	Data        []TraceeArg       `json:"data"`
 }
@@ -156,11 +157,33 @@ func Map(t *TraceeEvent) *UIEvent {
 			cmdline = strings.Join(parts, " ")
 		}
 
-	case "openat", "open":
+	case "openat", "open", "openat2":
+		if t.ReturnValue != nil {
+			args["returnValue"] = *t.ReturnValue
+		}
 		if p := stringArg(t.Args, "pathname"); p != "" && !isNumeric(p) {
 			execpath = p
 			cmdline = p
 		}
+
+	case "security_file_open":
+		// This hook runs before the final syscall result is known.
+		if t.Syscall != "" {
+			args["origin_syscall"] = t.Syscall
+		}
+
+	case "linkat":
+		// Watch and persisted history group by cmdline. Keep both paths,
+		// directory descriptors and the outcome distinct, including ret=0.
+		oldPath, _ := args["oldpath"].(string)
+		newPath, _ := args["newpath"].(string)
+		var result any = "?"
+		if t.ReturnValue != nil {
+			result = *t.ReturnValue
+			args["returnValue"] = result
+		}
+		cmdline = fmt.Sprintf("%q → %q (ret=%v, dirfd=%v→%v, flags=%v)",
+			oldPath, newPath, result, args["olddirfd"], args["newdirfd"], args["flags"])
 
 	case "socket":
 

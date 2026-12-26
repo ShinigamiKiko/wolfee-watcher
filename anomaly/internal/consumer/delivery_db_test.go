@@ -35,6 +35,54 @@ func testDB(t *testing.T) (context.Context, *pgxpool.Pool) {
 	return ctx, pool
 }
 
+func TestReadAttemptPolicyAndReplay(t *testing.T) {
+	ctx, pool := testDB(t)
+	c := testConsumer()
+	defer c.recon.Stop()
+	c.pool = pool
+	c.bcast = broadcast.New()
+	for _, stmt := range []string{
+		`CREATE TEMP TABLE anomaly_events (LIKE public.anomaly_events INCLUDING ALL)`,
+		`CREATE TEMP TABLE alerts (LIKE public.alerts INCLUDING ALL)`,
+		`CREATE TEMP TABLE anomaly_group_receipts (LIKE public.anomaly_group_receipts INCLUDING ALL)`,
+		`CREATE TEMP TABLE runtime_policies AS SELECT 'fixture'::text id, false enabled, 'Syscall'::text det_type,
+		 '{"id":"fixture","syscall":"openat","pathFilter":"/etc/shadow"}'::jsonb data,
+		 now()-interval '2 hours' active_from, now() updated_at`,
+	} {
+		if _, err := pool.Exec(ctx, stmt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	stamp := time.Now().UTC().Truncate(time.Hour)
+	send := func(id, path string, ret int) {
+		t.Helper()
+		r := &kgo.Record{Topic: "opens", Timestamp: stamp, Value: event(map[string]any{
+			"namespace": "demo", "pod": "worker", "syscall": "openat", "event_id": id,
+			"args": map[string]any{"pathname": path, "flags": 0, "returnValue": ret},
+		})}
+		if err := c.persistRecord(ctx, r); err != nil {
+			t.Fatal(err)
+		}
+	}
+	send("off", "/etc/shadow", 3)
+	if _, err := pool.Exec(ctx, "UPDATE runtime_policies SET enabled=true"); err != nil {
+		t.Fatal(err)
+	}
+	send("other", "/proc/self/status", 3)
+	send("first", "/etc/shadow", 3)
+	send("first", "/etc/shadow", 3)
+	send("next", "/etc/shadow", 4)
+	send("denied", "/etc/shadow", -13)
+	var groups, occurrences, alerts int
+	if err := pool.QueryRow(ctx, `SELECT count(*),sum((data->>'occurrences')::int),
+	 (SELECT count(*) FROM alerts) FROM anomaly_events`).Scan(&groups, &occurrences, &alerts); err != nil {
+		t.Fatal(err)
+	}
+	if groups != 2 || occurrences != 3 || alerts != 2 || c.delivery.liveOnly.Load() != 2 {
+		t.Fatalf("groups %d, occurrences %d, alerts %d, live-only %d", groups, occurrences, alerts, c.delivery.liveOnly.Load())
+	}
+}
+
 func TestAnomalyDeliveryReplay(t *testing.T) {
 	ctx, pool := testDB(t)
 	exec := func(sql string, args ...any) {

@@ -40,6 +40,7 @@ export const SYSCALLS = [
     paramType: 'path' },
   { name: 'openat',            sev: 'medium',   cat: 'filesystem', desc: 'Sensitive file opened (openat)',
     paramType: 'path' },
+  { name: 'linkat',            sev: 'medium',   cat: 'filesystem', desc: 'Hard link creation attempt (linkat)' },
 
   { name: 'connect',           sev: 'medium',   cat: 'network',    desc: 'Outbound TCP/UDP connection' },
   { name: 'bind',              sev: 'medium',   cat: 'network',    desc: 'Socket bound — unexpected listener' },

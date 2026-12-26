@@ -20,6 +20,7 @@ const DEFAULT_SEVERITY = {
     'open',
     'openat',
     'openat2',
+    'linkat',
     'setuid',
     'setgid',
     'setreuid',
@@ -47,7 +48,7 @@ export const SYSCALL_GROUPS = {
     'init_module',
     'finit_module',
   ],
-  Filesystem: ['open', 'openat', 'openat2', 'read', 'write', 'unlink', 'rename', 'chmod'],
+  Filesystem: ['open', 'openat', 'openat2', 'linkat', 'read', 'write', 'unlink', 'rename', 'chmod'],
   Privilege: ['setuid', 'setgid', 'setreuid', 'setresuid', 'setresgid', 'capset'],
   Escape: ['pivot_root', 'unshare', 'setns', 'chroot', 'mount', 'umount2', 'security_sb_mount'],
 };

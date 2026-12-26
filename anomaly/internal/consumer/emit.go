@@ -150,7 +150,7 @@ const dedupWindow = 5 * time.Minute
 
 func (a *AnomalyEvent) dedupExtra() string {
 	switch a.Kind {
-	case KindUnexpectedBinary, KindBinaryTampering:
+	case KindUnexpectedBinary, KindBinaryTampering, KindSensitiveOpen, KindContainerRecon:
 		return a.Detail
 	case KindSuspiciousBind, KindSuspiciousPort, KindUnexpectedListen, KindUnauthorizedFlow, KindPolicyBlocked, KindHoneypotProbe:
 		return strconv.FormatUint(uint64(a.DstPort), 10)

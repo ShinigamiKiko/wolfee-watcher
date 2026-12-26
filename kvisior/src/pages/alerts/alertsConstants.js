@@ -18,6 +18,8 @@ const EVIL_KINDS = new Set([
   'io_uring',
   'unexpected_binary',
   'binary_tampering',
+  'sensitive_file_open',
+  'container_recon',
 ]);
 
 const HONEYPOT_KINDS = new Set(['honeypot_probe']);
@@ -127,6 +129,20 @@ const KIND_META = {
     icon: 'file',
     group: 'evil',
     desc: 'A binary first seen after the deployment baseline locked - a process never observed during the learning window.',
+  },
+  sensitive_file_open: {
+    label: 'Sensitive File Open',
+    color: 'danger',
+    icon: 'file',
+    group: 'evil',
+    desc: 'A process requested read access to credentials, process environment or privileged configuration. Opening a file does not confirm that data was read.',
+  },
+  container_recon: {
+    label: 'Container Recon',
+    color: 'warning',
+    icon: 'scan',
+    group: 'evil',
+    desc: 'A process requested read access to container, namespace or kernel information. Runtimes and diagnostic tools may do this during startup.',
   },
   binary_tampering: {
     label: 'Binary Tampering',

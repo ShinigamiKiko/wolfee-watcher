@@ -9,6 +9,7 @@ const EVIL_KINDS = new Set([
   'process_injection', 'kernel_module_load', 'ebpf_load',
   'fileless_exec', 'container_escape', 'privilege_escalation',
   'raw_socket', 'io_uring', 'unexpected_binary', 'binary_tampering',
+  'sensitive_file_open', 'container_recon',
 ]);
 
 const HONEYPOT_KINDS = new Set(['honeypot_probe']);
@@ -44,6 +45,10 @@ const KIND_META = {
     desc: 'io_uring_setup/enter/register — async I/O that bypasses classic syscall monitoring.' },
   unexpected_binary:  { label: 'Unexpected Binary',  color: 'warning', icon: '◇', group: 'evil',
     desc: 'A binary first seen after the deployment baseline locked — a process never observed during the learning window.' },
+  sensitive_file_open: { label: 'Sensitive File Open', color: 'danger', icon: '◇', group: 'evil',
+    desc: 'A process requested read access to credentials, process environment or privileged configuration. Opening a file does not confirm that data was read.' },
+  container_recon:    { label: 'Container Recon',    color: 'warning', icon: '◎', group: 'evil',
+    desc: 'A process requested read access to container, namespace or kernel information. Runtimes and diagnostic tools may do this during startup.' },
   binary_tampering:   { label: 'Binary Tampering',   color: 'danger',  icon: '✎', group: 'evil',
     desc: 'A system binary (/bin, /usr/bin, …) was renamed/unlinked/replaced at runtime — image drift / trojaned binary.' },
   digest_change:      { label: 'Digest Change',      color: 'danger',  icon: 'D', group: 'images',

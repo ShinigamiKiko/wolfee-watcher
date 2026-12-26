@@ -14,6 +14,17 @@ const event = (id, sec, kind = 'unexpected_binary') => ({
 });
 const ids = rows => rows.map(e => e.id);
 
+test('file access groups keep distinct paths, outcomes and categories', () => {
+  const rows = ['a opened', 'a opened', 'a denied', 'b opened'].map((detail, i) => ({
+    id: String(i),
+    ts: stamp(i),
+    kind: 'sensitive_file_open',
+    detail,
+  }));
+  const grouped = groupAnomalies([...rows, { ...rows[0], id: '4', kind: 'container_recon' }]);
+  assert.deepEqual(grouped.map(row => row.occurrences).sort(), [1, 1, 1, 2]);
+});
+
 test('repeats refresh the selected anomaly without promoting it or changing its page', () => {
   const events = Array.from({ length: 53 }, (_, i) => event(String(i + 1), i));
   const before = anomalyView(events);

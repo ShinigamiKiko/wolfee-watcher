@@ -17,7 +17,12 @@ import (
 )
 
 func (a *AnomalyEvent) groupable() bool {
-	return a.Kind == KindUnexpectedBinary || a.Kind == KindUnexpectedListen
+	switch a.Kind {
+	case KindUnexpectedBinary, KindUnexpectedListen, KindSensitiveOpen, KindContainerRecon:
+		return true
+	default:
+		return false
+	}
 }
 
 func (a *AnomalyEvent) eventTime(r *kgo.Record) time.Time {

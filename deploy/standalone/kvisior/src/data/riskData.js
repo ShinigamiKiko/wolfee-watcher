@@ -158,7 +158,7 @@ function exportVuln() {
 
 export const SYSCALL_LIST = [
   'execve','execveat','clone','fork','vfork',
-  'open','openat','openat2','creat',
+  'open','openat','openat2','creat','linkat',
   'unlink','unlinkat','rename','renameat','renameat2',
   'mkdir','mkdirat',
   'connect','bind','accept','accept4','socket',

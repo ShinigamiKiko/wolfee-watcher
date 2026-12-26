@@ -32,11 +32,13 @@ function legacyKey(e) {
   ]);
 }
 
+const groupedKinds = new Set(['unexpected_binary', 'unexpected_listen', 'sensitive_file_open', 'container_recon']);
+
 function collectGroups(events) {
   const groups = new Map();
   const rows = [];
   for (const e of events) {
-    if (e.occurrences || !['unexpected_binary', 'unexpected_listen'].includes(e.kind)) {
+    if (e.occurrences || !groupedKinds.has(e.kind)) {
       rows.push(e);
       continue;
     }

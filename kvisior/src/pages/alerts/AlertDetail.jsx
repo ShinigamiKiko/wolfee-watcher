@@ -138,10 +138,20 @@ export function AlertDetail({ selected, bucketsOpen, setSelected, onAck, onFp, o
             )}
 
             <section className="al-section">
-              <div className="al-section-title">Destination</div>
-              <DetailRow label="IP" val={selected.dst_ip} />
-              <DetailRow label="Port" val={fmtPorts(selected)} />
-              <DetailRow label="Protocol" val={selected.protocol} />
+              {selected.file_path ? (
+                <>
+                  <div className="al-section-title">File access</div>
+                  <DetailRow label="Path" val={selected.file_path} mono />
+                  <DetailRow label="Result" val={selected.open_result} />
+                </>
+              ) : (
+                <>
+                  <div className="al-section-title">Destination</div>
+                  <DetailRow label="IP" val={selected.dst_ip} />
+                  <DetailRow label="Port" val={fmtPorts(selected)} />
+                  <DetailRow label="Protocol" val={selected.protocol} />
+                </>
+              )}
             </section>
 
             {selected.kind === 'port_scan' && (
@@ -173,7 +183,7 @@ export function AlertDetail({ selected, bucketsOpen, setSelected, onAck, onFp, o
               <DetailRow label="Timestamp" val={new Date(selected.ts).toLocaleString()} />
               <DetailRow label="Kind" val={selected.kind} mono />
               {selected.syscall && <DetailRow label="Syscall" val={selected.syscall} mono />}
-              {selected.detail && <DetailRow label="Detail" val={selected.detail} mono />}
+              {selected.detail && !selected.file_path && <DetailRow label="Detail" val={selected.detail} mono />}
               {selected.baseline_state && <DetailRow label="Baseline" val={selected.baseline_state} />}
             </section>
           </>

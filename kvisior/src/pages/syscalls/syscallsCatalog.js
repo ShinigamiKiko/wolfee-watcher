@@ -59,6 +59,19 @@ export const SYSCALL_EVENTS = [
     args: [{ key: 'pathname', kind: 'path', label: 'path' }],
   },
   {
+    name: 'linkat',
+    group: 'File & Path',
+    risk: 'medium',
+    desc: 'Create a hard link to an existing file.',
+    args: [
+      { key: 'olddirfd', kind: 'num', label: 'source directory fd' },
+      { key: 'oldpath', kind: 'path', label: 'source path' },
+      { key: 'newdirfd', kind: 'num', label: 'destination directory fd' },
+      { key: 'newpath', kind: 'path', label: 'new link path' },
+      { key: 'flags', kind: 'num', label: 'link flags' },
+    ],
+  },
+  {
     name: 'chdir',
     group: 'File & Path',
     risk: 'low',

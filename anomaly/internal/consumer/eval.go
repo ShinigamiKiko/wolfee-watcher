@@ -84,6 +84,8 @@ func (c *Consumer) evaluate(ctx context.Context, ev map[string]any, base *Anomal
 		return c.evalBind(ev, base)
 	case "accept", "accept4":
 		return c.evalAccept(ev, base)
+	case "open", "openat", "openat2", "security_file_open":
+		return evalFileOpen(ev, base)
 	case "ptrace":
 		return []*AnomalyEvent{withDetail(base, KindProcessInjection, strVal(ev, "cmdline"))}
 	case "process_vm_writev":

@@ -6,7 +6,7 @@ const FNS_SEV_ORDER = { critical: 0, high: 1, medium: 2, low: 3, none: 4 };
 const DEFAULT_SEVERITY = {
   critical: ['ptrace','process_vm_writev','memfd_create','bpf','init_module','finit_module','pivot_root','unshare','setns'],
   high:     ['socket','mmap','mprotect','chroot','mount','umount2','security_sb_mount','dup2','dup3'],
-  medium:   ['connect','bind','open','openat','openat2','setuid','setgid','setreuid','setresuid','setresgid','capset'],
+  medium:   ['connect','bind','open','openat','openat2','linkat','setuid','setgid','setreuid','setresuid','setresgid','capset'],
   low:      ['security_bprm_check'],
   binaries: { critical: [], high: [], medium: [], low: [] },
 };
@@ -15,7 +15,7 @@ export const SYSCALL_GROUPS = {
   'Process':   ['execve','execveat','sched_process_exec','security_bprm_check'],
   'Network':   ['socket','connect','bind','accept','sendto','recvfrom'],
   'Security':  ['ptrace','process_vm_writev','memfd_create','bpf','io_uring_setup','io_uring_enter','io_uring_register','mmap','mprotect','init_module','finit_module'],
-  'Filesystem':['open','openat','openat2','read','write','unlink','rename','chmod'],
+  'Filesystem':['open','openat','openat2','linkat','read','write','unlink','rename','chmod'],
   'Privilege': ['setuid','setgid','setreuid','setresuid','setresgid','capset'],
   'Escape':    ['pivot_root','unshare','setns','chroot','mount','umount2','security_sb_mount'],
 };

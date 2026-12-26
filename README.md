@@ -149,6 +149,23 @@ produces an **alert**. False positives can be marked per instance or silenced pe
 > **Note:** the anomaly detector works without policies: it learns a baseline per deployment during
 > the observation period and reports deviations on its own.
 
+### File activity in Anomaly and Forensics
+
+**Anomaly → Evil Syscalls** shows **Sensitive File Open** for credentials, process environments
+and privileged configuration. **Container Recon** covers container markers, namespace information
+and kernel settings. Both checks run during baseline learning. Kubernetes clients and runtimes
+can legitimately access these files, so check the pod, process and path before escalating.
+
+Tracee uses eBPF syscall entry and exit tracepoints for `open` and `openat`. The detector checks
+read-capable flags and reports the result of the open. An open alone does not establish that the
+process read bytes. The `security_file_open` hook adds resolved paths, including relative opens,
+before the final result is available. The hub groups repeats by workload, process, path and outcome
+within each hour. Without a matching active runtime policy, these detections appear only in the live feed.
+
+**Forensics → Syscall Watch → Filesystem → linkat** shows hard link attempts, including the source
+and destination paths, directory descriptors, flags and return value. Upgrade Tracee's policy,
+the bridge and the hub together to enable the new events and fields.
+
 ## Alerts and Integrations
 
 Alerts from every source land in the **Alert Log** and fan out to the integrations configured in

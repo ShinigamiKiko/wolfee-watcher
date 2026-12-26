@@ -81,7 +81,10 @@ export function AlertsList({ visible, status, groupFilter, selected, setSelected
             <span className="al-event-desc">
               <span className="al-pod">{pod}</span>
               <span className="al-arrow"> → </span>
-              <span className="al-dest">{dest}</span>
+              <span className="al-dest" title={ev.file_path}>
+                {ev.file_path || dest}
+              </span>
+              {ev.open_result && <span className="al-proto">{ev.open_result}</span>}
               {ev.protocol && <span className="al-proto">{ev.protocol}</span>}
             </span>
             <span className="al-kind-label">{ev.syscall ? `${ev.syscall} · ${m.label}` : m.label}</span>
