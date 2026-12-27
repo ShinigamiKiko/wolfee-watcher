@@ -47,6 +47,12 @@
  	SecurityFileOpen: {
 --- a/pkg/ebpf/c/tracee.bpf.c
 +++ b/pkg/ebpf/c/tracee.bpf.c
+@@ -1136,4 +1136,4 @@ statfunc int check_is_proc_modules_hooked(program_data_t *p)
+-#pragma unroll
++#pragma clang loop unroll(disable)
+     for (int i = 0; i < MAX_NUM_MODULES; i++) {
+         pos = n;
+         n = list_next_entry_ebpf(n, list);
 @@ -2285,2 +2285,27 @@
      return events_perf_submit(&p, 0);
 +}

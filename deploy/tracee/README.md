@@ -9,6 +9,10 @@ not enforce access, capture file contents or request file capture.
 
 Build on Linux with Bash, Git, curl, GNU coreutils, GCC, Go 1.24 or newer,
 Clang with BPF support, libbpf 1.5 development headers, libelf and zlib.
+The metrics-enabled build keeps the upstream module scan as a bounded
+330-iteration loop. Fully unrolling it exceeds the verifier jump limit
+on Linux 5.14. Target kernels must support bounded BPF loops (Linux 5.3+
+or a compatible backport).
 The node needs kernel BTF and the corresponding kprobe symbols. Build on a
 trusted, clean host of the target architecture. The build checks the
 upstream archive SHA-256, compiles CO-RE probes, and builds the binary and
@@ -27,6 +31,10 @@ podman run --rm --network none --cap-drop=ALL localhost/wolfee-watcher/tracee:0.
 Use only the runtime directory from `runtime.path` as build context. Load the
 image onto every target node or publish it to the cluster's registry. Use the
 same settings with either chart. This example assumes a preloaded local image.
+If admission policy pins the sensor image, use the same verified image digest
+in the DaemonSet and its existing admission rule. Keep the namespace, service
+account and controller restrictions in place and retain the previous image
+and rule for rollback.
 
 ```yaml
 tracee:
