@@ -6,7 +6,8 @@ import { fetchHistoryPage } from './forensicHistory.mjs';
 import { mergeWatchGroups } from './watchGroups.mjs';
 import { apiFetch, getCluster } from '../../data/cluster';
 import { useBridge } from '../../context/BridgeContext';
-import { useState, useMemo, useEffect } from 'react';
+import { useState, useMemo, useEffect, useRef } from 'react';
+import { watchNotice, watchSelection } from './watchSelection.mjs';
 import { podName, podNS, podContainers } from '../../utils/format';
 import { usePerms } from '../../context/PermissionsContext';
 import { WatchPicker } from './WatchPicker';
@@ -61,6 +62,8 @@ export function PodDetail({
   const [watchStatus, setWatchStatus] = useState('');
   const [watchNoStore, setWatchNoStore] = useState(false);
   const [watchSaving, setWatchSaving] = useState(false);
+  const [confirmedWatch, setConfirmedWatch] = useState([]);
+  const selection = useRef(null);
   const [watchError, setWatchError] = useState(null);
   const [watchLoaded, setWatchLoaded] = useState(false);
   const [clearLoading, setClearLoading] = useState(false);
@@ -84,7 +87,8 @@ export function PodDetail({
   const pContainerID = containerIDs[0] || '';
   const query = historyParams(pNS, pName, identity).toString();
   const gone = pod?._gone === true;
-  const watchKey = watchedSyscalls.join(',');
+  const watchKey = confirmedWatch.join(',');
+  const cluster = getCluster();
   const identified = Boolean(pUID || pContainerID || podIP);
   const pulled = useForensicEvents(query, Boolean(pNS && pName && identified));
 
@@ -107,13 +111,7 @@ export function PodDetail({
         if (controller.signal.aborted) return;
         setWatchEvents((data.events || []).map(e => (typeof e === 'string' ? JSON.parse(e) : e)));
         if (data.replaying) delay = 3000;
-        setWatchStatus(
-          data.replaying
-            ? 'Restoring watched events from Kafka…'
-            : data.partial
-              ? 'Watch history is incomplete. Some older calls are unavailable.'
-              : '',
-        );
+        setWatchStatus(watchNotice(data));
       } catch {
         if (!controller.signal.aborted) setWatchStatus('Could not refresh watched events. Retrying…');
       }
@@ -124,33 +122,50 @@ export function PodDetail({
       controller.abort();
       clearTimeout(timer);
     };
-  }, [watchKey, query, pUID, pContainerID]);
+  }, [watchKey, query, pUID, pContainerID, cluster]);
 
   useEffect(() => {
     setWatchLoaded(false);
     setWatchNoStore(false);
     setWatchError(null);
+    setWatchSaving(false);
     setWatchedSyscalls([]);
+    setConfirmedWatch([]);
     let cancelled = false;
-    apiFetch(`/v1/pod-watch?ns=${encodeURIComponent(pNS)}&pod=${encodeURIComponent(pName)}`, {
-      credentials: 'same-origin',
-      signal: AbortSignal.timeout(15000),
-    })
-      .then(r => {
-        if (r.status === 503) {
-          if (!cancelled) setWatchNoStore(true);
-          return null;
-        }
-        if (!r.ok) throw new Error('Cannot load watch settings');
-        return r.json();
-      })
-      .then(d => {
-        if (!cancelled && d) {
-          setWatchedSyscalls([...(d.syscalls || []), ...(d.lsm_hooks || []), ...(d.tracepoints || [])]);
-        }
-      })
-      .finally(() => {
-        if (!cancelled) setWatchLoaded(true);
+    const url = `/v1/pod-watch?ns=${encodeURIComponent(pNS)}&pod=${encodeURIComponent(pName)}`;
+    const save = async next => {
+      if (cluster !== getCluster()) throw new Error('Cluster changed');
+      const response = await apiFetch(url, {
+        signal: AbortSignal.timeout(15000),
+        ...(next.length
+          ? {
+              method: 'PUT',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                syscalls: next.filter(n => SYSCALL_NAME_SET.has(n)),
+                lsm_hooks: next.filter(n => LSM_NAME_SET.has(n)),
+                tracepoints: next.filter(n => TP_NAME_SET.has(n)),
+              }),
+            }
+          : { method: 'DELETE' }),
+      });
+      if (!response.ok) throw new Error('Save failed');
+    };
+    apiFetch(url, { signal: AbortSignal.timeout(15000) })
+      .then(async response => {
+        if (!response.ok) throw new Error('Watch unavailable');
+        const d = await response.json();
+        if (cancelled) return;
+        const initial = [...(d.syscalls || []), ...(d.lsm_hooks || []), ...(d.tracepoints || [])];
+        selection.current = watchSelection(initial, save, (desired, confirmed, pending, failed) => {
+          setWatchedSyscalls(desired);
+          setConfirmedWatch(confirmed);
+          setWatchSaving(pending);
+          setWatchError(failed ? 'Could not save watch settings. Check the selection and retry.' : null);
+        });
+        setWatchedSyscalls(initial);
+        setConfirmedWatch(initial);
+        setWatchLoaded(true);
       })
       .catch(() => {
         if (!cancelled) {
@@ -160,44 +175,10 @@ export function PodDetail({
       });
     return () => {
       cancelled = true;
+      selection.current?.close();
+      selection.current = null;
     };
-  }, [pNS, pName]);
-
-  const saveWatch = async next => {
-    if (!watchLoaded || watchNoStore || watchSaving) return;
-    setWatchSaving(true);
-    setWatchError(null);
-    const url = `/v1/pod-watch?ns=${encodeURIComponent(pNS)}&pod=${encodeURIComponent(pName)}`;
-    try {
-      let response;
-      if (next.length === 0) {
-        response = await apiFetch(url, { method: 'DELETE', credentials: 'same-origin' });
-      } else {
-        response = await apiFetch(url, {
-          method: 'PUT',
-          credentials: 'same-origin',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            syscalls: next.filter(n => SYSCALL_NAME_SET.has(n)),
-            lsm_hooks: next.filter(n => LSM_NAME_SET.has(n)),
-            tracepoints: next.filter(n => TP_NAME_SET.has(n)),
-          }),
-        });
-      }
-      if (!response.ok) throw new Error();
-      setWatchedSyscalls(next);
-    } catch {
-      setWatchError('Could not save watch settings');
-    } finally {
-      setWatchSaving(false);
-    }
-  };
-
-  const toggleWatch = (name, famSet) => {
-    const isOn = watchedSyscalls.includes(name);
-    if (!isOn && watchedSyscalls.filter(n => famSet.has(n)).length >= WATCH_LIMIT) return;
-    saveWatch(isOn ? watchedSyscalls.filter(n => n !== name) : [...watchedSyscalls, name]);
-  };
+  }, [pNS, pName, cluster]);
 
   const doWatch = async () => {
     setWatchError(null);
@@ -379,7 +360,7 @@ export function PodDetail({
             <PodTerminal namespace={pNS} pod={pName} uid={pUID} preferred={activeContainer} />
           )}
           <LogsExport ns={pNS} pod={pName} container={activeContainer} gone={gone} />
-          {watchStatus && <span role="status">{watchStatus}</span>}
+          {contentTab === 'syscalls' && watchStatus && <span role="status">{watchStatus}</span>}
           {watchError && (
             <div role="alert" className="fns-snap-error">
               {watchError}
@@ -449,11 +430,12 @@ export function PodDetail({
           <WatchPicker
             key={t.id}
             title={t.title}
-            captureHint="Captured events appear in the Runtime Events tab"
+            captureHint={watchSaving ? 'Saving selection…' : 'Captured events appear in the Runtime Events tab'}
+            loading={!watchLoaded}
             groups={t.groups}
             selected={watchedSyscalls.filter(n => t.names.has(n))}
             noStore={watchNoStore}
-            onToggle={n => toggleWatch(n, t.names)}
+            onToggle={n => selection.current?.toggle(n, t.names, WATCH_LIMIT)}
           />
         ))}
 

@@ -175,6 +175,19 @@ For container and kernel paths, the same stages appear under **Container Recon**
 In Forensics, select the VFS events under **Syscall Watch → Filesystem** and the
 permission check under **LSM Hooks**. File contents are never collected by these rules.
 
+**Watch history.** After a hub restart, Watch rebuilds the in-memory history
+from Kafka for up to 24 hours, newest intervals first. It uses a separate reader
+with a two-minute deadline and skips records keyed to other pods before
+unpacking them. Set `KVISIOR_WATCH_REPLAY_RECORDS` to a positive number
+to cap the total records scanned per partition. By default the time horizon
+and deadline bound the scan. Live consumption continues independently.
+
+Runtime Events names the affected calls when replay cannot cover their watch
+period. A separate message indicates eviction from the in-memory buffer
+(500 events per pod identity and call, 64 MiB total per cluster).
+Selecting a hook changes which events the hub retains in memory. It does
+not change Tracee collection rules or persist call payloads in PostgreSQL.
+
 The standard chart enables `tracee.vfsReads`. Tracee 0.24.1 filters these two events
 in userspace, so monitor node CPU and event loss on busy systems. Set the value to
 `false` to disable both. The permission event requires the [extended Tracee image](deploy/tracee/README.md)

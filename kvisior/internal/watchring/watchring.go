@@ -238,16 +238,15 @@ func (r *Ring) Get(ns, pod, podUID, containerID string, selection store.PodWatch
 	return out
 }
 
-func (r *Ring) Read(ns, pod, podUID, containerID string, selection store.PodWatchSelection, additionalIDs ...string) ([]json.RawMessage, bool) {
+func (r *Ring) Read(ns, pod, podUID, containerID string, selection store.PodWatchSelection, additionalIDs ...string) ([]json.RawMessage, []string) {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	now := time.Now()
 	cutoff := now.Add(-retention)
 	ids := containerFilter(containerID, additionalIDs)
 	var out []json.RawMessage
-	truncated := false
+	var limited []string
 	readKey := func(key string, filterContainers bool) {
-		truncated = truncated || r.truncated[key].After(cutoff)
 		for _, e := range r.bufs[key] {
 			if e.ts.After(cutoff) && !e.ts.After(now) && (!filterContainers || ids[rawContainerID(e.raw)]) {
 				out = append(out, e.raw)
@@ -255,12 +254,19 @@ func (r *Ring) Read(ns, pod, podUID, containerID string, selection store.PodWatc
 		}
 	}
 	selection.Each(func(kind events.Kind, name string) {
-		readKey(ringKey(ns, pod, podUID, kind, name), podUID == "" && len(ids) > 0)
+		key := ringKey(ns, pod, podUID, kind, name)
+		readKey(key, podUID == "" && len(ids) > 0)
+		truncated := r.truncated[key].After(cutoff)
 		if podUID != "" && len(ids) > 0 {
-			readKey(ringKey(ns, pod, "", kind, name), true)
+			fallback := ringKey(ns, pod, "", kind, name)
+			readKey(fallback, true)
+			truncated = truncated || r.truncated[fallback].After(cutoff)
+		}
+		if truncated {
+			limited = append(limited, name)
 		}
 	})
-	return out, truncated
+	return out, limited
 }
 
 func rawContainerID(raw json.RawMessage) string {

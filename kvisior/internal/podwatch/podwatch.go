@@ -21,13 +21,13 @@ type watchEntry struct {
 }
 
 type Manager struct {
-	mu        sync.RWMutex
-	watches   map[string]watchEntry
-	ring      *watchring.Ring
-	store     *store.Scoped
-	replaying bool
-	partial   bool
-	replayAt  time.Time
+	mu              sync.RWMutex
+	watches         map[string]watchEntry
+	ring            *watchring.Ring
+	store           *store.Scoped
+	replaying       bool
+	uncoveredBefore time.Time
+	replayGaps      map[string]time.Time
 }
 
 func New(st *store.Scoped, ring *watchring.Ring) *Manager {
@@ -164,25 +164,65 @@ func (m *Manager) GetEvents(ns, pod, podUID, containerID string) []json.RawMessa
 	return rows
 }
 
-func (m *Manager) SetReplayStatus(running, partial bool) {
+// Replay covers a contiguous suffix. A zero boundary means all requested
+// records were visited. Gaps from invalid records are scoped to their pod.
+func (m *Manager) SetReplayCoverage(running bool, before time.Time, gaps map[string]time.Time) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if running {
-		m.replayAt = time.Now()
-	}
-	m.replaying, m.partial = running, partial
+	m.replaying, m.uncoveredBefore, m.replayGaps = running, before, maps.Clone(gaps)
+}
+
+type History struct {
+	Events    []json.RawMessage `json:"events"`
+	Replaying bool              `json:"replaying"`
+	Partial   bool              `json:"partial"`
+	Missing   []string          `json:"missing,omitempty"`
+	Limited   []string          `json:"limited,omitempty"`
 }
 
 func (m *Manager) WatchHistory(ns, pod, podUID, containerID string, additionalIDs ...string) ([]json.RawMessage, bool, bool) {
+	h := m.History(ns, pod, podUID, containerID, additionalIDs...)
+	return h.Events, h.Replaying, h.Partial
+}
+
+func (m *Manager) History(ns, pod, podUID, containerID string, additionalIDs ...string) History {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	watch, ok := m.watches[ns+"/"+pod]
+	var h History
+	key := ns + "/" + pod
+	watch, ok := m.watches[key]
 	if !ok {
-		return nil, false, false
+		return h
 	}
-	rows, truncated := m.ring.Read(ns, pod, podUID, containerID, watch.selection, additionalIDs...)
-	recovering := !watch.updatedAt.After(m.replayAt) && time.Since(m.replayAt) < 24*time.Hour
-	return rows, recovering && m.replaying, (recovering && m.partial) || truncated
+	h.Events, h.Limited = m.ring.Read(ns, pod, podUID, containerID, watch.selection, additionalIDs...)
+	// Older selections on the same pod must not taint newly enabled calls.
+	boundary := m.uncoveredBefore
+	for _, gap := range []time.Time{m.replayGaps[key], m.replayGaps[""]} {
+		if gap.After(boundary) {
+			boundary = gap
+		}
+	}
+	cutoff := time.Now().Add(-24 * time.Hour)
+	if podUID != "" && watch.cleared["uid:"+podUID].After(cutoff) {
+		cutoff = watch.cleared["uid:"+podUID]
+	}
+	if boundary.After(cutoff) {
+		watch.selection.Each(func(kind events.Kind, name string) {
+			start := watch.since[store.WatchKey(kind, name)]
+			if start.IsZero() {
+				start = watch.updatedAt
+			}
+			if start.Before(boundary) {
+				if m.replaying {
+					h.Replaying = true
+				} else {
+					h.Missing = append(h.Missing, name)
+				}
+			}
+		})
+	}
+	h.Partial = len(h.Missing) > 0 || len(h.Limited) > 0
+	return h
 }
 
 func (m *Manager) ClearEvents(ns, pod, uid, containerID string) {

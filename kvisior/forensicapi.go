@@ -115,7 +115,7 @@ type forensicWatch interface {
 	GetWatch(context.Context, string, string) (store.PodWatchSelection, error)
 	SetWatch(context.Context, string, string, store.PodWatchSelection) error
 	DeleteWatch(context.Context, string, string) error
-	WatchHistory(string, string, string, string, ...string) ([]json.RawMessage, bool, bool)
+	History(string, string, string, string, ...string) podwatch.History
 	ClearEventsAt(string, string, string, string, time.Time, ...string)
 }
 
@@ -190,16 +190,15 @@ func registerForensicRoutes(mux *http.ServeMux, st *store.Store, localWatches fo
 			http.Error(w, `{"error":"ns and pod required"}`, http.StatusBadRequest)
 			return
 		}
-		var evts []json.RawMessage
-		var replaying, partial bool
+		var history podwatch.History
 		if podUID != "" || containerID != "" {
-			evts, replaying, partial = watches.WatchHistory(ns, pod, podUID, containerID, more...)
+			history = watches.History(ns, pod, podUID, containerID, more...)
 		}
-		if evts == nil {
-			evts = []json.RawMessage{}
+		if history.Events == nil {
+			history.Events = []json.RawMessage{}
 		}
 		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(map[string]any{"events": evts, "replaying": replaying, "partial": partial})
+		json.NewEncoder(w).Encode(history)
 	})))
 }
 

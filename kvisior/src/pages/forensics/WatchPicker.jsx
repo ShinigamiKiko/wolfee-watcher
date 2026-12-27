@@ -1,9 +1,15 @@
 import { WATCH_LIMIT as max } from './watchableSyscalls';
 
-export function WatchPicker({ title, captureHint, groups, selected, noStore, onToggle }) {
+export function WatchPicker({ title, captureHint, groups, selected, noStore, loading, onToggle }) {
   if (noStore) {
     return <div className="fns-empty mt-24">{title} requires PostgreSQL</div>;
   }
+  if (loading)
+    return (
+      <div className="fns-empty mt-24" role="status">
+        Loading watch settings…
+      </div>
+    );
   return (
     <div className="fns-syscall-watch">
       <div className="fns-syscall-watch-hdr">
