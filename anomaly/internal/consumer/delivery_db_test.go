@@ -36,6 +36,12 @@ func testDB(t *testing.T) (context.Context, *pgxpool.Pool) {
 }
 
 func TestReadAttemptPolicyAndReplay(t *testing.T) {
+	for _, op := range []string{"openat", "vfs_read", "vfs_readv"} {
+		t.Run(op, func(t *testing.T) { checkReadPolicy(t, op) })
+	}
+}
+
+func checkReadPolicy(t *testing.T, op string) {
 	ctx, pool := testDB(t)
 	c := testConsumer()
 	defer c.recon.Stop()
@@ -53,11 +59,14 @@ func TestReadAttemptPolicyAndReplay(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	if _, err := pool.Exec(ctx, `UPDATE runtime_policies SET data=jsonb_set(data,'{syscall}',to_jsonb($1::text))`, op); err != nil {
+		t.Fatal(err)
+	}
 	stamp := time.Now().UTC().Truncate(time.Hour)
 	send := func(id, path string, ret int) {
 		t.Helper()
 		r := &kgo.Record{Topic: "opens", Timestamp: stamp, Value: event(map[string]any{
-			"namespace": "demo", "pod": "worker", "syscall": "openat", "event_id": id,
+			"namespace": "demo", "pod": "worker", "syscall": op, "event_id": id,
 			"args": map[string]any{"pathname": path, "flags": 0, "returnValue": ret},
 		})}
 		if err := c.persistRecord(ctx, r); err != nil {
@@ -77,6 +86,12 @@ func TestReadAttemptPolicyAndReplay(t *testing.T) {
 	if err := pool.QueryRow(ctx, `SELECT count(*),sum((data->>'occurrences')::int),
 	 (SELECT count(*) FROM alerts) FROM anomaly_events`).Scan(&groups, &occurrences, &alerts); err != nil {
 		t.Fatal(err)
+	}
+	if op != "openat" {
+		var n int64
+		if err := pool.QueryRow(ctx, `SELECT (data->>'read_bytes')::bigint FROM anomaly_events WHERE kind='sensitive_file_read' AND data->>'read_result'='read'`).Scan(&n); err != nil || n != 7 {
+			t.Fatalf("expected 7 bytes after replay, got %d: %v", n, err)
+		}
 	}
 	if groups != 2 || occurrences != 3 || alerts != 2 || c.delivery.liveOnly.Load() != 2 {
 		t.Fatalf("groups %d, occurrences %d, alerts %d, live-only %d", groups, occurrences, alerts, c.delivery.liveOnly.Load())

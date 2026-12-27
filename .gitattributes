@@ -4,3 +4,5 @@ honeypot/docker-healthcheck text eol=lf
 *.png binary
 *.ico binary
 *.pdf binary
+# Unified diff context lines prefix upstream Go tabs with one space.
+deploy/tracee/*.patch text eol=lf whitespace=-space-before-tab

@@ -54,6 +54,8 @@ const (
 	KindUnexpectedBinary AnomalyKind = "unexpected_binary"
 	KindBinaryTampering  AnomalyKind = "binary_tampering"
 	KindSensitiveOpen    AnomalyKind = "sensitive_file_open"
+	KindSensitiveRead    AnomalyKind = "sensitive_file_read"
+	KindReadCheck        AnomalyKind = "sensitive_file_permission"
 	KindContainerRecon   AnomalyKind = "container_recon"
 	KindHoneypotProbe    AnomalyKind = "honeypot_probe"
 )
@@ -106,6 +108,8 @@ type AnomalyEvent struct {
 	Detail        string `json:"detail,omitempty"`
 	FilePath      string `json:"file_path,omitempty"`
 	OpenResult    string `json:"open_result,omitempty"`
+	ReadResult    string `json:"read_result,omitempty"`
+	ReadBytes     int64  `json:"read_bytes,omitempty"`
 }
 
 type memfdState struct {

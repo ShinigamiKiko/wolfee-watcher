@@ -32,7 +32,14 @@ function legacyKey(e) {
   ]);
 }
 
-const groupedKinds = new Set(['unexpected_binary', 'unexpected_listen', 'sensitive_file_open', 'container_recon']);
+const groupedKinds = new Set([
+  'unexpected_binary',
+  'unexpected_listen',
+  'sensitive_file_open',
+  'sensitive_file_read',
+  'sensitive_file_permission',
+  'container_recon',
+]);
 
 function collectGroups(events) {
   const groups = new Map();
@@ -52,6 +59,7 @@ function collectGroups(events) {
       ...members[0],
       _groupKey: key,
       occurrences: members.length,
+      ...(members[0].read_result && { read_bytes: members.reduce((sum, e) => sum + (e.read_bytes || 0), 0) }),
       last_seen: members.at(-1).ts,
       members,
     });

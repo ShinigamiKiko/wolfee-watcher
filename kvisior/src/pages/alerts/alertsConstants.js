@@ -19,6 +19,8 @@ const EVIL_KINDS = new Set([
   'unexpected_binary',
   'binary_tampering',
   'sensitive_file_open',
+  'sensitive_file_read',
+  'sensitive_file_permission',
   'container_recon',
 ]);
 
@@ -137,12 +139,26 @@ const KIND_META = {
     group: 'evil',
     desc: 'A process requested read access to credentials, process environment or privileged configuration. Opening a file does not confirm that data was read.',
   },
+  sensitive_file_permission: {
+    label: 'Read Permission Check',
+    color: 'warning',
+    icon: 'file',
+    group: 'evil',
+    desc: 'The kernel checked read permissions on an open file. The result of that check is unknown.',
+  },
+  sensitive_file_read: {
+    label: 'Sensitive File Read',
+    color: 'danger',
+    icon: 'file',
+    group: 'evil',
+    desc: 'A VFS read targeted credentials, process environment or privileged configuration. A positive result confirms bytes were returned.',
+  },
   container_recon: {
     label: 'Container Recon',
     color: 'warning',
     icon: 'scan',
     group: 'evil',
-    desc: 'A process requested read access to container, namespace or kernel information. Runtimes and diagnostic tools may do this during startup.',
+    desc: 'A process opened or tried to read container, namespace or kernel information. Runtimes and diagnostic tools may do this during startup.',
   },
   binary_tampering: {
     label: 'Binary Tampering',

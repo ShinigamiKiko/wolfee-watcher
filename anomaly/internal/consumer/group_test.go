@@ -24,6 +24,26 @@ func TestReadAttemptGrouping(t *testing.T) {
 	}
 }
 
+func TestVFSReadLiveGroups(t *testing.T) {
+	c := new(Consumer)
+	r := kgo.Record{Topic: "events", Timestamp: time.Unix(7200, 0)}
+	for i, tc := range []struct {
+		op                 string
+		ret                int
+		occurrences, bytes int64
+	}{
+		{"vfs_read", 4, 1, 4}, {"vfs_read", 9, 2, 13}, {"vfs_read", 0, 1, 0},
+		{"vfs_read", -13, 1, 0}, {"vfs_readv", 3, 1, 3}, {"vfs_read", 1, 3, 14},
+	} {
+		r.Offset = int64(i)
+		ev := map[string]any{"args": map[string]any{"pathname": "/tmp/.netrc", "returnValue": tc.ret}}
+		a := evalFileRead(ev, &AnomalyEvent{Syscall: tc.op})[0]
+		if !a.groupable() || !c.liveOccurrence(a, &r) || a.Occurrences != tc.occurrences || a.ReadBytes != tc.bytes || c.liveOccurrence(a, &r) {
+			t.Fatalf("read group %d: %+v", i, a)
+		}
+	}
+}
+
 func TestGroupIdentityAndReplay(t *testing.T) {
 	c := new(Consumer)
 	a := AnomalyEvent{Kind: KindUnexpectedListen, SrcPod: "p", DstIP: "192.0.2.1", DstPort: 40001, ID: "first"}

@@ -28,6 +28,51 @@ func TestOpenResultAndHookOrigin(t *testing.T) {
 	}
 }
 
+func TestPermissionCheckHasNoVerdict(t *testing.T) {
+	raw := `{"eventName":"security_file_permission","syscall":"read","returnValue":0,
+	"args":[{"name":"pathname","value":"/tmp/.netrc"},{"name":"mask","value":4}]}`
+	evs, err := ParseTraceePayloadStream(strings.NewReader(raw), 4096)
+	if err != nil || len(evs) != 1 {
+		t.Fatalf("parse permission check: %v", err)
+	}
+	e := mapper.Map(evs[0])
+	if string(e.EventKind) != "lsm_hook" || e.Args["origin_syscall"] != "read" || e.Args["returnValue"] != nil ||
+		e.Args["mask"] != float64(4) || !strings.Contains(e.Cmdline, "mask=4") {
+		t.Fatalf("bad permission check: %+v", e)
+	}
+}
+
+func TestVFSReadPayload(t *testing.T) {
+	raw := `[
+		{"eventName":"vfs_read","syscall":"read","processId":11,"returnValue":4,
+		 "args":[{"name":"pathname","value":"/proc/11/status"},{"name":"count","value":1024}]},
+		{"eventName":"vfs_readv","returnValue":8,
+		 "args":[{"name":"pathname","value":"/tmp/.netrc"},{"name":"vlen","value":2}]},
+		{"eventName":"vfs_readv","returnValue":0,"args":[{"name":"pathname","value":"/tmp/.netrc"}]},
+		{"eventName":"vfs_readv","returnValue":-13,"args":[{"name":"pathname","value":"/tmp/.netrc"}]},
+		{"eventName":"vfs_readv","args":[{"name":"pathname","value":"/tmp/.netrc"}]}
+	]`
+	evs, err := ParseTraceePayloadStream(strings.NewReader(raw), 4096)
+	if err != nil || len(evs) != 5 {
+		t.Fatalf("parse reads: %v, count %d", err, len(evs))
+	}
+	first, second := mapper.Map(evs[0]), mapper.Map(evs[1])
+	if first.Args["count"] != float64(1024) || first.Args["process_id"] != 11 ||
+		first.Args["origin_syscall"] != "read" || second.Args["vlen"] != float64(2) {
+		t.Fatalf("missing VFS arguments: %v, %v", first.Args, second.Args)
+	}
+	lines := map[string]bool{}
+	for i, want := range []any{4, 8, 0, -13, nil} {
+		got := mapper.Map(evs[i])
+		path, _ := got.Args["pathname"].(string)
+		if got.Syscall != evs[i].EventName || got.Args["returnValue"] != want || path == "" ||
+			!strings.Contains(got.Cmdline, path) || lines[got.Cmdline] {
+			t.Fatalf("VFS row %d: %+v", i, got)
+		}
+		lines[got.Cmdline] = true
+	}
+}
+
 func TestLinkatWatchPayload(t *testing.T) {
 	const call = `{"eventName":"linkat","processName":"ln","args":[
 		{"name":"olddirfd","type":"int32","value":-100},

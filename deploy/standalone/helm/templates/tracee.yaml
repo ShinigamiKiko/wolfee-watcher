@@ -20,7 +20,18 @@
   ".docker/config.json" ".config/gh/hosts.yml"
 -}}
 {{- $syscallPaths := append $openPaths (join "," $homePaths) -}}
-{{- $needsHeartbeatPolicy := eq (toString .Values.tracee.image.tag) "0.24.1" }}
+{{- /* Resolved VFS paths need no relative names or blanket /root prefix.
+       Tracee 0.24.1 applies these filters in userspace. The detector
+       verifies numeric proc paths against the process's namespace PID. */ -}}
+{{- if and .Values.tracee.filePermission (hasSuffix "aquasec/tracee" .Values.tracee.image.repository) }}
+{{- fail "tracee.filePermission requires the extended Tracee image from deploy/tracee" }}
+{{- end }}
+{{- $readPaths := concat
+    (without $openPaths "/etc/passwd" "/etc/crontab" "/root/*" "/run/secrets/*" "/var/run/secrets/*")
+    (list "/var/run/secrets/kubernetes.io/serviceaccount/*" "/run/secrets/kubernetes.io/serviceaccount/*"
+          "*/.ssh/*" "*/.azure/*" "*/.config/gcloud/*" "*/status" "*/uid_map" "*/gid_map")
+-}}
+{{- $needsHeartbeatPolicy := or .Values.tracee.filePermission (eq (toString .Values.tracee.image.tag) "0.24.1") }}
 apiVersion: v1
 kind: ServiceAccount
 metadata:
@@ -145,6 +156,15 @@ data:
             {{- range $syscallPaths }}
             - args.pathname={{ . }}
             {{- end }}
+        {{- if .Values.tracee.vfsReads }}
+        {{- range $event := list "vfs_read" "vfs_readv" }}
+        - event: {{ $event }}
+          filters:
+            {{- range $readPaths }}
+            - args.pathname={{ . }}
+            {{- end }}
+        {{- end }}
+        {{- end }}
         - event: connect
         - event: bind
         - event: accept
@@ -174,6 +194,14 @@ data:
         # NOTE: kprobe (magic_write, commit_creds, …) and uprobe anti-rootkit
         # scans (hooked_syscall, …) were intentionally removed — overhead/noise
         # without a standalone, operator-actionable signal.
+        {{- if .Values.tracee.filePermission }}
+        # This event uses kernel pathname filters. Prefix/suffix only.
+        - event: security_file_permission
+          filters:
+            {{- range concat (without $readPaths "*/.ssh/*" "*/.azure/*" "*/.config/gcloud/*") (list "/home/*" "/root/.ssh/*" "/root/.azure/*" "/root/.config/gcloud/*") }}
+            - args.pathname={{ . }}
+            {{- end }}
+        {{- end }}
         - event: security_file_open
           filters:
             {{- range $openPaths }}
@@ -241,7 +269,7 @@ spec:
   template:
     metadata:
       annotations:
-        checksum/tracee-open-filters: {{ list $openPaths $syscallPaths | toJson | sha256sum | quote }}
+        checksum/tracee-open-filters: {{ list $openPaths $syscallPaths .Values.tracee.vfsReads $readPaths .Values.tracee.filePermission | toJson | sha256sum | quote }}
       labels:
         app.kubernetes.io/name: tracee
     spec:

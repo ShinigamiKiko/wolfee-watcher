@@ -1,0 +1,83 @@
+--- a/pkg/events/core.go
++++ b/pkg/events/core.go
+@@ -165,2 +165,3 @@
+ 	SecurityTaskPrctl
++	SecurityFilePermission
+ 	// MaxCommonID (1499)
+--- a/pkg/ebpf/probes/probes.go
++++ b/pkg/ebpf/probes/probes.go
+@@ -169,2 +169,3 @@
+ 	SecurityTaskPrctl
++	ReadPermissionCheck
+ )
+--- a/pkg/ebpf/probes/probe_group.go
++++ b/pkg/ebpf/probes/probe_group.go
+@@ -219,2 +219,3 @@
+ 		SecurityFileOpen:           NewTraceProbe(KProbe, "security_file_open", "trace_security_file_open"),
++		ReadPermissionCheck:        NewTraceProbe(KProbe, "security_file_permission", "trace_read_permission_check"),
+ 		SecurityFilePermission:     NewTraceProbe(KProbe, "security_file_permission", "trace_security_file_permission"),
+--- a/pkg/ebpf/c/types.h
++++ b/pkg/ebpf/c/types.h
+@@ -138,2 +138,3 @@
+     X(SECURITY_TASK_PRCTL, )                                                                       \
++    X(SECURITY_FILE_PERMISSION, )                                                                  \
+     // ...
+--- a/pkg/events/core.go
++++ b/pkg/events/core.go
+@@ -12454,2 +12454,20 @@
+ 	},
++	SecurityFilePermission: {
++		id:      SecurityFilePermission,
++		id32Bit: Sys32Undefined,
++		name:    "security_file_permission",
++		version: NewVersion(1, 0, 0),
++		dependencies: DependencyStrategy{
++			primary: Dependencies{probes: []Probe{
++				{handle: probes.ReadPermissionCheck, required: true},
++			}},
++		},
++		sets: []string{"lsm_hooks", "fs", "fs_file_ops"},
++		fields: []DataField{
++			{DecodeAs: data.STR_T, ArgMeta: trace.ArgMeta{Type: "string", Name: "pathname"}},
++			{DecodeAs: data.INT_T, ArgMeta: trace.ArgMeta{Type: "int32", Name: "mask"}},
++			{DecodeAs: data.UINT_T, ArgMeta: trace.ArgMeta{Type: "uint32", Name: "dev"}},
++			{DecodeAs: data.ULONG_T, ArgMeta: trace.ArgMeta{Type: "uint64", Name: "inode"}},
++		},
++	},
+ 	SecurityFileOpen: {
+--- a/pkg/ebpf/c/tracee.bpf.c
++++ b/pkg/ebpf/c/tracee.bpf.c
+@@ -2285,2 +2285,27 @@
+     return events_perf_submit(&p, 0);
++}
++
++// Wolfee-Watcher: observe read checks independently of hooked_proc_fops.
++// The kprobe fires before the decision. A synthetic zero is not a verdict.
++SEC("kprobe/security_file_permission")
++int BPF_KPROBE(trace_read_permission_check)
++{
++    struct file *file = (struct file *) PT_REGS_PARM1(ctx);
++    int mask = (int) PT_REGS_PARM2(ctx);
++    if (!file || !(mask & 4)) // MAY_READ
++        return 0;
++
++    program_data_t p = {};
++    if (!init_program_data(&p, ctx, SECURITY_FILE_PERMISSION) || !evaluate_scope_filters(&p))
++        return 0;
++
++    dev_t dev = get_dev_from_file(file);
++    unsigned long inode = get_inode_nr_from_file(file);
++    save_str_to_buf(&p.event->args_buf, get_path_str_cached(file), 0);
++    save_to_submit_buf(&p.event->args_buf, &mask, sizeof(mask), 1);
++    save_to_submit_buf(&p.event->args_buf, &dev, sizeof(dev), 2);
++    save_to_submit_buf(&p.event->args_buf, &inode, sizeof(inode), 3);
++    if (evaluate_data_filters(&p, 0))
++        events_perf_submit(&p, 0);
++    return 0;
+ }
+--- a/pkg/filters/data.go
++++ b/pkg/filters/data.go
+@@ -170,2 +170,3 @@
+ 		case events.SecurityFileOpen,
++			events.SecurityFilePermission,
+ 			events.MagicWrite,

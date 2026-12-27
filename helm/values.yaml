@@ -400,6 +400,10 @@ kafka:
 
 tracee:
   enabled: true
+  # Tracee 0.24.1 filters these VFS events in userspace. Disable on busy nodes if necessary.
+  vfsReads: true
+  # Only enable with the extended 0.24.1 image built from deploy/tracee.
+  filePermission: false
   containerdSocketDir: /run/containerd
   spoolHostPath: /var/lib/wolfee-watcher/native-tracee-source
   image:

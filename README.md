@@ -162,6 +162,24 @@ process read bytes. The `security_file_open` hook adds resolved paths, including
 before the final result is available. The hub groups repeats by workload, process, path and outcome
 within each hour. Without a matching active runtime policy, these detections appear only in the live feed.
 
+**Sensitive File Read** shows `vfs_read` and `vfs_readv` on monitored paths. A positive
+return is the number of bytes the kernel returned to the caller. A zero return can mean
+EOF or a zero-length request. Errors and unknown results have separate groups. Byte
+totals count each distinct event once, including repeated reads of the same file.
+`count` is the requested size, and `vlen` is the number of buffers. Neither measures bytes
+returned. These hooks do not cover every way to read a file, including memory mapping.
+
+**Read Permission Check** shows `security_file_permission` with `MAY_READ` before the
+kernel makes a decision. A check alone cannot confirm permission or data transfer.
+For container and kernel paths, the same stages appear under **Container Recon**.
+In Forensics, select the VFS events under **Syscall Watch → Filesystem** and the
+permission check under **LSM Hooks**. File contents are never collected by these rules.
+
+The standard chart enables `tracee.vfsReads`. Tracee 0.24.1 filters these two events
+in userspace, so monitor node CPU and event loss on busy systems. Set the value to
+`false` to disable both. The permission event requires the [extended Tracee image](deploy/tracee/README.md)
+and `tracee.filePermission=true`. It is disabled for the stock image.
+
 **Forensics → Syscall Watch → Filesystem → linkat** shows hard link attempts, including the source
 and destination paths, directory descriptors, flags and return value. Upgrade Tracee's policy,
 the bridge and the hub together to enable the new events and fields.

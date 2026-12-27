@@ -144,7 +144,7 @@ func anomalyAlert(a *AnomalyEvent, extID string, payload []byte) alertspkg.Alert
 
 func (a *AnomalyEvent) dedupExtra() string {
 	switch a.Kind {
-	case KindUnexpectedBinary, KindBinaryTampering, KindSensitiveOpen, KindContainerRecon:
+	case KindUnexpectedBinary, KindBinaryTampering, KindSensitiveOpen, KindSensitiveRead, KindReadCheck, KindContainerRecon:
 		return a.Detail
 	default:
 		return ""

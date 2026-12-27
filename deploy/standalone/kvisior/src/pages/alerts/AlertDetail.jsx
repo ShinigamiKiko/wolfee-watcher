@@ -104,7 +104,10 @@ export function AlertDetail({ selected, bucketsOpen, setSelected }) {
                 <>
                   <div className="al-section-title">File access</div>
                   <DetailRow label="Path" val={selected.file_path} mono />
-                  <DetailRow label="Result" val={selected.open_result} />
+                  <DetailRow label="Result" val={selected.read_result || selected.open_result} />
+                  {selected.read_bytes > 0 && (
+                    <DetailRow label={selected.occurrences > 1 ? 'Total bytes read' : 'Bytes read'} val={selected.read_bytes} />
+                  )}
                 </>
               ) : (
                 <>

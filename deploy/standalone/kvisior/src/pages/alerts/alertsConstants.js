@@ -9,7 +9,7 @@ const EVIL_KINDS = new Set([
   'process_injection', 'kernel_module_load', 'ebpf_load',
   'fileless_exec', 'container_escape', 'privilege_escalation',
   'raw_socket', 'io_uring', 'unexpected_binary', 'binary_tampering',
-  'sensitive_file_open', 'container_recon',
+  'sensitive_file_open', 'sensitive_file_read', 'sensitive_file_permission', 'container_recon',
 ]);
 
 const HONEYPOT_KINDS = new Set(['honeypot_probe']);
@@ -47,8 +47,22 @@ const KIND_META = {
     desc: 'A binary first seen after the deployment baseline locked — a process never observed during the learning window.' },
   sensitive_file_open: { label: 'Sensitive File Open', color: 'danger', icon: '◇', group: 'evil',
     desc: 'A process requested read access to credentials, process environment or privileged configuration. Opening a file does not confirm that data was read.' },
+  sensitive_file_permission: {
+    label: 'Read Permission Check',
+    color: 'warning',
+    icon: '◇',
+    group: 'evil',
+    desc: 'The kernel checked read permissions on an open file. The result of that check is unknown.',
+  },
+  sensitive_file_read: {
+    label: 'Sensitive File Read',
+    color: 'danger',
+    icon: '◇',
+    group: 'evil',
+    desc: 'A VFS read targeted credentials, process environment or privileged configuration. A positive result confirms bytes were returned.',
+  },
   container_recon:    { label: 'Container Recon',    color: 'warning', icon: '◎', group: 'evil',
-    desc: 'A process requested read access to container, namespace or kernel information. Runtimes and diagnostic tools may do this during startup.' },
+    desc: 'A process opened or tried to read container, namespace or kernel information. Runtimes and diagnostic tools may do this during startup.' },
   binary_tampering:   { label: 'Binary Tampering',   color: 'danger',  icon: '✎', group: 'evil',
     desc: 'A system binary (/bin, /usr/bin, …) was renamed/unlinked/replaced at runtime — image drift / trojaned binary.' },
   digest_change:      { label: 'Digest Change',      color: 'danger',  icon: 'D', group: 'images',

@@ -59,6 +59,26 @@ export const SYSCALL_EVENTS = [
     args: [{ key: 'pathname', kind: 'path', label: 'path' }],
   },
   {
+    name: 'vfs_read',
+    group: 'File & Path',
+    risk: 'medium',
+    desc: 'VFS read hook on a monitored file. The return value gives bytes read or an error.',
+    args: [
+      { key: 'pathname', kind: 'path', label: 'resolved path' },
+      { key: 'count', kind: 'num', label: 'requested bytes' },
+    ],
+  },
+  {
+    name: 'vfs_readv',
+    group: 'File & Path',
+    risk: 'medium',
+    desc: 'Vectored VFS read hook on a monitored file. The return value gives bytes read or an error.',
+    args: [
+      { key: 'pathname', kind: 'path', label: 'resolved path' },
+      { key: 'vlen', kind: 'num', label: 'number of buffers' },
+    ],
+  },
+  {
     name: 'linkat',
     group: 'File & Path',
     risk: 'medium',

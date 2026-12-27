@@ -107,6 +107,18 @@ func openTarget(raw string) AnomalyKind {
 	return ""
 }
 
+func fileReturnValue(ev, args map[string]any) (int64, bool) {
+	ret := args["returnValue"]
+	if ret == nil {
+		ret = ev["returnValue"]
+	}
+	if ret == nil {
+		source, _ := ev["source"].(map[string]any)
+		ret = source["returnValue"]
+	}
+	return openNumber(ret)
+}
+
 func evalFileOpen(ev map[string]any, base *AnomalyEvent) []*AnomalyEvent {
 	args, _ := ev["args"].(map[string]any)
 	flags := args["flags"]
@@ -137,15 +149,7 @@ func evalFileOpen(ev map[string]any, base *AnomalyEvent) []*AnomalyEvent {
 		}
 		outcome = "file-open hook, result unknown"
 	} else {
-		ret := args["returnValue"]
-		if ret == nil {
-			ret = ev["returnValue"]
-		}
-		if ret == nil {
-			source, _ := ev["source"].(map[string]any)
-			ret = source["returnValue"]
-		}
-		if n, ok := openNumber(ret); ok {
+		if n, ok := fileReturnValue(ev, args); ok {
 			switch {
 			case n >= 0:
 				outcome = "opened"

@@ -172,6 +172,28 @@ func Map(t *TraceeEvent) *UIEvent {
 			args["origin_syscall"] = t.Syscall
 		}
 
+	case "security_file_permission", "vfs_read", "vfs_readv":
+		pathname, _ := args["pathname"].(string)
+		if t.Syscall != "" {
+			args["origin_syscall"] = t.Syscall
+		}
+		if t.ProcessID > 0 && strings.HasPrefix(pathname, "/proc/") {
+			args["process_id"] = t.ProcessID
+		}
+		if t.EventName == "security_file_permission" {
+			// A kprobe at entry has no verdict, including when Tracee sets ret=0.
+			delete(args, "returnValue")
+			cmdline = fmt.Sprintf("%q (permission check, mask=%v)", pathname, args["mask"])
+			break
+		}
+		// The requested count or vector length is not the result.
+		var result any = "?"
+		if t.ReturnValue != nil {
+			result = *t.ReturnValue
+			args["returnValue"] = result
+		}
+		cmdline = fmt.Sprintf("%q (ret=%v)", pathname, result)
+
 	case "linkat":
 		// Watch and persisted history group by cmdline. Keep both paths,
 		// directory descriptors and the outcome distinct, including ret=0.

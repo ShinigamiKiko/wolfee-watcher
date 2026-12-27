@@ -18,7 +18,7 @@ import (
 
 func (a *AnomalyEvent) groupable() bool {
 	switch a.Kind {
-	case KindUnexpectedBinary, KindUnexpectedListen, KindSensitiveOpen, KindContainerRecon:
+	case KindUnexpectedBinary, KindUnexpectedListen, KindSensitiveOpen, KindSensitiveRead, KindReadCheck, KindContainerRecon:
 		return true
 	default:
 		return false
@@ -121,6 +121,8 @@ func (c *Consumer) liveOccurrence(a *AnomalyEvent, r *kgo.Record) bool {
 		g.event.SourceID = ""
 		g.event.contextSignature = ""
 		g.event.Ts = stamp
+	} else {
+		g.event.ReadBytes += a.ReadBytes
 	}
 	if stamp.Before(g.event.Ts) {
 		g.event.Ts = stamp
@@ -174,6 +176,10 @@ func (c *Consumer) emitGrouped(ctx context.Context, a *AnomalyEvent, r *kgo.Reco
  'occurrences',(anomaly_events.data->>'occurrences')::bigint+1,
  'ts',LEAST((anomaly_events.data->>'ts')::timestamptz, EXCLUDED.ts),
  'last_seen',GREATEST(anomaly_events.ts,EXCLUDED.ts))
+ || CASE WHEN EXCLUDED.data ? 'read_bytes' THEN
+   jsonb_build_object('read_bytes',COALESCE((anomaly_events.data->>'read_bytes')::bigint,0)
+                                 + (EXCLUDED.data->>'read_bytes')::bigint)
+ ELSE '{}'::jsonb END
  RETURNING id,coalesce(revision,id),data,silenced_at IS NOT NULL`, cluster, stamp, string(a.Kind), data, receipt[:], group, single).Scan(&id, &revision, &stored, &silenced)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil

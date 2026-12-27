@@ -85,6 +85,12 @@ export function AlertsList({ visible, status, groupFilter, selected, setSelected
                 {ev.file_path || dest}
               </span>
               {ev.open_result && <span className="al-proto">{ev.open_result}</span>}
+                  {ev.read_result && (
+                    <span className="al-proto">
+                      {ev.read_result}
+                      {ev.read_bytes > 0 && ` · ${ev.read_bytes} B`}
+                    </span>
+                  )}
               {ev.protocol && <span className="al-proto">{ev.protocol}</span>}
             </span>
             <span className="al-kind-label">{ev.syscall ? `${ev.syscall} · ${m.label}` : m.label}</span>

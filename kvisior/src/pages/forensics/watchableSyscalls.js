@@ -43,6 +43,11 @@ export const SYSCALL_GROUPS = [
       { name: 'open', desc: 'Open a file - access to sensitive paths.' },
       { name: 'openat', desc: 'Open a file relative to a directory fd.' },
       { name: 'openat2', desc: 'Open a file with extended how-flags.' },
+      { name: 'vfs_read', desc: 'VFS hook for reads on monitored paths. A positive return gives bytes read.' },
+      {
+        name: 'vfs_readv',
+        desc: 'VFS hook for vectored reads on monitored paths. A positive return gives bytes read.',
+      },
       { name: 'linkat', desc: 'Create a hard link to an existing file, relative to directory file descriptors.' },
     ],
   },

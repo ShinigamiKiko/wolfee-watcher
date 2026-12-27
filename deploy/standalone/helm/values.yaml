@@ -297,6 +297,10 @@ caBootstrap:
 
 tracee:
   enabled: true
+  # Tracee 0.24.1 filters these VFS events in userspace. Disable on busy nodes if necessary.
+  vfsReads: true
+  # Only enable with the extended 0.24.1 image built from deploy/tracee.
+  filePermission: false
   image:
     repository: aquasec/tracee
     tag: "0.24.1"

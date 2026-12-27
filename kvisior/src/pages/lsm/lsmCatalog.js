@@ -1,5 +1,17 @@
 export const LSM_HOOKS = [
   {
+    name: 'security_file_permission',
+    group: 'Files & Paths',
+    risk: 'high',
+    desc: 'Read permission check on an open file. Requires the Wolfee-Watcher Tracee extension.',
+    backstops: ['read', 'readv', 'pread64'],
+    toctou: 'The hook sees the resolved file before the access decision. Check the VFS result for bytes returned.',
+    args: [
+      { key: 'pathname', kind: 'path', label: 'resolved path' },
+      { key: 'mask', kind: 'num', label: 'access mask (MAY_READ = 4)' },
+    ],
+  },
+  {
     name: 'security_file_open',
     group: 'Files & Paths',
     risk: 'high',

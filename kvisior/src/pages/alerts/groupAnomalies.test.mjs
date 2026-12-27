@@ -14,6 +14,19 @@ const event = (id, sec, kind = 'unexpected_binary') => ({
 });
 const ids = rows => rows.map(e => e.id);
 
+test('VFS read bytes accumulate only within one result and operation', () => {
+  const part = { kind: 'sensitive_file_read', syscall: 'vfs_read', read_result: 'read', detail: 'a (read)' };
+  const rows = [
+    { ...part, read_bytes: 3 },
+    { ...part, read_bytes: 4 },
+    { ...part, read_result: 'zero bytes', detail: 'a (zero bytes)' },
+    { ...part, syscall: 'vfs_readv', read_bytes: 9 },
+  ].map((row, i) => ({ ...row, id: String(i), ts: stamp(i) }));
+  const items = groupAnomalies(rows);
+  assert.deepEqual(items.map(row => row.read_bytes).sort(), [0, 7, 9]);
+  assert.equal(items.find(row => row.read_bytes === 7).occurrences, 2);
+});
+
 test('file access groups keep distinct paths, outcomes and categories', () => {
   const rows = ['a opened', 'a opened', 'a denied', 'b opened'].map((detail, i) => ({
     id: String(i),
