@@ -409,6 +409,8 @@ tracee:
   image:
     repository: aquasec/tracee
     tag: "0.24.1"
+    # Optional sha256:<64 hex digits>. Overrides the tag in the sensor image reference.
+    digest: ""
     pullPolicy: IfNotPresent
   perfBufferSize: 4096
   memCacheSize: 512

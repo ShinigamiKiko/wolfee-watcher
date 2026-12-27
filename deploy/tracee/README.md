@@ -32,9 +32,11 @@ Use only the runtime directory from `runtime.path` as build context. Load the
 image onto every target node or publish it to the cluster's registry. Use the
 same settings with either chart. This example assumes a preloaded local image.
 If admission policy pins the sensor image, use the same verified image digest
-in the DaemonSet and its existing admission rule. Keep the namespace, service
-account and controller restrictions in place and retain the previous image
-and rule for rollback.
+in the DaemonSet and its existing admission rule. Set `tracee.image.digest`
+to the registry manifest digest (`sha256:` and 64 hex digits). With a digest,
+the chart renders `repository@digest` and omits the tag from the image name.
+Keep the namespace, service account and controller restrictions in place
+and retain the previous image and rule for rollback.
 
 ```yaml
 tracee:

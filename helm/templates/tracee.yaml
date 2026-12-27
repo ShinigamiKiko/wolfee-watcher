@@ -1,4 +1,11 @@
 {{- if .Values.tracee.enabled }}
+{{- $traceeImage := include "kvisior.image" .Values.tracee.image -}}
+{{- with .Values.tracee.image.digest -}}
+{{- if not (regexMatch "^sha256:[0-9a-f]{64}$" (toString .)) -}}
+{{- fail "tracee.image.digest must be sha256: followed by 64 lowercase hex characters" -}}
+{{- end -}}
+{{- $traceeImage = printf "%s@%s" $.Values.tracee.image.repository . -}}
+{{- end -}}
 {{- /* Tracee 0.24.1 supports prefix/suffix filters on the LSM pathname.
        Contains filters are userspace-only. Avoid tracing all of /proc or /home. */ -}}
 {{- $openPaths := list
@@ -264,7 +271,7 @@ spec:
               mountPath: /relay
       containers:
         - name: tracee
-          image: "{{ include "kvisior.image" .Values.tracee.image }}"
+          image: {{ $traceeImage | quote }}
           imagePullPolicy: {{ .Values.tracee.image.pullPolicy }}
           securityContext:
             privileged: true

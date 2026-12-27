@@ -29,6 +29,29 @@ class TraceeChartTest(unittest.TestCase):
         # 41 public core events and 30 bundled signatures in aquasec/tracee:0.24.1.
         self.assertEqual(len(set(events[1:])), 71)
 
+    def test_extended_sensor_pins_image_and_preserves_heartbeat(self):
+        digest = "sha256:" + "ab" * 32
+        policies, sensor = tracee(
+            "tracee.image.repository=localhost/tracee",
+            "tracee.image.tag=extended",
+            "tracee.image.digest=" + digest,
+            "tracee.filePermission=true",
+        )
+        self.assertEqual(sensor["image"], "localhost/tracee@" + digest)
+        self.assertIn("heartbeat.yaml", policies)
+        self.assertIn("--policy=/policies/heartbeat.yaml", sensor["args"])
+        rules = yaml.safe_load(policies["wolfee-watcher.yaml"])["spec"]["rules"]
+        for name in ("vfs_read", "vfs_readv", "security_file_permission"):
+            matches = [r for r in rules if r["event"] == name]
+            self.assertEqual(len(matches), 1)
+            self.assertIn("args.pathname=*/.kube/config", matches[0]["filters"])
+
+    def test_stock_sensor_has_no_permission_event_and_optional_vfs(self):
+        policies, sensor = tracee("tracee.vfsReads=false")
+        self.assertEqual(sensor["image"], "aquasec/tracee:0.24.1")
+        events = {rule["event"] for rule in yaml.safe_load(policies["wolfee-watcher.yaml"])["spec"]["rules"]}
+        self.assertFalse(events.intersection({"security_file_permission", "vfs_read", "vfs_readv"}))
+
     def test_readiness_uses_the_node_local_relay(self):
         for port, overrides in [(3367, ()), (13367, ("tracee.readinessPort=13367",))]:
             docs = render("tracee.enabled=true", *overrides)
