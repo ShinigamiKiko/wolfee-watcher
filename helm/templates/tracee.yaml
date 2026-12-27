@@ -11,11 +11,15 @@
   "/proc/1/mountinfo" "/proc/1/cgroup" "/proc/1/cmdline" "/.dockerenv" "/run/.containerenv"
   "/proc/sys/kernel/*" "/sys/kernel/security/*" "/proc/kallsyms" "/proc/modules" "/proc/iomem" "/proc/config.gz"
 -}}
-{{- $syscallPaths := concat $openPaths (list
+{{- /* The 0.24.1 policy validator splits on dots and rejects a value
+       starting with ".". Use Tracee's comma-separated alternatives so
+       relative dotfiles follow the absolute-path patterns. */ -}}
+{{- $homePaths := list
   "*/.ssh/*" "*/.azure/*" "*/.config/gcloud/*" ".ssh/*" ".azure/*" ".config/gcloud/*"
   ".aws/credentials" ".netrc" ".git-credentials" ".kube/config" ".vault-token"
-  ".docker/config.json" ".config/gh/hosts.yml")
+  ".docker/config.json" ".config/gh/hosts.yml"
 -}}
+{{- $syscallPaths := append $openPaths (join "," $homePaths) -}}
 apiVersion: v1
 kind: ServiceAccount
 metadata:
